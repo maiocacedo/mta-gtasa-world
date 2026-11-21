@@ -1,0 +1,1355 @@
+-- luacheck: globals describe it beforeEach afterEach assert_eq assert_neq assert_true assert_false
+-- luacheck: globals assert_nil assert_not_nil assert_near
+-- luacheck: globals root resourceRoot resource exports source client
+-- luacheck: globals createPed createVehicle destroyElement isElement getElementType getElementsByType
+-- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
+-- luacheck: globals getElementVelocity setElementVelocity getElementSyncer setElementSyncer
+-- luacheck: globals isPedDead killPed warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle
+-- luacheck: globals addEvent addEventHandler triggerEvent triggerClientEvent triggerServerEvent
+-- luacheck: globals getTickCount setTimer killTimer isTimer
+-- luacheck: globals GtasaTrafficData GtasaTrafficLogic
+-- luacheck: globals getActiveTrafficCount isTrafficVehicle isTrafficPed despawnTrafficEntity
+-- Strict Lua 5.1.5 TDD Suite for gtasa_traffic
+
+local mock = require("tests.harness.mta_mock")
+
+local TRAFFIC_DIR = "resources/[gtasa-world]/gtasa_traffic/"
+local DATA_PATH = TRAFFIC_DIR .. "shared/g_traffic_data.lua"
+local LOGIC_PATH = TRAFFIC_DIR .. "server/s_traffic_logic.lua"
+local MAIN_PATH = TRAFFIC_DIR .. "server/s_main.lua"
+local CLIENT_PATH = TRAFFIC_DIR .. "client/c_traffic_sync.lua"
+
+local function loadDataModule()
+    GtasaTrafficData = nil
+    return dofile(DATA_PATH)
+end
+
+local function loadLogicModule()
+    local data = loadDataModule()
+    GtasaTrafficLogic = nil
+    local logic = dofile(LOGIC_PATH)
+    return data, logic
+end
+
+-- Helper to create a connected grid of vehicle nodes in the [80, 160] ring around (cx, cy)
+local function buildRingGraph(cx, cy, count, radius)
+    radius = radius or 120
+    local nodesById = {}
+    local ordered = {}
+    for i = 1, count do
+        local angle = (i - 1) * (2 * math.pi / count)
+        local nx = cx + math.cos(angle) * radius
+        local ny = cy + math.sin(angle) * radius
+        local nextId = (i % count) + 1
+        local prevId = ((i - 2) % count) + 1
+        local node = {
+            id = i,
+            type = "vehicle",
+            x = nx,
+            y = ny,
+            z = 13.5,
+            lanes = 2,
+            speed = (i % 3 == 0) and 2 or 1,
+            flags = 0,
+            neighbors = { nextId, prevId },
+        }
+        nodesById[i] = node
+        ordered[i] = node
+    end
+    return nodesById, ordered
+end
+
+local function installCoreAndNavMocks(opts)
+    opts = opts or {}
+    local cfg = {
+        traffic_density = opts.traffic_density ~= nil and opts.traffic_density or 1.0,
+        angry_driver_chance = opts.angry_driver_chance ~= nil and opts.angry_driver_chance or 0.30,
+    }
+    local poolVehSlots = {}
+    local poolPedSlots = {}
+    local reserveCalls = {}
+    local releaseCalls = {}
+    local ringCalls = {}
+    local maxVehSlots = opts.maxVehSlots or 35
+    local maxPedSlots = opts.maxPedSlots or 35
+
+    local function countClusterSlots(tbl, clusterId)
+        local c = 0
+        local key = clusterId ~= nil and tostring(clusterId) or nil
+        for _, rec in pairs(tbl) do
+            if key == nil or tostring(rec.clusterId) == key then
+                c = c + 1
+            end
+        end
+        return c
+    end
+
+    local function countMap(tbl)
+        local c = 0
+        for _ in pairs(tbl) do
+            c = c + 1
+        end
+        return c
+    end
+
+    mock.registerExport("gtasa_core", "getConfig", function(key, defaultVal)
+        if cfg[key] ~= nil then
+            return cfg[key]
+        end
+        return defaultVal
+    end)
+
+    mock.registerExport("gtasa_core", "getRegionAt", function(x, y, _z)
+        if x <= -1100 and y >= -1200 and y <= 1600 then
+            return "SF"
+        end
+        if x >= 800 and y >= 650 then
+            return "LV"
+        end
+        if x >= 0 and x <= 3000 and y >= -2900 and y <= -600 then
+            return "LS"
+        end
+        return "COUNTRYSIDE"
+    end)
+
+    mock.registerExport("gtasa_core", "getSpatialClusters", function(players, radius)
+        local list = players or getElementsByType("player")
+        local r = radius or 200
+        local clusters = {}
+        for i = 1, #list do
+            local p = list[i]
+            if isElement(p) then
+                local px, py, pz = getElementPosition(p)
+                local matched = nil
+                for c = 1, #clusters do
+                    local cl = clusters[c]
+                    local dx = px - cl.cx
+                    local dy = py - cl.cy
+                    if math.sqrt(dx * dx + dy * dy) <= r then
+                        matched = cl
+                        break
+                    end
+                end
+                local rec = { id = p, player = p, x = px, y = py, z = pz }
+                if not matched then
+                    clusters[#clusters + 1] = {
+                        id = "cluster_" .. tostring(#clusters + 1),
+                        cx = px,
+                        cy = py,
+                        cz = pz,
+                        players = { rec },
+                    }
+                else
+                    matched.players[#matched.players + 1] = rec
+                    local sx, sy, sz = 0, 0, 0
+                    for k = 1, #matched.players do
+                        sx = sx + matched.players[k].x
+                        sy = sy + matched.players[k].y
+                        sz = sz + matched.players[k].z
+                    end
+                    matched.cx = sx / #matched.players
+                    matched.cy = sy / #matched.players
+                    matched.cz = sz / #matched.players
+                end
+            end
+        end
+        return clusters
+    end)
+
+    mock.registerExport("gtasa_core", "reserveSlot", function(category, entityType, clusterId, entityId, priority)
+        table.insert(reserveCalls, {
+            category = category,
+            entityType = entityType,
+            clusterId = clusterId,
+            entityId = entityId,
+            priority = priority,
+        })
+        if entityType == "vehicle" then
+            if poolVehSlots[entityId] then
+                return true, {}
+            end
+            if countClusterSlots(poolVehSlots, clusterId) >= maxVehSlots then
+                return false, {}
+            end
+            poolVehSlots[entityId] = { category = category, clusterId = clusterId, priority = priority }
+            return true, {}
+        elseif entityType == "ped" then
+            if poolPedSlots[entityId] then
+                return true, {}
+            end
+            if countClusterSlots(poolPedSlots, clusterId) >= maxPedSlots then
+                return false, {}
+            end
+            poolPedSlots[entityId] = { category = category, clusterId = clusterId, priority = priority }
+            return true, {}
+        end
+        return false, {}
+    end)
+
+    mock.registerExport("gtasa_core", "getPoolUsage", function(clusterId)
+        local vCount = countClusterSlots(poolVehSlots, clusterId)
+        local pCount = countClusterSlots(poolPedSlots, clusterId)
+        return {
+            vehicles = {
+                traffic = vCount,
+                police = 0,
+                total = vCount,
+                max = maxVehSlots,
+            },
+            peds = {
+                traffic = pCount,
+                peds = 0,
+                police = 0,
+                total = pCount,
+                max = maxPedSlots,
+            },
+        }
+    end)
+
+    mock.registerExport("gtasa_core", "releaseSlot", function(category, entityType, entityId)
+        table.insert(releaseCalls, {
+            category = category,
+            entityType = entityType,
+            entityId = entityId,
+        })
+        if entityType == "vehicle" and poolVehSlots[entityId] then
+            poolVehSlots[entityId] = nil
+            return true
+        elseif entityType == "ped" and poolPedSlots[entityId] then
+            poolPedSlots[entityId] = nil
+            return true
+        end
+        return false
+    end)
+
+    local nodesById = opts.nodesById
+    local orderedNodes = opts.orderedNodes
+    if not nodesById then
+        nodesById, orderedNodes = buildRingGraph(2495, -1688, opts.nodeCount or 24, opts.ringRadius or 120)
+    end
+
+    mock.registerExport("gtasa_nav", "getNodeById", function(_nodeType, nodeId)
+        return nodesById[nodeId]
+    end)
+
+    mock.registerExport("gtasa_nav", "getNodesInRing", function(nodeType, x, y, z, minR, maxR, limit)
+        table.insert(ringCalls, {
+            nodeType = nodeType,
+            x = x,
+            y = y,
+            z = z,
+            minR = minR,
+            maxR = maxR,
+            limit = limit,
+        })
+        local out = {}
+        for i = 1, #orderedNodes do
+            local n = orderedNodes[i]
+            local dx = n.x - x
+            local dy = n.y - y
+            local d = math.sqrt(dx * dx + dy * dy)
+            if d >= minR and d <= maxR then
+                out[#out + 1] = n
+                if limit and #out >= limit then
+                    break
+                end
+            end
+        end
+        return out
+    end)
+
+    mock.registerExport("gtasa_nav", "getNextNode", function(_nodeType, curId, prevId, _preferredHeading)
+        local cur = nodesById[curId]
+        if not cur or not cur.neighbors or #cur.neighbors == 0 then
+            return nil
+        end
+        for i = 1, #cur.neighbors do
+            local nid = cur.neighbors[i]
+            if nid ~= prevId and nodesById[nid] then
+                return nodesById[nid]
+            end
+        end
+        return nodesById[cur.neighbors[1]]
+    end)
+
+    mock.registerExport("gtasa_nav", "findNearestNode", function(_nodeType, x, y, _z, maxRadius)
+        local best, bestD = nil, (maxRadius or 300) + 1
+        for i = 1, #orderedNodes do
+            local n = orderedNodes[i]
+            local d = math.sqrt((n.x - x) ^ 2 + (n.y - y) ^ 2)
+            if d < bestD then
+                bestD = d
+                best = n
+            end
+        end
+        return best
+    end)
+
+    return {
+        cfg = cfg,
+        poolVehSlots = poolVehSlots,
+        poolPedSlots = poolPedSlots,
+        reserveCalls = reserveCalls,
+        releaseCalls = releaseCalls,
+        ringCalls = ringCalls,
+        countVehSlots = function()
+            return countMap(poolVehSlots)
+        end,
+        countPedSlots = function()
+            return countMap(poolPedSlots)
+        end,
+    }
+end
+
+local function loadTrafficServer()
+    loadLogicModule()
+    dofile(MAIN_PATH)
+    triggerEvent("onResourceStart", resourceRoot, resource)
+end
+
+local function findClientEventsByName(name)
+    local all = mock.getClientEvents()
+    local out = {}
+    for i = 1, #all do
+        if all[i].name == name then
+            out[#out + 1] = all[i]
+        end
+    end
+    return out
+end
+
+-- ============================================================================
+-- 1. Pure Shared Data & MTA Steering Helpers
+-- ============================================================================
+describe("gtasa_traffic :: g_traffic_data", function()
+    local Data
+
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+        Data = loadDataModule()
+    end)
+
+    it("defines mandatory constants and regional vehicle/skin pools", function()
+        assert_eq(Data.SPAWN_MIN_RADIUS, 80)
+        assert_eq(Data.SPAWN_MAX_RADIUS, 160)
+        assert_eq(Data.DESPAWN_RADIUS, 190)
+        assert_eq(Data.MAX_TRAFFIC_PER_CLUSTER, 35)
+        assert_eq(Data.ANGRY_TIMEOUT_MS, 30000)
+        assert_eq(Data.ANGRY_MAX_DIST, 45)
+
+        local regions = { "LS", "SF", "LV", "COUNTRYSIDE" }
+        for i = 1, #regions do
+            local r = regions[i]
+            local vehs = Data.getRegionVehicles(r)
+            local skins = Data.getRegionSkins(r)
+            assert_true(type(vehs) == "table" and #vehs > 0, "region vehicles non-empty: " .. r)
+            assert_true(type(skins) == "table" and #skins > 0, "region skins non-empty: " .. r)
+        end
+    end)
+
+    it("computes MTA heading convention (0=North, 90=West, 180=South, 270=East)", function()
+        assert_near(Data.computeHeadingMTA(0, 10), 0, 1e-4)
+        assert_near(Data.computeHeadingMTA(-10, 0), 90, 1e-4)
+        assert_near(Data.computeHeadingMTA(0, -10), 180, 1e-4)
+        assert_near(Data.computeHeadingMTA(10, 0), 270, 1e-4)
+        assert_near(Data.computeHeadingMTA(-10, 10), 45, 1e-4)
+        assert_near(Data.computeHeadingMTA(10, 10), 315, 1e-4)
+    end)
+
+    it("computes shortest signed angleDiffDeg in [-180, 180]", function()
+        assert_near(Data.angleDiffDeg(350, 10), 20, 1e-4)
+        assert_near(Data.angleDiffDeg(10, 350), -20, 1e-4)
+        assert_near(Data.angleDiffDeg(0, 90), 90, 1e-4)
+        assert_near(Data.angleDiffDeg(0, 270), -90, 1e-4)
+        assert_near(Data.angleDiffDeg(90, 90), 0, 1e-4)
+    end)
+
+    it("computes steer sign (positive=left, negative=right) and slows down in sharp curves", function()
+        -- Straight ahead (North)
+        local steer0, spd0, dist0 = Data.computeSteerAndSpeed(0, 0, 0, 0, 50, 60)
+        assert_near(steer0, 0, 1e-4)
+        assert_near(spd0, 60, 1e-4)
+        assert_near(dist0, 50, 1e-4)
+
+        -- Slight curve (20 deg left -> <= 25 deg, no speed reduction)
+        local gx = -math.sin(math.rad(20)) * 50
+        local gy = math.cos(math.rad(20)) * 50
+        local steerSmall, spdSmall = Data.computeSteerAndSpeed(0, 0, 0, gx, gy, 60)
+        assert_true(steerSmall > 0 and steerSmall < 1, "gentle left turn produces positive steer < 1")
+        assert_near(spdSmall, 60, 1e-3)
+
+        -- Sharp left turn (facing North 0 deg, target West (-50, 0) -> 90 deg)
+        local steerLeft, spdLeft, distLeft = Data.computeSteerAndSpeed(0, 0, 0, -50, 0, 60)
+        assert_true(steerLeft > 0.5 and steerLeft <= 1.0, "left turn steer positive in MTA")
+        assert_true(spdLeft < 60 and spdLeft >= 20, "sharp left turn reduces speed")
+        assert_near(distLeft, 50, 1e-4)
+
+        -- Sharp right turn (facing North 0 deg, target East (+50, 0) -> 270 deg)
+        local steerRight, spdRight = Data.computeSteerAndSpeed(0, 0, 0, 50, 0, 60)
+        assert_true(steerRight < -0.5 and steerRight >= -1.0, "right turn steer negative in MTA")
+        assert_near(spdRight, spdLeft, 1e-4)
+
+        -- Hairpin / U-turn (180 deg) slows down to ~35% of base speed
+        local _, spdUturn = Data.computeSteerAndSpeed(0, 0, 0, 0, -50, 100)
+        assert_near(spdUturn, 35, 1.0)
+    end)
+end)
+
+-- ============================================================================
+-- 2. Pure Server Logic Helpers
+-- ============================================================================
+describe("gtasa_traffic :: s_traffic_logic", function()
+    local Logic
+
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+        local _, logic = loadLogicModule()
+        Logic = logic
+    end)
+
+    it("computes cluster target counts from traffic_density", function()
+        assert_eq(Logic.computeTargetCount(0.0), 0)
+        assert_eq(Logic.computeTargetCount(0.5), 18)
+        assert_eq(Logic.computeTargetCount(1.0), 35)
+        assert_eq(Logic.computeTargetCount(-0.5), 0)
+        assert_eq(Logic.computeTargetCount(2.5), 35)
+    end)
+
+    it("enforces >190m hysteresis despawn rule across all players", function()
+        assert_true(Logic.shouldDespawn(0, 0, {}, 190))
+        assert_false(Logic.shouldDespawn(150, 0, { { x = 0, y = 0 } }, 190))
+        assert_false(Logic.shouldDespawn(190, 0, { { x = 0, y = 0 } }, 190))
+        assert_true(Logic.shouldDespawn(191, 0, { { x = 0, y = 0 } }, 190))
+
+        -- 2 players: one far (>190m), one within 190m -> must NOT despawn
+        assert_false(Logic.shouldDespawn(100, 0, { { x = 500, y = 0 }, { x = 0, y = 0 } }, 190))
+        -- 2 players: both >190m -> MUST despawn
+        assert_true(Logic.shouldDespawn(100, 0, { { x = 500, y = 0 }, { x = -200, y = 0 } }, 190))
+    end)
+
+    it("picks spawn node respecting minimum separation from existing vehicles", function()
+        local candidates = {
+            { id = 1, x = 100, y = 0, z = 10 },
+            { id = 2, x = 108, y = 0, z = 10 },
+            { id = 3, x = 130, y = 0, z = 10 },
+        }
+        local active = {
+            { x = 102, y = 0 },
+        }
+        local picked = Logic.pickSpawnNode(candidates, active, 14)
+        assert_not_nil(picked)
+        assert_eq(picked.id, 3)
+
+        local none = Logic.pickSpawnNode({ candidates[1], candidates[2] }, active, 14)
+        assert_nil(none)
+    end)
+
+    it("builds a 3-5 waypoint slice using navApi.getNextNode without backtracking", function()
+        local nodesById = buildRingGraph(0, 0, 8, 100)
+        local navApi = {
+            getNodeById = function(_t, id)
+                return nodesById[id]
+            end,
+            getNextNode = function(_t, curId, prevId, _heading)
+                local cur = nodesById[curId]
+                if not cur then
+                    return nil
+                end
+                for i = 1, #cur.neighbors do
+                    if cur.neighbors[i] ~= prevId then
+                        return nodesById[cur.neighbors[i]]
+                    end
+                end
+                return nil
+            end,
+        }
+        local slice = Logic.buildWaypointSlice(navApi, 1, 8, nil, 4)
+        assert_eq(#slice, 4)
+        assert_eq(slice[1].id, 2)
+        assert_eq(slice[2].id, 3)
+        assert_eq(slice[3].id, 4)
+        assert_eq(slice[4].id, 5)
+        assert_not_nil(slice[1].x)
+        assert_not_nil(slice[1].speed)
+    end)
+
+    it("decides carjack reaction and evaluates angry melee termination conditions", function()
+        assert_eq(Logic.decideCarjackReaction(1.0, 0.99), "fight_melee")
+        assert_eq(Logic.decideCarjackReaction(0.0, 0.0), "flee")
+        assert_eq(Logic.decideCarjackReaction(0.3, 0.25), "fight_melee")
+        assert_eq(Logic.decideCarjackReaction(0.3, 0.30), "flee")
+
+        local angryState = { expiresAt = 35000 }
+        -- Alive, within 45m, before timeout -> keep fighting
+        assert_false(Logic.shouldEndAngryMelee(angryState, 0, 0, 20, 0, true, 10000))
+        -- Target dead -> end
+        assert_true(Logic.shouldEndAngryMelee(angryState, 0, 0, 10, 0, false, 10000))
+        -- Timeout reached (30s) -> end
+        assert_true(Logic.shouldEndAngryMelee(angryState, 0, 0, 10, 0, true, 35000))
+        -- Distance > 45m -> end
+        assert_true(Logic.shouldEndAngryMelee(angryState, 0, 0, 46, 0, true, 10000))
+        -- Boundary distance == 45m -> still fighting
+        assert_false(Logic.shouldEndAngryMelee(angryState, 0, 0, 45, 0, true, 10000))
+    end)
+
+    it("M1: filters spawn candidates to >= minRadius from ALL players and <= maxRadius from at least one", function()
+        local players = {
+            { x = 0, y = 0 },
+            { x = 180, y = 0 },
+        }
+        local candidates = {
+            { id = 1, x = 10, y = 0, z = 10 },   -- 10m from P1 -> reject
+            { id = 2, x = 170, y = 0, z = 10 },  -- 10m from P2 -> reject
+            { id = 3, x = 90, y = 90, z = 10 },  -- ~127m from both -> accept
+            { id = 4, x = 90, y = 180, z = 10 }, -- ~201m from both (>190m) -> reject
+        }
+        local filtered = Logic.filterSpawnCandidates(candidates, players, 80, 190)
+        assert_eq(#filtered, 1)
+        assert_eq(filtered[1].id, 3)
+    end)
+end)
+
+-- ============================================================================
+-- 3. Server Lifecycle: Spawn Ring, Density, Hysteresis, Carjacking, Eviction, Syncer
+-- ============================================================================
+describe("gtasa_traffic :: server s_main", function()
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+    end)
+
+    it("spawns traffic in 80-160m ring, reserves vehicle+ped slots (prio 1), and sends initial sync state", function()
+        local env = installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 6, ringRadius = 120 })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+
+        mock.advanceTime(1000)
+
+        assert_true(#env.ringCalls >= 1, "must query gtasa_nav:getNodesInRing")
+        assert_eq(env.ringCalls[1].nodeType, "vehicle")
+        assert_eq(env.ringCalls[1].minR, 80)
+        assert_eq(env.ringCalls[1].maxR, 160)
+
+        local active = getActiveTrafficCount()
+        assert_true(active > 0 and active <= 6, "should spawn traffic units from ring nodes")
+        assert_eq(env.countVehSlots(), active)
+        assert_eq(env.countPedSlots(), active)
+
+        -- Verify priority 1 and category "traffic" on reservations
+        assert_true(#env.reserveCalls >= 2)
+        assert_eq(env.reserveCalls[1].category, "traffic")
+        assert_eq(env.reserveCalls[1].priority, 1)
+
+        -- Every spawned vehicle has a traffic driver ped in seat 0
+        local vehs = getElementsByType("vehicle")
+        assert_eq(#vehs, active)
+        for i = 1, #vehs do
+            local v = vehs[i]
+            assert_true(isTrafficVehicle(v))
+            local driver = getPedOccupiedVehicle(getElementsByType("ped")[i])
+            assert_not_nil(driver)
+            local vx, vy = getElementPosition(v)
+            local dist = math.sqrt((vx - 2495) ^ 2 + (vy - (-1688)) ^ 2)
+            assert_true(dist >= 80 and dist <= 160, "spawned vehicle must be inside [80, 160] ring")
+        end
+
+        local peds = getElementsByType("ped")
+        assert_eq(#peds, active)
+        for i = 1, #peds do
+            assert_true(isTrafficPed(peds[i]))
+            assert_true(isTrafficVehicle(getPedOccupiedVehicle(peds[i])))
+        end
+
+        -- Initial gtasa:npcSyncState sent to player/syncer
+        local syncEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#syncEvts, active)
+        assert_eq(syncEvts[1].target, p1)
+        assert_eq(syncEvts[1].args[1].mode, "cruise")
+        assert_true(type(syncEvts[1].args[1].waypoints) == "table" and #syncEvts[1].args[1].waypoints >= 3)
+    end)
+
+    it("respects traffic_density 0.0, 0.5, 1.0 and live gtasa:onConfigChanged updates", function()
+        -- Case 0.0: zero spawns
+        installCoreAndNavMocks({ traffic_density = 0.0, nodeCount = 25, ringRadius = 120 })
+        mock.createPlayer("P0", "SER_0", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(2000)
+        assert_eq(getActiveTrafficCount(), 0)
+
+        -- Case 0.5: capped at 18
+        mock.reset()
+        mock.installGlobals()
+        installCoreAndNavMocks({ traffic_density = 0.5, nodeCount = 25, ringRadius = 120 })
+        mock.createPlayer("P1", "SER_1", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 18)
+
+        -- Live config change to 1.0 allows filling remaining quota up to 25 available nodes
+        triggerEvent("gtasa:onConfigChanged", root, "traffic_density", 1.0)
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 25)
+    end)
+
+    it("maintains vehicles at 150m and despawns >190m from ALL players releasing slots", function()
+        -- Place single node strictly at (2495 + 120, -1688) so distance math is exact
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 2 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2655, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 3, 1 },
+            },
+            [3] = {
+                id = 3, type = "vehicle", x = 2695, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 4, 2 },
+            },
+            [4] = {
+                id = 4, type = "vehicle", x = 2735, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 3 },
+            },
+        }
+        local ordered = { nodesById[1] }
+        local env = installCoreAndNavMocks({
+            traffic_density = 1.0,
+            nodesById = nodesById,
+            orderedNodes = ordered,
+        })
+        local p1 = mock.createPlayer("P1", "SER_1", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 1)
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+
+        -- Move player so distance to vehicle (2615, -1688) is 150m -> MUST keep
+        setElementPosition(p1, 2465, -1688, 13.5)
+        mock.advanceTime(1000)
+        assert_true(isElement(veh))
+        assert_true(isElement(ped))
+        assert_eq(getActiveTrafficCount(), 1)
+
+        -- Add second player nearby (100m away) while P1 moves 300m away -> MUST keep
+        local p2 = mock.createPlayer("P2", "SER_2", { pos = { 2515, -1688, 13.5 } })
+        setElementPosition(p1, 2200, -1688, 13.5)
+        mock.advanceTime(1000)
+        assert_true(isElement(veh))
+        assert_true(isElement(ped))
+
+        -- Move P2 >190m away as well (220m) -> MUST despawn & release both slots
+        setElementPosition(p2, 2395, -1688, 13.5)
+        mock.advanceTime(1000)
+        assert_false(isElement(veh))
+        assert_false(isElement(ped))
+        assert_false(isTrafficVehicle(veh))
+        assert_false(isTrafficPed(ped))
+        assert_eq(getActiveTrafficCount(), 0)
+        assert_eq(env.countVehSlots(), 0)
+        assert_eq(env.countPedSlots(), 0)
+    end)
+
+    it("promotes carjacked vehicle and triggers angry driver fight_melee with 30s/45m/death termination", function()
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 2 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2655, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 1 },
+            },
+        }
+        local env = installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 1.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 1)
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        setElementSyncer(ped, p1)
+        setElementPosition(p1, 2615, -1688, 13.5)
+        mock.clearClientEvents()
+
+        -- Simulate carjacking in seat 0
+        removePedFromVehicle(ped)
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onVehicleEnter", veh, p1, 0, ped)
+
+        -- Vehicle promoted: removed from traffic tracking & vehicle slot released, NOT destroyed
+        assert_true(isElement(veh))
+        assert_false(isTrafficVehicle(veh))
+        assert_eq(env.countVehSlots(), 0)
+        assert_eq(getActiveTrafficCount(), 0)
+
+        -- Ex-driver ped enters fight_melee targeting p1
+        assert_true(isElement(ped))
+        assert_true(isTrafficPed(ped))
+        assert_eq(env.countPedSlots(), 1)
+        local syncEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#syncEvts, 1)
+        assert_eq(syncEvts[1].target, p1)
+        assert_eq(syncEvts[1].args[1].mode, "fight_melee")
+        assert_eq(syncEvts[1].args[1].target, p1)
+
+        -- Even if player moves 250m away from ped, promoted vehicle is NEVER despawned by traffic!
+        mock.clearClientEvents()
+        setElementPosition(p1, 2665, -1688, 13.5) -- 50m away (> 45m)
+        mock.advanceTime(1000)
+        local afterDistEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_true(#afterDistEvts >= 1, "angry melee must end when target exceeds 45m")
+        assert_eq(afterDistEvts[#afterDistEvts].args[1].mode, "flee")
+        assert_true(isElement(veh), "promoted vehicle must remain intact")
+    end)
+
+    it("ends angry driver fight_melee on 30s timeout and on target death", function()
+        -- Sub-case A: 30s timeout
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 2 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2655, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 1 },
+            },
+        }
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 1.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        setElementSyncer(ped, p1)
+        setElementPosition(p1, 2615, -1688, 13.5)
+        removePedFromVehicle(ped)
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onVehicleEnter", veh, p1, 0, ped)
+
+        mock.clearClientEvents()
+        mock.advanceTime(29000)
+        -- Still fighting before 30s
+        local beforeTimeout = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#beforeTimeout, 0)
+
+        mock.advanceTime(1000) -- reaches 30s
+        local atTimeout = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#atTimeout, 1)
+        assert_eq(atTimeout[1].args[1].mode, "flee")
+
+        -- Sub-case B: target dies
+        mock.reset()
+        mock.installGlobals()
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 1.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p2 = mock.createPlayer("CJ2", "SER_CJ2", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+        local veh2 = getElementsByType("vehicle")[1]
+        local ped2 = getElementsByType("ped")[1]
+        setElementSyncer(ped2, p2)
+        setElementPosition(p2, 2615, -1688, 13.5)
+        removePedFromVehicle(ped2)
+        warpPedIntoVehicle(p2, veh2, 0)
+        triggerEvent("onVehicleEnter", veh2, p2, 0, ped2)
+
+        mock.clearClientEvents()
+        killPed(p2)
+        mock.advanceTime(1000)
+        local afterDeath = findClientEventsByName("gtasa:npcSyncState")
+        assert_true(#afterDeath >= 1)
+        assert_eq(afterDeath[#afterDeath].args[1].mode, "flee")
+    end)
+
+    it("triggers flee reaction on carjacking when angry_driver_chance is 0.0", function()
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 2 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2655, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 1 },
+            },
+        }
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 0.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        setElementSyncer(ped, p1)
+        setElementPosition(p1, 2615, -1688, 13.5)
+        mock.clearClientEvents()
+
+        removePedFromVehicle(ped)
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onVehicleEnter", veh, p1, 0, ped)
+
+        local syncEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#syncEvts, 1)
+        assert_eq(syncEvts[1].args[1].mode, "flee")
+        assert_false(isTrafficVehicle(veh))
+    end)
+
+    it("handles gtasa:onPoolEvictRequest('traffic', ids) without leaking orphan peds", function()
+        local env = installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 4, ringRadius = 120 })
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 4)
+        local vehs = getElementsByType("vehicle")
+        local targetVeh = vehs[1]
+        local survivorVeh = vehs[2]
+        local targetPed = nil
+        local peds = getElementsByType("ped")
+        for i = 1, #peds do
+            if getPedOccupiedVehicle(peds[i]) == targetVeh then
+                targetPed = peds[i]
+                break
+            end
+        end
+        assert_not_nil(targetPed)
+
+        -- Ignore other category evictions
+        triggerEvent("gtasa:onPoolEvictRequest", root, "peds", { survivorVeh })
+        assert_true(isElement(survivorVeh))
+
+        -- Evict targetVeh -> both targetVeh AND targetPed must be destroyed and slots released
+        triggerEvent("gtasa:onPoolEvictRequest", root, "traffic", { targetVeh })
+        assert_false(isElement(targetVeh))
+        assert_false(isElement(targetPed))
+        assert_true(isElement(survivorVeh))
+        assert_eq(getActiveTrafficCount(), 3)
+        assert_eq(env.countVehSlots(), 3)
+        assert_eq(env.countPedSlots(), 3)
+    end)
+
+    it("resends gtasa:npcSyncState on onElementStartSync and validates syncer on requestWaypoints", function()
+        installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 6, ringRadius = 120 })
+        local p1 = mock.createPlayer("P1", "SER_1", { pos = { 2495, -1688, 13.5 } })
+        local p2 = mock.createPlayer("P2", "SER_2", { pos = { 2500, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local ped = getElementsByType("ped")[1]
+        mock.clearClientEvents()
+
+        -- Syncer handoff to p2
+        setElementSyncer(ped, p2)
+        triggerEvent("onElementStartSync", ped, p2)
+
+        local handoffEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#handoffEvts, 1)
+        assert_eq(handoffEvts[1].target, p2)
+        assert_eq(handoffEvts[1].args[1].ped, ped)
+        assert_eq(handoffEvts[1].args[1].mode, "cruise")
+        assert_true(#handoffEvts[1].args[1].waypoints >= 3)
+
+        -- Spoofed requestWaypoints from non-syncer p1 must be rejected
+        mock.clearClientEvents()
+        mock.triggerServerEvent(p1, "gtasa:traffic:requestWaypoints", resourceRoot, ped)
+        assert_eq(#findClientEventsByName("gtasa:npcSyncState"), 0)
+
+        -- Valid requestWaypoints from syncer p2 must refresh waypoints
+        mock.triggerServerEvent(p2, "gtasa:traffic:requestWaypoints", resourceRoot, ped)
+        local wpEvts = findClientEventsByName("gtasa:npcSyncState")
+        assert_eq(#wpEvts, 1)
+        assert_eq(wpEvts[1].target, p2)
+        assert_true(#wpEvts[1].args[1].waypoints >= 3)
+    end)
+
+    it("cleans up all entities, slots, and timers on onResourceStop", function()
+        local env = installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 5, ringRadius = 120 })
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 5)
+        triggerEvent("onResourceStop", resourceRoot, resource)
+
+        assert_eq(getActiveTrafficCount(), 0)
+        assert_eq(#getElementsByType("vehicle"), 0)
+        assert_eq(#getElementsByType("ped"), 0)
+        assert_eq(env.countVehSlots(), 0)
+        assert_eq(env.countPedSlots(), 0)
+
+        -- Advancing time after stop must NOT spawn anything (timer killed)
+        mock.advanceTime(5000)
+        assert_eq(getActiveTrafficCount(), 0)
+    end)
+
+    it("cleans up paired ped and slots on external destroyElement and despawnTrafficEntity", function()
+        local env = installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 2, ringRadius = 120 })
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 2)
+        local vehs = getElementsByType("vehicle")
+        local veh1 = vehs[1]
+        local veh2 = vehs[2]
+
+        -- External destruction of veh1 must destroy its paired driver ped and release both slots
+        destroyElement(veh1)
+        assert_eq(getActiveTrafficCount(), 1)
+        assert_eq(#getElementsByType("ped"), 1)
+        assert_eq(env.countVehSlots(), 1)
+        assert_eq(env.countPedSlots(), 1)
+
+        -- Explicit export despawnTrafficEntity on veh2 removes remaining unit cleanly
+        assert_true(despawnTrafficEntity(veh2))
+        assert_false(despawnTrafficEntity(veh2))
+        assert_eq(getActiveTrafficCount(), 0)
+        assert_eq(#getElementsByType("ped"), 0)
+        assert_eq(env.countVehSlots(), 0)
+        assert_eq(env.countPedSlots(), 0)
+    end)
+
+    it("M1: rejects spawn nodes < 80m from ANY player in multi-player cluster and rebinds coop clusters", function()
+        -- Sub-case A: 2 players at (0,0) and (180,0) share centroid (90,0)
+        local p1 = mock.createPlayer("P1", "SER_P1", { pos = { 0, 0, 13.5 } })
+        local p2 = mock.createPlayer("P2", "SER_P2", { pos = { 180, 0, 13.5 } })
+        local nodesById = {
+            [1] = { id = 1, type = "vehicle", x = 10, y = 0, z = 13.5, speed = 1, neighbors = { 3 } },
+            [2] = { id = 2, type = "vehicle", x = 170, y = 0, z = 13.5, speed = 1, neighbors = { 3 } },
+            [3] = { id = 3, type = "vehicle", x = 90, y = 85, z = 13.5, speed = 1, neighbors = { 4 } },
+            [4] = { id = 4, type = "vehicle", x = 90, y = -85, z = 13.5, speed = 1, neighbors = { 3 } },
+            [5] = { id = 5, type = "vehicle", x = 90, y = 120, z = 13.5, speed = 1, neighbors = { 3 } },
+            [6] = { id = 6, type = "vehicle", x = 90, y = -120, z = 13.5, speed = 1, neighbors = { 4 } },
+        }
+        local ordered = { nodesById[1], nodesById[2], nodesById[3], nodesById[4], nodesById[5], nodesById[6] }
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            nodesById = nodesById,
+            orderedNodes = ordered,
+        })
+        -- Use centroid-updating cluster like real gtasa_core
+        mock.registerExport("gtasa_core", "getSpatialClusters", function()
+            local x1, y1, z1 = getElementPosition(p1)
+            local x2, y2, z2 = getElementPosition(p2)
+            return {
+                {
+                    id = "cluster_1",
+                    cx = (x1 + x2) / 2,
+                    cy = (y1 + y2) / 2,
+                    cz = (z1 + z2) / 2,
+                    players = {
+                        { player = p1, x = x1, y = y1, z = z1 },
+                        { player = p2, x = x2, y = y2, z = z2 },
+                    },
+                },
+            }
+        end)
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local vehs = getElementsByType("vehicle")
+        assert_eq(#vehs, 4)
+        for i = 1, #vehs do
+            local vx, vy = getElementPosition(vehs[i])
+            local d1 = math.sqrt((vx - 0) ^ 2 + (vy - 0) ^ 2)
+            local d2 = math.sqrt((vx - 180) ^ 2 + (vy - 0) ^ 2)
+            assert_true(d1 >= 80, "vehicle spawned < 80m from P1: " .. tostring(d1))
+            assert_true(d2 >= 80, "vehicle spawned < 80m from P2: " .. tostring(d2))
+        end
+
+        -- Sub-case B: coop cluster split (>200m) rebinds unit.clusterId in gtasa_core
+        mock.reset()
+        mock.installGlobals()
+        local _, groveOrdered = buildRingGraph(2495, -1688, 40, 120)
+        local _, sfOrdered = buildRingGraph(-2000, 500, 40, 120)
+        local combinedById = {}
+        local combinedOrdered = {}
+        for i = 1, #groveOrdered do
+            combinedById[groveOrdered[i].id] = groveOrdered[i]
+            combinedOrdered[#combinedOrdered + 1] = groveOrdered[i]
+        end
+        for i = 1, #sfOrdered do
+            local n = sfOrdered[i]
+            n.id = 5000 + i
+            n.neighbors = { 5000 + ((i % #sfOrdered) + 1), 5000 + (((i - 2) % #sfOrdered) + 1) }
+            combinedById[n.id] = n
+            combinedOrdered[#combinedOrdered + 1] = n
+        end
+        local gp1 = mock.createPlayer("GP1", "SER_GP1", { pos = { 2495, -1688, 13.5 } })
+        mock.createPlayer("GP2", "SER_GP2", { pos = { 2500, -1688, 13.5 } })
+        local env2 = installCoreAndNavMocks({
+            traffic_density = 1.0,
+            nodesById = combinedById,
+            orderedNodes = combinedOrdered,
+        })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 35)
+
+        -- GP1 teleports to SF (>200m away) -> cluster_1 is SF, cluster_2 is Grove
+        setElementPosition(gp1, -2000, 500, 13.5)
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 70)
+        local allVehs = getElementsByType("vehicle")
+        for i = 1, #allVehs do
+            local v = allVehs[i]
+            local vx, vy = getElementPosition(v)
+            local dGrove = math.sqrt((vx - 2495) ^ 2 + (vy - (-1688)) ^ 2)
+            if dGrove <= 190 then
+                assert_eq(env2.poolVehSlots[v].clusterId, "cluster_2")
+            else
+                assert_eq(env2.poolVehSlots[v].clusterId, "cluster_1")
+            end
+        end
+    end)
+
+    it("M2: keeps occupied promoted vehicle alive and destroys abandoned promoted vehicle >190m", function()
+        local nodesById = {
+            [1] = { id = 1, type = "vehicle", x = 2615, y = -1688, z = 13.5, speed = 1, neighbors = { 2 } },
+            [2] = { id = 2, type = "vehicle", x = 2655, y = -1688, z = 13.5, speed = 1, neighbors = { 1 } },
+        }
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 0.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        setElementPosition(p1, 2615, -1688, 13.5)
+        removePedFromVehicle(ped)
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onVehicleEnter", veh, p1, 0, ped)
+
+        -- Occupied promoted vehicle remains alive across ticks
+        mock.advanceTime(2000)
+        assert_true(isElement(veh), "occupied promoted vehicle must stay alive")
+
+        -- Player exits while nearby (<= 190m) -> still alive
+        removePedFromVehicle(p1)
+        mock.advanceTime(1000)
+        assert_true(isElement(veh), "abandoned promoted vehicle within 190m must stay alive")
+
+        -- Player moves > 190m away -> empty promoted vehicle must be destroyed on next tick
+        setElementPosition(p1, 2900, -1688, 13.5)
+        mock.advanceTime(1000)
+        assert_false(isElement(veh), "abandoned promoted vehicle >190m must be destroyed")
+    end)
+
+    it("M3: counts active ex-drivers toward cluster quota and avoids createVehicle/createPed churn", function()
+        -- Use ringRadius=92, 36 nodes (chord ~16m >= 14m, diameter 184m <= 190m) so all 35 units stay in range
+        local nodesById, ordered = buildRingGraph(2495, -1688, 36, 92)
+        local env = installCoreAndNavMocks({
+            traffic_density = 1.0,
+            angry_driver_chance = 1.0,
+            nodesById = nodesById,
+            orderedNodes = ordered,
+        })
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 35)
+        assert_eq(env.countVehSlots(), 35)
+        assert_eq(env.countPedSlots(), 35)
+
+        -- Carjack 1 vehicle: 34 vehicles + 1 angry ex-driver (35 ped slots still reserved)
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        local vx, vy, vz = getElementPosition(veh)
+        setElementPosition(p1, vx, vy, vz)
+        removePedFromVehicle(ped)
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onVehicleEnter", veh, p1, 0, ped)
+
+        assert_eq(getActiveTrafficCount(), 34)
+        assert_eq(env.countPedSlots(), 35)
+
+        -- Spy on createVehicle / createPed across multiple ticks -> MUST be 0 calls (no churn)
+        local origCreateVehicle = _G.createVehicle
+        local origCreatePed = _G.createPed
+        local createVehCalls = 0
+        local createPedCalls = 0
+        _G.createVehicle = function(...)
+            createVehCalls = createVehCalls + 1
+            return origCreateVehicle(...)
+        end
+        _G.createPed = function(...)
+            createPedCalls = createPedCalls + 1
+            return origCreatePed(...)
+        end
+
+        mock.advanceTime(3000)
+        _G.createVehicle = origCreateVehicle
+        _G.createPed = origCreatePed
+
+        assert_eq(createVehCalls, 0, "must not call createVehicle when ex-driver holds 35th quota slot")
+        assert_eq(createPedCalls, 0, "must not call createPed when ex-driver holds 35th quota slot")
+
+        -- Also verify pool ceiling below MAX_TRAFFIC_PER_CLUSTER (e.g. maxPedSlots = 5) causes zero churn
+        mock.reset()
+        mock.installGlobals()
+        local n2, o2 = buildRingGraph(2495, -1688, 20, 120)
+        installCoreAndNavMocks({
+            traffic_density = 1.0,
+            maxVehSlots = 10,
+            maxPedSlots = 5,
+            nodesById = n2,
+            orderedNodes = o2,
+        })
+        mock.createPlayer("CJ2", "SER_CJ2", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+        assert_eq(getActiveTrafficCount(), 5)
+
+        local origCreateVeh2 = _G.createVehicle
+        local origCreatePed2 = _G.createPed
+        local churnVehCalls = 0
+        local churnPedCalls = 0
+        _G.createVehicle = function(...)
+            churnVehCalls = churnVehCalls + 1
+            return origCreateVeh2(...)
+        end
+        _G.createPed = function(...)
+            churnPedCalls = churnPedCalls + 1
+            return origCreatePed2(...)
+        end
+
+        mock.advanceTime(3000)
+        _G.createVehicle = origCreateVeh2
+        _G.createPed = origCreatePed2
+
+        assert_eq(churnVehCalls, 0, "must check getPoolUsage and skip createVehicle when ped pool is at max")
+        assert_eq(churnPedCalls, 0, "must check getPoolUsage and skip createPed when ped pool is at max")
+    end)
+end)
+
+-- ============================================================================
+-- 4. Client Syncer Controller (c_traffic_sync.lua)
+-- ============================================================================
+describe("gtasa_traffic :: client c_traffic_sync", function()
+    local controls
+    local analogControls
+    local losHit
+    local syncerMap
+
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+        controls = {}
+        analogControls = {}
+        losHit = false
+        syncerMap = {}
+
+        -- Client-side API shims for c_traffic_sync.lua
+        _G.isElementSyncer = function(el)
+            return syncerMap[el] == true
+        end
+        _G.setPedControlState = function(ped, ctrl, state)
+            controls[ped] = controls[ped] or {}
+            controls[ped][ctrl] = state
+            return true
+        end
+        _G.setPedAnalogControlState = function(ped, ctrl, val)
+            analogControls[ped] = analogControls[ped] or {}
+            analogControls[ped][ctrl] = val
+            return true
+        end
+        _G.processLineOfSight = function()
+            return losHit
+        end
+
+        -- Register server event so client triggerServerEvent is recorded
+        addEvent("gtasa:traffic:requestWaypoints", true)
+
+        loadDataModule()
+        dofile(CLIENT_PATH)
+    end)
+
+    it("ignores non-synced peds and drives synced peds with obstacle braking and waypoint refresh", function()
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        setElementVelocity(veh, 0, 0.1, 0) -- ~18 km/h North
+
+        local payload = {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, x = -40, y = 40, z = 10, speed = 1 }, -- Left-front (45 deg)
+                { id = 2, x = -80, y = 40, z = 10, speed = 1 },
+            },
+        }
+        triggerEvent("gtasa:npcSyncState", resourceRoot, payload)
+
+        -- Not syncer -> must NOT touch controls
+        syncerMap[ped] = false
+        mock.advanceTime(100)
+        assert_nil(analogControls[ped])
+
+        -- Become syncer -> steers left and accelerates
+        syncerMap[ped] = true
+        mock.advanceTime(100)
+        assert_not_nil(analogControls[ped])
+        assert_true((analogControls[ped].vehicle_left or 0) > 0, "must steer left toward (-40, 40)")
+        assert_true((analogControls[ped].accelerate or 0) > 0, "must accelerate toward target speed")
+
+        -- Near penultimate waypoint (within 2 waypoints) -> requests waypoint refresh
+        local srvEvts = mock.getServerEvents()
+        assert_true(#srvEvts >= 1 and srvEvts[1].name == "gtasa:traffic:requestWaypoints")
+
+        -- Obstacle ahead -> must brake and stop accelerating
+        losHit = true
+        mock.advanceTime(100)
+        assert_eq(analogControls[ped].accelerate, 0)
+        assert_true((analogControls[ped].brake_reverse or 0) > 0)
+    end)
+
+    it("executes fight_melee and flee states on foot for synced ex-drivers", function()
+        local ped = createPed(7, 0, 0, 10, 0)
+        local target = mock.createPlayer("Victim", "SER_V", { pos = { 0, 1.5, 10 } })
+        syncerMap[ped] = true
+
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            mode = "fight_melee",
+            target = target,
+            waypoints = {},
+        })
+        mock.advanceTime(100)
+        assert_true(controls[ped] ~= nil and controls[ped].fire == true, "should punch target within melee range")
+
+        -- Switch to flee away from threat at (0, 10) -> should head South (180 deg) and sprint
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            mode = "flee",
+            threatX = 0,
+            threatY = 10,
+            waypoints = {},
+        })
+        mock.advanceTime(100)
+        assert_true(controls[ped].forwards == true)
+        assert_true(controls[ped].sprint == true)
+        assert_false(controls[ped].fire)
+        local _, _, rz = getElementRotation(ped)
+        assert_near(rz, 180, 1.0)
+    end)
+
+    it("B1: disables checkBuildings, uses getElementMatrix forward vector, and holds handbrake when stopped", function()
+        local losCalls = {}
+        _G.processLineOfSight = function(
+            sx, sy, sz, ex, ey, ez,
+            chkBld, chkVeh, chkPlr, chkObj,
+            chkDum, seeThru, ignCam, shootThru, ignEl
+        )
+            table.insert(losCalls, {
+                sx = sx, sy = sy, sz = sz,
+                ex = ex, ey = ey, ez = ez,
+                checkBuildings = chkBld,
+                checkVehicles = chkVeh,
+                checkPlayers = chkPlr,
+                checkObjects = chkObj,
+                checkDummies = chkDum,
+                seeThroughStuff = seeThru,
+                ignoreSomeObjectsForCamera = ignCam,
+                shootThroughStuff = shootThru,
+                ignoredElement = ignEl,
+            })
+            return losHit
+        end
+
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        syncerMap[ped] = true
+
+        -- Mock getElementMatrix for an uphill SF ramp (forward pitched +Z: {0, 0.8, 0.6})
+        _G.getElementMatrix = function(el)
+            if el == veh then
+                return {
+                    { 1, 0, 0, 0 },
+                    { 0, 0.8, 0.6, 0 },
+                    { 0, -0.6, 0.8, 0 },
+                    { 0, 0, 10, 1 },
+                }
+            end
+            return false
+        end
+
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, x = 0, y = 50, z = 10, speed = 1 },
+            },
+        })
+
+        -- Moving (> 3 km/h) with obstacle ahead -> checkBuildings == false, pitched ray Z, handbrake == false
+        setElementVelocity(veh, 0, 0.05, 0) -- 9 km/h
+        losHit = true
+        mock.advanceTime(100)
+
+        assert_true(#losCalls >= 1)
+        local call = losCalls[#losCalls]
+        assert_false(call.checkBuildings, "checkBuildings must be false to avoid T-junction/hill false positives")
+        assert_true(call.checkVehicles)
+        assert_true(call.checkPlayers)
+        assert_true(call.checkObjects)
+        assert_eq(call.ignoredElement, veh)
+        assert_true(call.ez > call.sz, "forward ray must pitch upward using getElementMatrix on ramps")
+        assert_eq(analogControls[ped].accelerate, 0)
+        assert_true((analogControls[ped].brake_reverse or 0) > 0)
+        assert_false(controls[ped].handbrake)
+
+        -- Stopped / nearly stopped (<= 3 km/h) with obstacle ahead -> brake_reverse == 0, handbrake == true
+        setElementVelocity(veh, 0, 0.01, 0) -- 1.8 km/h (<= 3)
+        mock.advanceTime(100)
+        assert_eq(analogControls[ped].accelerate, 0)
+        assert_eq(analogControls[ped].brake_reverse, 0, "must NEVER engage brake_reverse when speedKmh <= 3")
+        assert_true(controls[ped].handbrake, "must hold handbrake when stopped for obstacle")
+
+        -- Zero speed (0 km/h) -> also brake_reverse == 0 and handbrake == true
+        setElementVelocity(veh, 0, 0, 0)
+        mock.advanceTime(100)
+        assert_eq(analogControls[ped].accelerate, 0)
+        assert_eq(analogControls[ped].brake_reverse, 0)
+        assert_true(controls[ped].handbrake)
+
+        -- Also verify fallback (no getElementMatrix) uses waypoint/heading and still passes checkBuildings == false
+        _G.getElementMatrix = nil
+        mock.advanceTime(100)
+        assert_false(losCalls[#losCalls].checkBuildings)
+        assert_eq(analogControls[ped].brake_reverse, 0)
+        assert_true(controls[ped].handbrake)
+    end)
+end)

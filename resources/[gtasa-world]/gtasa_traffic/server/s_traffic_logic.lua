@@ -1,0 +1,313 @@
+-- luacheck: globals GtasaTrafficLogic GtasaTrafficData
+-- Pure Lua 5.1.5 server logic for gtasa_traffic (zero MTA global calls)
+GtasaTrafficLogic = GtasaTrafficLogic or {}
+local M = GtasaTrafficLogic
+
+local function isFinite(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function clamp(val, lo, hi)
+    if GtasaTrafficData and type(GtasaTrafficData.clamp) == "function" then
+        return GtasaTrafficData.clamp(val, lo, hi)
+    end
+    local n = tonumber(val) or 0
+    if not isFinite(n) then
+        n = 0
+    end
+    if n < lo then
+        return lo
+    end
+    if n > hi then
+        return hi
+    end
+    return n
+end
+
+local function dist2D(x1, y1, x2, y2)
+    local dx = x2 - x1
+    local dy = y2 - y1
+    return math.sqrt((dx * dx) + (dy * dy))
+end
+
+local function computeHeading(dx, dy)
+    if GtasaTrafficData and type(GtasaTrafficData.computeHeadingMTA) == "function" then
+        return GtasaTrafficData.computeHeadingMTA(dx, dy)
+    end
+    if dx == 0 and dy == 0 then
+        return 0
+    end
+    return (math.deg(math.atan2(-dx, dy)) + 360) % 360
+end
+
+local function extractXY(entry)
+    if type(entry) ~= "table" then
+        return nil, nil
+    end
+    local x = tonumber(entry.x ~= nil and entry.x or entry[1])
+    local y = tonumber(entry.y ~= nil and entry.y or entry[2])
+    if isFinite(x) and isFinite(y) then
+        return x, y
+    end
+    return nil, nil
+end
+
+function M.computeTargetCount(density, maxPerCluster)
+    local cap = tonumber(maxPerCluster)
+    if not isFinite(cap) then
+        cap = (GtasaTrafficData and GtasaTrafficData.MAX_TRAFFIC_PER_CLUSTER) or 35
+    end
+    if cap <= 0 then
+        return 0
+    end
+    local d = tonumber(density)
+    if not isFinite(d) then
+        return 0
+    end
+    local clamped = clamp(d, 0, 1)
+    return math.floor((cap * clamped) + 0.5)
+end
+
+function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
+    local ex = tonumber(entityX)
+    local ey = tonumber(entityY)
+    if not isFinite(ex) or not isFinite(ey) then
+        return true
+    end
+    if type(playersPosList) ~= "table" or #playersPosList == 0 then
+        return true
+    end
+
+    local radius = tonumber(despawnRadius)
+    if not isFinite(radius) or radius < 0 then
+        radius = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 190
+    end
+
+    local validPlayers = 0
+    for i = 1, #playersPosList do
+        local px, py = extractXY(playersPosList[i])
+        if px ~= nil and py ~= nil then
+            validPlayers = validPlayers + 1
+            if dist2D(ex, ey, px, py) <= radius then
+                return false
+            end
+        end
+    end
+
+    if validPlayers == 0 then
+        return true
+    end
+    return true
+end
+
+function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius)
+    local filtered = {}
+    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
+        return filtered
+    end
+    if type(playersPosList) ~= "table" or #playersPosList == 0 then
+        return filtered
+    end
+
+    local minR = tonumber(minRadius)
+    if not isFinite(minR) or minR < 0 then
+        minR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MIN_RADIUS) or 80
+    end
+    local maxR = tonumber(maxRadius)
+    if not isFinite(maxR) or maxR < minR then
+        maxR = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 190
+    end
+
+    local validPlayers = {}
+    for i = 1, #playersPosList do
+        local px, py = extractXY(playersPosList[i])
+        if px ~= nil and py ~= nil then
+            validPlayers[#validPlayers + 1] = { x = px, y = py }
+        end
+    end
+    if #validPlayers == 0 then
+        return filtered
+    end
+
+    for i = 1, #candidateNodes do
+        local cand = candidateNodes[i]
+        local cx, cy = extractXY(cand)
+        if cx ~= nil and cy ~= nil then
+            local tooClose = false
+            local withinMax = false
+            for j = 1, #validPlayers do
+                local p = validPlayers[j]
+                local d = dist2D(cx, cy, p.x, p.y)
+                if d < minR then
+                    tooClose = true
+                    break
+                end
+                if d <= maxR then
+                    withinMax = true
+                end
+            end
+            if not tooClose and withinMax then
+                filtered[#filtered + 1] = cand
+            end
+        end
+    end
+
+    return filtered
+end
+
+function M.pickSpawnNode(candidateNodes, activeVehiclesPos, minSeparation, startIndex)
+    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
+        return nil
+    end
+    local sep = tonumber(minSeparation)
+    if not isFinite(sep) or sep < 0 then
+        sep = (GtasaTrafficData and GtasaTrafficData.MIN_SPAWN_SEPARATION) or 14
+    end
+
+    local active = type(activeVehiclesPos) == "table" and activeVehiclesPos or {}
+    local total = #candidateNodes
+    local offset = tonumber(startIndex)
+    if isFinite(offset) and offset >= 1 then
+        offset = ((math.floor(offset) - 1) % total) + 1
+    else
+        offset = 1
+    end
+
+    for step = 0, total - 1 do
+        local idx = ((offset - 1 + step) % total) + 1
+        local cand = candidateNodes[idx]
+        local cx, cy = extractXY(cand)
+        if cx ~= nil and cy ~= nil then
+            local blocked = false
+            for j = 1, #active do
+                local vx, vy = extractXY(active[j])
+                if vx ~= nil and vy ~= nil then
+                    if dist2D(cx, cy, vx, vy) < sep then
+                        blocked = true
+                        break
+                    end
+                end
+            end
+            if not blocked then
+                return cand
+            end
+        end
+    end
+
+    return nil
+end
+
+function M.buildWaypointSlice(navApi, startNodeId, prevNodeId, preferredHeading, count)
+    local slice = {}
+    if type(navApi) ~= "table" or type(navApi.getNextNode) ~= "function" then
+        return slice
+    end
+    if startNodeId == nil then
+        return slice
+    end
+
+    local targetCount = tonumber(count)
+    if not isFinite(targetCount) then
+        targetCount = (GtasaTrafficData and GtasaTrafficData.DEFAULT_WAYPOINT_COUNT) or 4
+    end
+    targetCount = math.floor(clamp(targetCount, 1, 10))
+
+    local curId = startNodeId
+    local prevId = prevNodeId
+    local curHeading = tonumber(preferredHeading)
+    local prevX, prevY = nil, nil
+
+    if type(navApi.getNodeById) == "function" then
+        local startNode = navApi.getNodeById("vehicle", startNodeId)
+        if type(startNode) == "table" then
+            prevX, prevY = extractXY(startNode)
+        end
+    end
+
+    for _ = 1, targetCount do
+        local nextNode = navApi.getNextNode("vehicle", curId, prevId, curHeading)
+        if type(nextNode) ~= "table" or nextNode.id == nil or nextNode.id == curId then
+            break
+        end
+        local nx, ny = extractXY(nextNode)
+        if nx == nil or ny == nil then
+            break
+        end
+
+        slice[#slice + 1] = {
+            id = nextNode.id,
+            x = nx,
+            y = ny,
+            z = tonumber(nextNode.z) or 0,
+            speed = tonumber(nextNode.speed) or 1,
+        }
+
+        if prevX ~= nil and prevY ~= nil then
+            curHeading = computeHeading(nx - prevX, ny - prevY)
+        end
+        prevX = nx
+        prevY = ny
+        prevId = curId
+        curId = nextNode.id
+    end
+
+    return slice
+end
+
+function M.decideCarjackReaction(angryDriverChance, randVal)
+    local chance = tonumber(angryDriverChance)
+    if not isFinite(chance) then
+        chance = 0
+    end
+    chance = clamp(chance, 0, 1)
+
+    if chance <= 0 then
+        return "flee"
+    end
+    if chance >= 1 then
+        return "fight_melee"
+    end
+
+    local r = tonumber(randVal)
+    if not isFinite(r) then
+        r = math.random()
+    end
+    if r < chance then
+        return "fight_melee"
+    end
+    return "flee"
+end
+
+function M.shouldEndAngryMelee(state, driverX, driverY, targetX, targetY, targetAlive, nowMs)
+    if type(state) ~= "table" then
+        return true
+    end
+    if targetAlive ~= true then
+        return true
+    end
+
+    local now = tonumber(nowMs)
+    if isFinite(now) and type(state.expiresAt) == "number" and now >= state.expiresAt then
+        return true
+    end
+
+    local dx = tonumber(driverX)
+    local dy = tonumber(driverY)
+    local tx = tonumber(targetX)
+    local ty = tonumber(targetY)
+    if not isFinite(dx) or not isFinite(dy) or not isFinite(tx) or not isFinite(ty) then
+        return true
+    end
+
+    local maxDist = tonumber(state.maxDist)
+    if not isFinite(maxDist) or maxDist <= 0 then
+        maxDist = (GtasaTrafficData and GtasaTrafficData.ANGRY_MAX_DIST) or 45
+    end
+
+    if dist2D(dx, dy, tx, ty) > maxDist then
+        return true
+    end
+    return false
+end
+
+return M
