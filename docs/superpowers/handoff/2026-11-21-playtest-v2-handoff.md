@@ -39,21 +39,27 @@
 
 ---
 
-### Bloco B — IA de Tráfego: Faixas de Ida/Volta & Desvio de Paredes/Obstáculos
-**Feedback do usuário (+ 2 prints anexados):**
-- Carros NPC batendo de frente e ficando acelerando um contra o outro (ou fazendo burnout contra mureta/poste — exatamente como nos prints em `.user_uploaded/uploaded_media_0_1795295894097.jpg`).
-- Carros deveriam trafegar em **mão correta (ida e volta separadas / faixa direita)**, não se encontrar de frente na mesma linha central.
-- Quando encontrarem obstáculo/parede/carro parado, todos devem conseguir desviar ou dar ré e contornar.
+### Bloco B — IA de Tráfego: Leis de Trânsito, Mão Única em Rodovias, Faixas de Ida/Volta & Desvio de Paredes
+**Feedback do usuário (+ 2 conjuntos de prints anexados):**
+- Carros NPC batendo de frente e ficando acelerando um contra o outro (ou fazendo burnout contra mureta/poste/fachada na calçada — vistos nos prints).
+- **Rodovias com carros nos dois sentidos na mesma pista/faixa** (trafegando na contramão em pistas divididas!).
+- **NPCs não respeitam leis de trânsito** (furam semáforos vermelhos e não respeitam fila em cruzamentos).
+- Carros deveriam trafegar em **mão correta (ida e volta separadas / faixa direita)**, respeitar **sentido único das rodovias** e **semáforos**, e contornar obstáculos sem subir na calçada.
 
 **Causas-raiz já identificadas (confirmadas pelos 2 conjuntos de prints):**
 1. **Colisão invisível com muretas/postes/prédios (`c_traffic_sync.lua:106`):** `processLineOfSight` estava com `checkBuildings = false`, então muretas de ponte, postes fixos e fachadas de prédios são 100% invisíveis ao raycast! Pior: quando dois carros se encontravam de frente na linha central, o `computeObstacleAvoidance` mandava ambos esterçarem `±0.85` **para cima da calçada**, onde empilhavam 4 carros fazendo burnout contra a parede da loja (visto no 2º print).
    - **Solução:**
      - Habilitar `checkBuildings = true` nos raycasts frontais/laterais **com vetor elevado paralelo à matriz do carro (`z + 1.0`, inclinado pelo pitch `fwdZ`, alcance curto `10–12m`)** para detectar muros/muretas/fachadas/postes sem falso positivo em ladeiras de SF.
      - **Nunca jogar carro na calçada:** quando houver carro à frente na mesma mão, **frear e manter distância (fila)** em vez de esterçar `±0.85` cegamente para a calçada; só contornar se o obstáculo estiver parado há `> 2.5s` e o sensor lateral (com `checkBuildings = true`) estiver 100% livre na pista!
-2. **Tráfego na contramão / batendo de frente (`tools/extract_nodes.py` + `gtasa_nav` + `gtasa_traffic`):**
-   - `extract_nodes.py` hoje extrai apenas a linha central dos `CPathNode` sem usar o **offset lateral da mão direita** (`right-hand lane offset` perpendicular ao segmento `A -> B`) nem os dados de direção/faixas dos `CNaviNode` (`navi_nodes`, 14 bytes cada, contendo `dirX`, `dirY`, `leftLanes`, `rightLanes`) já presentes no bloco `nodes*.dat`!
+2. **Rodovias nos dois sentidos e tráfego na contramão (`tools/extract_nodes.py` + `gtasa_nav` + `gtasa_traffic`):**
+   - `extract_nodes.py` hoje extrai apenas a linha central dos `CPathNode` e ignora os `CNaviNode` (14 bytes cada) e `navi_links` (2 bytes cada) presentes no `nodes*.dat`, tratando toda aresta como bidirecional sem faixa! Por isso em rodovias divididas (onde cada pista é mão única com `leftLanes == 0` ou `rightLanes == 0`), carros nascem e trafegam nos dois sentidos na mesma faixa!
    - **Solução recomendada:**
-     - Em `extract_nodes.py` / `gtasa_traffic`, deslocar os waypoints do carro para a **faixa direita** relativa à direção de viagem (`+2.2m` a `+3.0m` perpendicular à direita do vetor `node -> nextNode`) e filtrar arestas proibidas/mão contrária lendo os `CNaviNode` reais do `nodes*.dat`.
+     - Decodificar `CNaviNode` + `navi_links` em `tools/extract_nodes.py` para emitir **arestas direcionadas reais** (só emitir `A -> B` se houver faixa no sentido `A -> B` no `CNaviNode`, com contagem de faixas e flag de semáforo `trafficLightBehavior`), e re-extrair `nav_graph.dat`.
+     - Deslocar os waypoints do carro para a **faixa direita** relativa à direção de viagem (`+2.2m` a `+3.0m` perpendicular à direita do vetor `node -> nextNode`, escalando conforme o número de faixas daquela pista).
+3. **Leis de Trânsito / Semáforos (`gtasa_traffic/client/c_traffic_sync.lua`):**
+   - Consultar `getTrafficLightState()` nativo do MTA:SA quando o veículo se aproxima de um nó/link marcado com semáforo (`trafficLightBehavior` ou cruzamento com `>= 3` vizinhos):
+     - Estados `0` (N-S verde, E-W vermelho), `1` (N-S amarelo, E-W vermelho), `3` (E-W verde, N-S vermelho), `4` (E-W amarelo, N-S vermelho), `2` (todos vermelhos).
+     - Se o eixo de deslocamento do carro estiver no vermelho/amarelo a `6–18m` da linha de parada do cruzamento, frear suavemente e aguardar abrir o verde (com `handbrake` quando parado); se já entrou no cruzamento (`< 6m`), terminar a travessia para não travar o meio da rua!
      - Melhorar o unstuck no `c_traffic_sync.lua`: se ficar preso em 2 ciclos seguidos, virar forte em ré (`1.8s`) + pular/recalcular próximo waypoint livre, ou despawnar se continuar preso > `10s`.
 
 ---
