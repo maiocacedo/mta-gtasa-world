@@ -1,6 +1,6 @@
--- luacheck: globals root resourceRoot localPlayer source GtasaFreeroamData
+-- luacheck: globals root resourceRoot localPlayer source GtasaFreeroamData GtasaFreeroamClient
 -- luacheck: globals isElement getElementsByType getElementPosition setElementPosition getElementData getPlayerName
--- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getGroundPosition
+-- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat processLineOfSight
 -- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent bindKey addCommandHandler
 -- luacheck: globals showCursor guiSetInputMode guiGetScreenSize guiCreateWindow guiWindowSetSizable
 -- luacheck: globals guiSetVisible guiGetVisible guiCreateTabPanel guiCreateTab guiCreateEdit guiGetText guiSetText
@@ -9,17 +9,88 @@
 -- luacheck: globals guiCreateButton guiCreateLabel guiCreateCheckBox guiCheckBoxSetSelected guiCheckBoxGetSelected
 -- luacheck: globals guiCreateComboBox guiComboBoxAddItem guiComboBoxSetSelected guiComboBoxGetSelected
 -- luacheck: globals guiComboBoxGetItemText guiSetFont destroyElement
--- luacheck: globals dxDrawRectangle dxDrawImage dxDrawText dxDrawLine tocolor fileExists
--- luacheck: globals toggleControl setPlayerHudComponentVisible setTimer getTickCount getKeyState getAnalogControlState
+-- luacheck: globals dxDrawRectangle dxDrawText tocolor
+-- luacheck: globals toggleControl setPlayerHudComponentVisible setTimer killTimer isTimer
+-- luacheck: globals getTickCount getKeyState getAnalogControlState
+
+GtasaFreeroamClient = GtasaFreeroamClient or {}
+GtasaFreeroamClient.worldGravity = (GtasaFreeroamData and GtasaFreeroamData.DEFAULT_GRAVITY) or 0.008
+GtasaFreeroamClient.lbComboUsed = false
 
 addEvent("gtasa:fr:statusData", true)
 addEvent("gtasa:fr:notify", true)
+addEvent("gtasa:fr:syncGravity", true)
+addEvent("gtasa:fr:awaitGround", true)
 
 local mainWin = nil
-local mapOpen = false
-local hasMapImage = false
 local uiRefs = {}
 local lastStatus = {}
+local awaitGroundTimer = nil
+
+-- Ref-counted control lock manager: controlLocks[ctrl][owner] = true
+local controlLocks = {}
+
+function GtasaFreeroamClient.lockControl(owner, ctrl, locked)
+    if type(owner) ~= "string" or type(ctrl) ~= "string" then
+        return
+    end
+    local owners = controlLocks[ctrl]
+    if locked then
+        if not owners then
+            owners = {}
+            controlLocks[ctrl] = owners
+        end
+        owners[owner] = true
+        if type(toggleControl) == "function" then
+            toggleControl(ctrl, false)
+        end
+    else
+        if owners then
+            owners[owner] = nil
+            if next(owners) == nil then
+                controlLocks[ctrl] = nil
+            end
+        end
+        if not controlLocks[ctrl] and type(toggleControl) == "function" then
+            toggleControl(ctrl, true)
+        end
+    end
+end
+
+function GtasaFreeroamClient.clearAllControlLocks()
+    for ctrl, _ in pairs(controlLocks) do
+        if type(toggleControl) == "function" then
+            toggleControl(ctrl, true)
+        end
+    end
+    controlLocks = {}
+end
+
+-- Camera arbiter with strict priority: map > superman > driveby > aim > firstperson
+local CAMERA_PRIORITY = { "map", "superman", "driveby", "aim", "firstperson" }
+local activeCameraOwners = {}
+
+function GtasaFreeroamClient.getCameraOwner()
+    for i = 1, #CAMERA_PRIORITY do
+        local name = CAMERA_PRIORITY[i]
+        if activeCameraOwners[name] then
+            return name
+        end
+    end
+    return nil
+end
+
+function GtasaFreeroamClient.setCameraOwner(owner, active)
+    if type(owner) ~= "string" then
+        return GtasaFreeroamClient.getCameraOwner()
+    end
+    if active then
+        activeCameraOwners[owner] = true
+    else
+        activeCameraOwners[owner] = nil
+    end
+    return GtasaFreeroamClient.getCameraOwner()
+end
 
 -- Controller / Gamepad Trainer state (LB+RB or F2)
 local padMenuOpen = false
@@ -28,8 +99,6 @@ local padSelIdx = 1
 local padItems = {}
 local padLastStickMoveMs = 0
 local padLastComboMs = 0
-local mapCrosshairX = 0
-local mapCrosshairY = 0
 
 local PAD_TAB_NAMES = {
     "Veiculos",
@@ -49,19 +118,38 @@ local PAD_LOCKED_CONTROLS = {
     "vehicle_fire",
     "handbrake",
 }
-local mapPoiPoints = {
-    { label = "LS", x = 1545, y = -1675, r = 255, g = 230, b = 80 },
-    { label = "Grove", x = 2495, y = -1686, r = 90, g = 235, b = 110 },
-    { label = "SF", x = -1982, y = 883, r = 255, g = 230, b = 80 },
-    { label = "LV", x = 2032, y = 1007, r = 255, g = 230, b = 80 },
-    { label = "Chiliad", x = -2315, y = -1637, r = 210, g = 180, b = 130 },
-    { label = "Area 69", x = 213, y = 1866, r = 240, g = 90, b = 90 },
-}
+
+function GtasaFreeroamClient.isMenuOpen()
+    return mainWin ~= nil and isElement(mainWin) and guiGetVisible(mainWin) == true
+end
+
+function GtasaFreeroamClient.isPadMenuOpen()
+    return padMenuOpen == true
+end
+
+if type(GtasaFreeroamClient.isMapOpen) ~= "function" then
+    function GtasaFreeroamClient.isMapOpen()
+        return false
+    end
+end
+
+function GtasaFreeroamClient.isAnyOverlayOpen()
+    return GtasaFreeroamClient.isMenuOpen()
+        or GtasaFreeroamClient.isPadMenuOpen()
+        or GtasaFreeroamClient.isMapOpen()
+end
 
 local function updateCursorState()
-    local menuVisible = mainWin and isElement(mainWin) and guiGetVisible(mainWin)
-    showCursor(menuVisible or mapOpen)
+    if GtasaFreeroamClient.isMenuOpen() then
+        showCursor(true, true)
+    elseif GtasaFreeroamClient.isMapOpen() then
+        showCursor(true, false)
+    else
+        showCursor(false, false)
+    end
 end
+
+GtasaFreeroamClient.updateCursorState = updateCursorState
 
 local function refreshVehicleGrid()
     local grid = uiRefs.vehGrid
@@ -124,10 +212,11 @@ local function refreshOnlinePlayersGrid(playersData)
     end
     for i = 1, #list do
         local p = list[i]
-        local row = guiGridListAddRow(grid)
-        local label = p.isSelf and (p.name .. " (Voce)") or p.name
-        guiGridListSetItemText(grid, row, 1, label, false, false)
-        guiGridListSetItemData(grid, row, 1, p.name)
+        if not p.isSelf then
+            local row = guiGridListAddRow(grid)
+            guiGridListSetItemText(grid, row, 1, p.name, false, false)
+            guiGridListSetItemData(grid, row, 1, p.name)
+        end
     end
 end
 
@@ -136,6 +225,9 @@ local function applyStatusToUI(data)
         return
     end
     lastStatus = data
+    if tonumber(data.gravity) then
+        GtasaFreeroamClient.worldGravity = tonumber(data.gravity)
+    end
     refreshOnlinePlayersGrid(data.players)
 
     if isElement(uiRefs.godCheck) then
@@ -181,35 +273,25 @@ local function applyStatusToUI(data)
 end
 
 local function setPadControlsLocked(locked)
-    if type(toggleControl) ~= "function" then
-        return
-    end
     for i = 1, #PAD_LOCKED_CONTROLS do
-        toggleControl(PAD_LOCKED_CONTROLS[i], not locked)
+        GtasaFreeroamClient.lockControl("pad_menu", PAD_LOCKED_CONTROLS[i], locked)
+    end
+end
+
+function GtasaFreeroamClient.closeMenusForMap()
+    if mainWin and isElement(mainWin) then
+        guiSetVisible(mainWin, false)
+    end
+    if padMenuOpen then
+        padMenuOpen = false
+        setPadControlsLocked(false)
     end
 end
 
 local function toggleInteractiveMap(forceState)
-    if forceState ~= nil then
-        mapOpen = (forceState == true)
-    else
-        mapOpen = not mapOpen
+    if type(GtasaFreeroamClient.toggleMap) == "function" then
+        GtasaFreeroamClient.toggleMap(forceState)
     end
-    if mapOpen then
-        if mainWin and isElement(mainWin) then
-            guiSetVisible(mainWin, false)
-        end
-        if padMenuOpen then
-            padMenuOpen = false
-        end
-        local lx, ly = getElementPosition(localPlayer)
-        mapCrosshairX = tonumber(lx) or 0
-        mapCrosshairY = tonumber(ly) or 0
-        setPadControlsLocked(true)
-    else
-        setPadControlsLocked(padMenuOpen)
-    end
-    updateCursorState()
 end
 
 local function rebuildPadTabItems()
@@ -354,6 +436,9 @@ local function rebuildPadTabItems()
             { lbl = "[MUNDO] Trafego Normal (100%)", key = "traffic_density", val = 1.0 },
             { lbl = "[MUNDO] Pedestres OFF (0%)", key = "ped_density", val = 0.0 },
             { lbl = "[MUNDO] Pedestres Normal (100%)", key = "ped_density", val = 1.0 },
+            { lbl = "[MUNDO] Pedestres Armados OFF (0%)", key = "armed_ped_chance", val = 0.0 },
+            { lbl = "[MUNDO] Pedestres Armados Padrao (12%)", key = "armed_ped_chance", val = 0.12 },
+            { lbl = "[MUNDO] Pedestres Armados Caos (35%)", key = "armed_ped_chance", val = 0.35 },
             { lbl = "[MUNDO] Fogo Amigo ON", key = "friendly_fire", val = true },
             { lbl = "[MUNDO] Fogo Amigo OFF", key = "friendly_fire", val = false },
             { lbl = "[MUNDO] Manter Armas ao Morrer ON", key = "keep_weapons_on_wasted", val = true },
@@ -410,12 +495,14 @@ local function togglePadMenu(forceState)
         if mainWin and isElement(mainWin) then
             guiSetVisible(mainWin, false)
         end
-        mapOpen = false
+        if GtasaFreeroamClient.isMapOpen() then
+            toggleInteractiveMap(false)
+        end
         rebuildPadTabItems()
         triggerServerEvent("gtasa:fr:requestStatus", resourceRoot)
         setPadControlsLocked(true)
     else
-        setPadControlsLocked(mapOpen)
+        setPadControlsLocked(false)
     end
     updateCursorState()
 end
@@ -754,15 +841,28 @@ local function buildWorldTab(tab)
     }
     for i = 1, #pedBtns do
         local pb = pedBtns[i]
-        local btn = guiCreateButton(12 + ((i - 1) * 160), 212, 152, 26, pb.lbl, false, tab)
+        local btn = guiCreateButton(12 + ((i - 1) * 160), 210, 152, 24, pb.lbl, false, tab)
         addEventHandler("onClientGUIClick", btn, function()
             triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "ped_density", pb.val)
         end, false)
     end
 
-    uiRefs.ffCheck = guiCreateCheckBox(12, 250, 190, 22, "Fogo Amigo (Friendly Fire)", true, false, tab)
-    uiRefs.keepWeapCheck = guiCreateCheckBox(215, 250, 210, 22, "Manter Armas ao Morrer", false, false, tab)
-    uiRefs.rhinoCheck = guiCreateCheckBox(440, 250, 200, 22, "Exercito + Rhino (6*)", true, false, tab)
+    local armedBtns = {
+        { lbl = "Peds Armados: 0%", val = 0.0 },
+        { lbl = "Peds Armados: 12%", val = 0.12 },
+        { lbl = "Peds Armados: 35%", val = 0.35 },
+    }
+    for i = 1, #armedBtns do
+        local ab = armedBtns[i]
+        local btn = guiCreateButton(12 + ((i - 1) * 214), 238, 204, 24, ab.lbl, false, tab)
+        addEventHandler("onClientGUIClick", btn, function()
+            triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "armed_ped_chance", ab.val)
+        end, false)
+    end
+
+    uiRefs.ffCheck = guiCreateCheckBox(12, 268, 190, 22, "Fogo Amigo (Friendly Fire)", true, false, tab)
+    uiRefs.keepWeapCheck = guiCreateCheckBox(215, 268, 210, 22, "Manter Armas ao Morrer", false, false, tab)
+    uiRefs.rhinoCheck = guiCreateCheckBox(440, 268, 200, 22, "Exercito + Rhino (6*)", true, false, tab)
 
     addEventHandler("onClientGUIClick", uiRefs.ffCheck, function()
         triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "friendly_fire", guiCheckBoxGetSelected(uiRefs.ffCheck))
@@ -784,9 +884,9 @@ local function buildWorldTab(tab)
         )
     end, false)
 
-    uiRefs.statusLabel = guiCreateLabel(12, 286, 540, 62, "Carregando status do servidor...", false, tab)
+    uiRefs.statusLabel = guiCreateLabel(12, 294, 540, 56, "Carregando status do servidor...", false, tab)
     guiSetFont(uiRefs.statusLabel, "default-bold-small")
-    local btnStatus = guiCreateButton(562, 300, 94, 34, "Atualizar", false, tab)
+    local btnStatus = guiCreateButton(562, 304, 94, 34, "Atualizar", false, tab)
     addEventHandler("onClientGUIClick", btnStatus, function()
         triggerServerEvent("gtasa:fr:requestStatus", resourceRoot)
     end, false)
@@ -836,7 +936,7 @@ local function buildChaosTab(tab)
         292,
         640,
         45,
-        "Dica: Pressione [F1] para abrir/fechar este ModMenu, [M] para o Mapa Interativo com teleporte por clique, "
+        "Dica: Pressione [F1] para abrir/fechar este ModMenu, [M] para o Mapa de Localizacao + GPS Waypoint, "
             .. "ou [F11] para o radar nativo do MTA.",
         false,
         tab
@@ -876,71 +976,13 @@ local function toggleModMenu()
     local win = createMainWindow()
     local nextVis = not guiGetVisible(win)
     if nextVis then
-        mapOpen = false
+        if GtasaFreeroamClient.isMapOpen() then
+            toggleInteractiveMap(false)
+        end
         triggerServerEvent("gtasa:fr:requestStatus", resourceRoot)
     end
     guiSetVisible(win, nextVis)
     updateCursorState()
-end
-
--- Interactive San Andreas Map Overlay (M key)
-local function getMapBounds()
-    local sw, sh = guiGetScreenSize()
-    local size = math.floor(math.min(sw, sh) * 0.82)
-    local mx = math.floor((sw - size) * 0.5)
-    local my = math.floor((sh - size) * 0.5)
-    return mx, my, size, sw, sh
-end
-
-local function worldToMapPx(wx, wy, mx, my, size)
-    local px = mx + ((wx + 3000.0) / 6000.0) * size
-    local py = my + ((3000.0 - wy) / 6000.0) * size
-    return px, py
-end
-
-local function executeMapTeleport(wx, wy)
-    local gz = (type(getGroundPosition) == "function") and getGroundPosition(wx, wy, 1000.0) or 0
-    local initialZ = (type(gz) == "number" and gz > -10 and gz ~= 0) and (gz + 1.5) or 45.0
-
-    triggerServerEvent("gtasa:fr:teleportCoords", resourceRoot, wx, wy, initialZ)
-    toggleInteractiveMap(false)
-
-    -- After chunk streams in at destination, refine height to exact ground so player never spawns mid-air/underground
-    if type(setTimer) == "function" and type(getGroundPosition) == "function" then
-        setTimer(function(tx, ty)
-            local refinedZ = getGroundPosition(tx, ty, 500.0)
-            if type(refinedZ) == "number" and refinedZ > -5 and refinedZ ~= 0 then
-                local veh = getPedOccupiedVehicle(localPlayer)
-                if isElement(veh) and getPedOccupiedVehicleSeat(localPlayer) == 0 then
-                    setElementPosition(veh, tx, ty, refinedZ + 1.5)
-                else
-                    setElementPosition(localPlayer, tx, ty, refinedZ + 1.2)
-                end
-            end
-        end, 450, 1, wx, wy)
-    end
-end
-
-local function handleMapClick(button, btnState, absX, absY)
-    if not mapOpen or btnState ~= "down" then
-        return
-    end
-    if button == "right" then
-        toggleInteractiveMap(false)
-        return
-    end
-    if button ~= "left" then
-        return
-    end
-    local mx, my, size = getMapBounds()
-    if absX < mx or absX > (mx + size) or absY < my or absY > (my + size) then
-        toggleInteractiveMap(false)
-        return
-    end
-
-    local wx = ((absX - mx) / size) * 6000.0 - 3000.0
-    local wy = 3000.0 - ((absY - my) / size) * 6000.0
-    executeMapTeleport(wx, wy)
 end
 
 local function readPadAxisXY()
@@ -1060,7 +1102,7 @@ local function renderFreeroamOverlays()
     local sw, sh = guiGetScreenSize()
 
     -- Subtle corner hotkey hint when menus/map are closed
-    if not mapOpen and not padMenuOpen and (not mainWin or not isElement(mainWin) or not guiGetVisible(mainWin)) then
+    if not GtasaFreeroamClient.isAnyOverlayOpen() then
         dxDrawRectangle(10, sh - 28, 345, 20, tocolor(0, 0, 0, 135))
         dxDrawText(
             "[F1] ModMenu | [LB+RB / F2] Controle | [M / LB+Back] Mapa",
@@ -1078,83 +1120,6 @@ local function renderFreeroamOverlays()
 
     if padMenuOpen then
         renderControllerTrainer(sw, sh)
-        return
-    end
-
-    if not mapOpen then
-        return
-    end
-
-    -- Smoothly move map crosshair with controller stick / D-Pad / arrow keys
-    local ax, ay = readPadAxisXY()
-    if math.abs(ax) > 0.2 or math.abs(ay) > 0.2 then
-        mapCrosshairX = math.max(-2950, math.min(2950, mapCrosshairX + (ax * 42)))
-        mapCrosshairY = math.max(-2950, math.min(2950, mapCrosshairY + (ay * 42)))
-    end
-
-    local mx, my, size = getMapBounds()
-    dxDrawRectangle(0, 0, sw, sh, tocolor(0, 0, 0, 165))
-    dxDrawRectangle(mx - 4, my - 30, size + 8, size + 36, tocolor(20, 24, 30, 240))
-    dxDrawText(
-        "MAPA INTERATIVO - [Clique / A] Teleportar  |  [Stick/D-Pad] Mover Mira  |  [M / B / Dir.] Fechar",
-        mx,
-        my - 28,
-        mx + size,
-        my - 2,
-        tocolor(255, 215, 70, 255),
-        0.95,
-        "default-bold",
-        "center",
-        "center"
-    )
-
-    if hasMapImage then
-        dxDrawImage(mx, my, size, size, "img/map.png")
-    else
-        dxDrawRectangle(mx, my, size, size, tocolor(32, 65, 95, 255))
-    end
-
-    -- Draw key city/landmark labels
-    for i = 1, #mapPoiPoints do
-        local poi = mapPoiPoints[i]
-        local px, py = worldToMapPx(poi.x, poi.y, mx, my, size)
-        dxDrawRectangle(px - 3, py - 3, 6, 6, tocolor(poi.r, poi.g, poi.b, 235))
-        dxDrawText(poi.label, px + 6, py - 7, px + 100, py + 12, tocolor(255, 255, 255, 220), 0.9, "default-bold")
-    end
-
-    -- Draw all live players on map
-    local players = getElementsByType("player")
-    for i = 1, #players do
-        local p = players[i]
-        if isElement(p) then
-            local wx, wy = getElementPosition(p)
-            if type(wx) == "number" and type(wy) == "number" then
-                local px, py = worldToMapPx(wx, wy, mx, my, size)
-                local isMe = (p == localPlayer)
-                local col = isMe and tocolor(80, 255, 90, 255) or tocolor(80, 180, 255, 255)
-                dxDrawRectangle(px - 5, py - 5, 10, 10, tocolor(0, 0, 0, 230))
-                dxDrawRectangle(px - 4, py - 4, 8, 8, col)
-                dxDrawText(
-                    getPlayerName(p) or "Player",
-                    px + 7,
-                    py - 8,
-                    px + 150,
-                    py + 12,
-                    col,
-                    0.95,
-                    "default-bold"
-                )
-            end
-        end
-    end
-
-    -- Draw controller/keyboard teleport crosshair
-    local cx, cy = worldToMapPx(mapCrosshairX, mapCrosshairY, mx, my, size)
-    if type(dxDrawLine) == "function" then
-        dxDrawLine(cx - 12, cy, cx + 12, cy, tocolor(255, 220, 40, 255), 2)
-        dxDrawLine(cx, cy - 12, cx, cy + 12, tocolor(255, 220, 40, 255), 2)
-    else
-        dxDrawRectangle(cx - 5, cy - 5, 10, 10, tocolor(255, 220, 40, 255))
     end
 end
 
@@ -1166,6 +1131,7 @@ local function handlePadComboCheck()
     if type(getKeyState) == "function" then
         if getKeyState("joy5") and getKeyState("joy6") then
             padLastComboMs = now
+            GtasaFreeroamClient.lbComboUsed = true
             togglePadMenu()
             return true
         end
@@ -1176,6 +1142,7 @@ local function handlePadComboCheck()
         end
         if getKeyState("joy5") and getKeyState("joy7") then
             padLastComboMs = now
+            GtasaFreeroamClient.lbComboUsed = true
             toggleInteractiveMap()
             return true
         end
@@ -1183,7 +1150,53 @@ local function handlePadComboCheck()
     return false
 end
 
+local function stopAwaitGroundTimer()
+    if awaitGroundTimer and type(isTimer) == "function" and type(killTimer) == "function" then
+        if isTimer(awaitGroundTimer) then
+            killTimer(awaitGroundTimer)
+        end
+    end
+    awaitGroundTimer = nil
+end
+
+local function handleAwaitGround(token, x, y, deckZ)
+    stopAwaitGroundTimer()
+    local tx = tonumber(x) or 0
+    local ty = tonumber(y) or 0
+    local targetDeckZ = tonumber(deckZ) or 0
+
+    if type(setTimer) ~= "function" or type(processLineOfSight) ~= "function" then
+        triggerServerEvent("gtasa:fr:groundReady", resourceRoot, token)
+        return
+    end
+
+    local startTick = getTickCount()
+    awaitGroundTimer = setTimer(function()
+        local hit, _, _, hz = processLineOfSight(
+            tx,
+            ty,
+            targetDeckZ + 3.0,
+            tx,
+            ty,
+            targetDeckZ - 3.0,
+            true,
+            false,
+            false,
+            true
+        )
+        local elapsed = getTickCount() - startTick
+        if (hit and type(hz) == "number" and math.abs(hz - targetDeckZ) <= 1.2) or elapsed >= 4000 then
+            stopAwaitGroundTimer()
+            triggerServerEvent("gtasa:fr:groundReady", resourceRoot, token)
+        end
+    end, 50, 80)
+end
+
 addEventHandler("gtasa:fr:statusData", resourceRoot, applyStatusToUI)
+addEventHandler("gtasa:fr:syncGravity", resourceRoot, function(g)
+    GtasaFreeroamClient.worldGravity = tonumber(g) or GtasaFreeroamData.DEFAULT_GRAVITY or 0.008
+end)
+addEventHandler("gtasa:fr:awaitGround", resourceRoot, handleAwaitGround)
 
 addEventHandler("onClientPlayerDamage", localPlayer, function()
     if getElementData(localPlayer, "gtasa:godmode") == true then
@@ -1191,11 +1204,16 @@ addEventHandler("onClientPlayerDamage", localPlayer, function()
     end
 end)
 
-addEventHandler("onClientClick", root, handleMapClick)
 addEventHandler("onClientRender", root, renderFreeroamOverlays)
 
 addEventHandler("onClientResourceStart", resourceRoot, function()
-    hasMapImage = (type(fileExists) == "function" and fileExists("img/map.png")) == true
+    if type(getElementData) == "function" then
+        local syncedGravity = tonumber(getElementData(resourceRoot, "gtasa:gravity"))
+        if type(syncedGravity) == "number" and syncedGravity == syncedGravity
+            and syncedGravity ~= math.huge and syncedGravity ~= -math.huge and syncedGravity > 0 then
+            GtasaFreeroamClient.worldGravity = syncedGravity
+        end
+    end
     if type(guiSetInputMode) == "function" then
         guiSetInputMode("no_binds_when_editing")
     end
@@ -1209,12 +1227,10 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     bindKey("F2", "down", function()
         togglePadMenu()
     end)
-    bindKey("m", "down", function()
-        toggleInteractiveMap()
-    end)
 
     -- Gamepad / Controller bindings (LB+RB or L3+R3 = ModMenu, LB+Back = Map)
     bindKey("joy5", "down", function()
+        GtasaFreeroamClient.lbComboUsed = false
         if not handlePadComboCheck() and padMenuOpen then
             switchPadTab(-1)
         end
@@ -1259,48 +1275,37 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
         end
     end)
     bindKey("joy1", "down", function()
-        if mapOpen then
-            executeMapTeleport(mapCrosshairX, mapCrosshairY)
-        elseif padMenuOpen then
+        if padMenuOpen then
             confirmPadSelection()
         end
     end)
     bindKey("enter", "down", function()
-        if mapOpen then
-            executeMapTeleport(mapCrosshairX, mapCrosshairY)
-        elseif padMenuOpen then
+        if padMenuOpen then
             confirmPadSelection()
         end
     end)
     bindKey("joy2", "down", function()
-        if mapOpen then
-            toggleInteractiveMap(false)
-        elseif padMenuOpen then
+        if padMenuOpen then
             togglePadMenu(false)
         end
     end)
     bindKey("backspace", "down", function()
-        if mapOpen then
-            toggleInteractiveMap(false)
-        elseif padMenuOpen then
+        if padMenuOpen then
             togglePadMenu(false)
         end
     end)
 
     addCommandHandler("menu", toggleModMenu)
-    addCommandHandler("mapa", function()
-        toggleInteractiveMap()
-    end)
 end)
 
 addEventHandler("onClientResourceStop", resourceRoot, function()
-    mapOpen = false
+    stopAwaitGroundTimer()
     padMenuOpen = false
-    setPadControlsLocked(false)
+    GtasaFreeroamClient.clearAllControlLocks()
     if mainWin and isElement(mainWin) then
         destroyElement(mainWin)
         mainWin = nil
     end
-    showCursor(false)
+    showCursor(false, false)
     local _ = lastStatus
 end)

@@ -272,6 +272,51 @@ for i = 1, #M.CJ_CLOTHES_ITEMS do
 end
 
 M.TELEPORTS = {
+    {
+        id = "stunt_verdant_megaramp",
+        name = "[STUNT] Megarampa Deserto (Topo - Verdant Meadows)",
+        x = 368.0,
+        y = 2504.0,
+        z = 78.2,
+        deckZ = 77.27,
+        rot = 90,
+        awaitGround = true,
+        pads = {
+            { 368.0, 2504.0, 78.2 },
+            { 368.0, 2511.5, 78.2 },
+            { 368.0, 2496.5, 78.2 },
+        },
+    },
+    {
+        id = "stunt_santa_maria_park",
+        name = "[STUNT] Parque Stunt Oceanico (Santa Maria LS)",
+        x = 369.5,
+        y = -2174.0,
+        z = 7.8,
+        deckZ = 6.85,
+        rot = 180,
+        awaitGround = true,
+        pads = {
+            { 369.5, -2174.0, 7.8 },
+            { 360.5, -2174.0, 7.8 },
+            { 378.5, -2174.0, 7.8 },
+        },
+    },
+    {
+        id = "stunt_chiliad_skyramp",
+        name = "[STUNT] Sky Ramp Monte Chiliad (NRG/Infernus)",
+        x = -2322.0,
+        y = -1632.5,
+        z = 483.7,
+        deckZ = 482.72,
+        rot = 270,
+        awaitGround = true,
+        pads = {
+            { -2322.0, -1632.5, 483.7 },
+            { -2322.0, -1625.0, 483.7 },
+            { -2322.0, -1640.0, 483.7 },
+        },
+    },
     { id = "grove", name = "Grove Street (Casa do CJ - LS)", x = 2495.3, y = -1686.0, z = 13.8 },
     { id = "ls_airport", name = "Aeroporto de Los Santos", x = 1958.0, y = -2183.5, z = 13.8 },
     { id = "santa_maria", name = "Praia / Pier Santa Maria (LS)", x = 385.5, y = -2032.0, z = 8.0 },
@@ -300,6 +345,106 @@ M.TELEPORTS_BY_ID = {}
 for i = 1, #M.TELEPORTS do
     M.TELEPORTS_BY_ID[M.TELEPORTS[i].id] = M.TELEPORTS[i]
 end
+
+M.MAP_POI_CATEGORIES = {
+    { id = "pay_n_spray", label = "Pay 'n' Spray", tag = "P", r = 255, g = 135, b = 45 },
+    { id = "ammu_nation", label = "Ammu-Nation", tag = "A", r = 240, g = 75, b = 75 },
+    { id = "clothes", label = "Roupas CJ", tag = "R", r = 195, g = 115, b = 255 },
+    { id = "restaurant", label = "Fast-Food", tag = "F", r = 255, g = 210, b = 60 },
+    { id = "safehouse", label = "Safehouses", tag = "S", r = 75, g = 230, b = 105 },
+    { id = "hospital", label = "Hospitais", tag = "H", r = 255, g = 115, b = 155 },
+    { id = "police_station", label = "Delegacias", tag = "D", r = 75, g = 160, b = 255 },
+    { id = "stunt", label = "Arenas Stunt", tag = "T", r = 255, g = 165, b = 30 },
+}
+
+M.MAP_POI_CATEGORY_BY_ID = {}
+for i = 1, #M.MAP_POI_CATEGORIES do
+    local cat = M.MAP_POI_CATEGORIES[i]
+    M.MAP_POI_CATEGORY_BY_ID[cat.id] = cat
+end
+
+M.FALLBACK_MAP_POIS = {
+    {
+        id = "stunt_verdant_megaramp",
+        name = "Megarampa Deserto (Verdant Meadows)",
+        category = "stunt",
+        x = 368.0,
+        y = 2504.0,
+        z = 78.2,
+    },
+    {
+        id = "stunt_santa_maria_park",
+        name = "Parque Stunt Oceanico (Santa Maria LS)",
+        category = "stunt",
+        x = 369.5,
+        y = -2174.0,
+        z = 7.8,
+    },
+    {
+        id = "stunt_chiliad_skyramp",
+        name = "Sky Ramp Monte Chiliad",
+        category = "stunt",
+        x = -2322.0,
+        y = -1632.5,
+        z = 483.7,
+    },
+    {
+        id = "safehouse_ls",
+        name = "Grove Street CJ House (LS)",
+        category = "safehouse",
+        x = 2495.3,
+        y = -1690.7,
+        z = 14.8,
+    },
+    {
+        id = "pns_idlewood",
+        name = "Pay 'n' Spray Idlewood",
+        category = "pay_n_spray",
+        x = 2063.4,
+        y = -1831.5,
+        z = 13.5,
+    },
+    {
+        id = "ammu_ls",
+        name = "Ammu-Nation Market (LS)",
+        category = "ammu_nation",
+        x = 1368.3,
+        y = -1279.8,
+        z = 13.5,
+    },
+    {
+        id = "binco_ls",
+        name = "Binco Ganton (LS)",
+        category = "clothes",
+        x = 2244.5,
+        y = -1665.4,
+        z = 15.5,
+    },
+    {
+        id = "burgershot_ls",
+        name = "Burger Shot Temple (LS)",
+        category = "restaurant",
+        x = 1199.2,
+        y = -918.1,
+        z = 43.1,
+    },
+    {
+        id = "ls_all_saints",
+        name = "All Saints General Hospital",
+        category = "hospital",
+        x = 1178.7,
+        y = -1323.8,
+        z = 14.1,
+    },
+    {
+        id = "lspd_pershing",
+        name = "LSPD Pershing Square",
+        category = "police_station",
+        x = 1552.5,
+        y = -1675.6,
+        z = 16.2,
+    },
+}
 
 M.WEATHER_PRESETS = {
     { id = 0, name = "0 - Ensolarado (LS)" },
@@ -344,6 +489,7 @@ M.ALLOWED_CONFIG_KEYS = {
     angry_ped_chance = true,
     angry_driver_chance = true,
     robbery_cooldown_sec = true,
+    armed_ped_chance = true,
 }
 
 return M

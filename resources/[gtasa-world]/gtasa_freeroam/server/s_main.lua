@@ -1,8 +1,10 @@
--- luacheck: globals root resourceRoot exports source client
+-- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals isElement getElementType getElementsByType getElementPosition setElementPosition
 -- luacheck: globals getElementRotation setElementRotation getElementInterior setElementInterior
 -- luacheck: globals getElementDimension setElementDimension setElementHealth setPedArmor
--- luacheck: globals getElementModel setElementModel getElementData setElementData
+-- luacheck: globals getElementModel setElementModel getElementData setElementData removeElementData
+-- luacheck: globals setElementVelocity setElementAngularVelocity setElementFrozen
+-- luacheck: globals setCameraInterior setCameraTarget setPedGravity
 -- luacheck: globals createVehicle destroyElement fixVehicle setVehicleColor setVehicleDamageProof
 -- luacheck: globals isVehicleDamageProof addVehicleUpgrade warpPedIntoVehicle removePedFromVehicle
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupants
@@ -10,7 +12,7 @@
 -- luacheck: globals giveWeapon takeAllWeapons addPedClothes removePedClothes getClothesByTypeIndex
 -- luacheck: globals setPedWearingJetpack isPedWearingJetpack
 -- luacheck: globals setWeather setTime setGravity getGravity setGameSpeed getGameSpeed
--- luacheck: globals addEvent addEventHandler triggerClientEvent getTickCount
+-- luacheck: globals addEvent addEventHandler triggerClientEvent getTickCount setTimer killTimer isTimer
 -- luacheck: globals outputChatBox outputDebugString getResourceFromName getResourceState
 -- luacheck: globals GtasaFreeroamData GtasaFreeroamLogic
 
@@ -32,6 +34,7 @@ local REMOTE_EVENTS = {
     "gtasa:fr:teleportPreset",
     "gtasa:fr:teleportCoords",
     "gtasa:fr:teleportPlayer",
+    "gtasa:fr:groundReady",
     "gtasa:fr:setWanted",
     "gtasa:fr:setWeather",
     "gtasa:fr:setTime",
@@ -46,6 +49,11 @@ end
 
 local vehicleTracker = GtasaFreeroamLogic.createVehicleTracker(GtasaFreeroamData.MAX_VEHICLES_PER_PLAYER)
 local rateLimiter = GtasaFreeroamLogic.createRateLimiter(GtasaFreeroamData.RATE_LIMIT_MS)
+local pendingGroundFreeze = {}
+local nextGroundToken = 0
+local stuntPadIndex = {}
+local currentWorldGravity = (type(getGravity) == "function" and getGravity()) or GtasaFreeroamData.DEFAULT_GRAVITY
+local isRevertingElementData = false
 
 local function isResourceRunning(resName)
     if type(getResourceFromName) ~= "function" then
@@ -61,7 +69,7 @@ local function isResourceRunning(resName)
     return true
 end
 
-local function validateRemote(actionName)
+local function validateClient(actionName)
     if not isElement(client) or getElementType(client) ~= "player" then
         return nil
     end
@@ -69,10 +77,18 @@ local function validateRemote(actionName)
         outputDebugString("[gtasa_freeroam] Evento remoto rejeitado (source invalido): " .. tostring(actionName), 2)
         return nil
     end
-    if not rateLimiter.allow(client, actionName, getTickCount()) then
+    return client
+end
+
+local function validateRemote(actionName)
+    local player = validateClient(actionName)
+    if not player then
         return nil
     end
-    return client
+    if not rateLimiter.allow(player, actionName, getTickCount()) then
+        return nil
+    end
+    return player
 end
 
 local function notify(player, msg, r, g, b)
@@ -102,20 +118,85 @@ local function setJetpack(player, enabled)
     return false
 end
 
-local function teleportPlayerSafely(player, x, y, z, interior, dimension)
+local function applyGravityToPlayer(player, g)
+    if isElement(player) and getElementType(player) == "player" then
+        if type(setPedGravity) == "function" then
+            setPedGravity(player, g)
+        end
+    end
+end
+
+local function applyWorldGravity(g)
+    currentWorldGravity = g
+    if type(setGravity) == "function" then
+        setGravity(g)
+    end
+    setElementData(resourceRoot, "gtasa:gravity", g)
+    local players = getElementsByType("player")
+    for i = 1, #players do
+        applyGravityToPlayer(players[i], g)
+    end
+    triggerClientEvent(root, "gtasa:fr:syncGravity", resourceRoot, g)
+end
+
+local function releaseGroundFreeze(player)
+    local entry = pendingGroundFreeze[player]
+    if not entry then
+        return
+    end
+    pendingGroundFreeze[player] = nil
+    if entry.timer and type(isTimer) == "function" and type(killTimer) == "function" then
+        if isTimer(entry.timer) then
+            killTimer(entry.timer)
+        end
+    end
+    if isElement(entry.element) and type(setElementFrozen) == "function" then
+        setElementFrozen(entry.element, false)
+    end
+    if isElement(player) and entry.element ~= player and type(setElementFrozen) == "function" then
+        setElementFrozen(player, false)
+    end
+end
+
+local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, awaitGroundHint, deckZHint)
+    local px, py = getElementPosition(player)
+    local dx = (tonumber(x) or 0) - (tonumber(px) or 0)
+    local dy = (tonumber(y) or 0) - (tonumber(py) or 0)
+    local jumpDist2D = math.sqrt(dx * dx + dy * dy)
+
+    releaseGroundFreeze(player)
+
     local targetInt = tonumber(interior) or 0
     local targetDim = tonumber(dimension) or 0
     local veh = getPedOccupiedVehicle(player)
-    if isElement(veh) and getPedOccupiedVehicleSeat(player) == 0 then
+    local movedVeh = nil
+
+    if isElement(veh) and getPedOccupiedVehicleSeat(player) == 0 and targetInt == 0 then
+        movedVeh = veh
+        local _, _, rz = getElementRotation(veh)
+        local targetRot = tonumber(rotZ)
+        if targetRot == nil then
+            targetRot = rz or 0
+        end
         setElementInterior(veh, targetInt)
         setElementDimension(veh, targetDim)
         setElementPosition(veh, x, y, z + 1.0)
+        setElementRotation(veh, 0, 0, targetRot)
+        if type(setElementVelocity) == "function" then
+            setElementVelocity(veh, 0, 0, 0)
+        end
+        if type(setElementAngularVelocity) == "function" then
+            setElementAngularVelocity(veh, 0, 0, 0)
+        end
         local occs = getVehicleOccupants(veh)
         if type(occs) == "table" then
             for _, occ in pairs(occs) do
                 if isElement(occ) then
                     setElementInterior(occ, targetInt)
                     setElementDimension(occ, targetDim)
+                    if type(setCameraInterior) == "function" and getElementType(occ) == "player" then
+                        setCameraInterior(occ, targetInt)
+                    end
                 end
             end
         end
@@ -123,8 +204,53 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension)
         if isElement(veh) then
             removePedFromVehicle(player)
         end
-        setElementInterior(player, targetInt, x, y, z)
+        setElementInterior(player, targetInt)
         setElementDimension(player, targetDim)
+        setElementPosition(player, x, y, z)
+        if tonumber(rotZ) ~= nil then
+            setElementRotation(player, 0, 0, tonumber(rotZ))
+        end
+        if type(setElementVelocity) == "function" then
+            setElementVelocity(player, 0, 0, 0)
+        end
+        if type(setCameraInterior) == "function" then
+            setCameraInterior(player, targetInt)
+        end
+        if type(setCameraTarget) == "function" then
+            setCameraTarget(player, player)
+        end
+    end
+
+    if targetInt == 0 and (awaitGroundHint == true or jumpDist2D > 250.0) then
+        local freezeTarget = movedVeh or player
+        if type(setElementFrozen) == "function" and isElement(freezeTarget) then
+            setElementFrozen(freezeTarget, true)
+            nextGroundToken = nextGroundToken + 1
+            local token = nextGroundToken
+            local safetyTimer = nil
+            if type(setTimer) == "function" then
+                safetyTimer = setTimer(function(p, expectedToken)
+                    local cur = pendingGroundFreeze[p]
+                    if cur and cur.token == expectedToken then
+                        releaseGroundFreeze(p)
+                    end
+                end, 5000, 1, player, token)
+            end
+            pendingGroundFreeze[player] = {
+                token = token,
+                element = freezeTarget,
+                timer = safetyTimer,
+            }
+            triggerClientEvent(
+                player,
+                "gtasa:fr:awaitGround",
+                resourceRoot,
+                token,
+                x,
+                y,
+                tonumber(deckZHint) or z
+            )
+        end
     end
 end
 
@@ -437,7 +563,18 @@ local function handleTeleportPreset(presetId)
         notify(player, "Destino de teleporte invalido.", 230, 80, 80)
         return
     end
-    teleportPlayerSafely(player, loc.x, loc.y, loc.z, 0, 0)
+    local tx, ty, tz = loc.x, loc.y, loc.z
+    if type(loc.pads) == "table" and #loc.pads > 0 then
+        local nextIdx = ((stuntPadIndex[loc.id] or 0) % #loc.pads) + 1
+        stuntPadIndex[loc.id] = nextIdx
+        local pad = loc.pads[nextIdx]
+        if type(pad) == "table" then
+            tx = tonumber(pad[1]) or tx
+            ty = tonumber(pad[2]) or ty
+            tz = tonumber(pad[3]) or tz
+        end
+    end
+    teleportPlayerSafely(player, tx, ty, tz, 0, 0, loc.rot, loc.awaitGround == true, loc.deckZ)
     notify(player, "Teleportado para " .. loc.name .. "!")
 end
 
@@ -451,7 +588,7 @@ local function handleTeleportCoords(x, y, z)
         notify(player, "Coordenadas fora dos limites do mapa.", 230, 80, 80)
         return
     end
-    teleportPlayerSafely(player, nx, ny, nz, 0, 0)
+    teleportPlayerSafely(player, nx, ny, nz, 0, 0, nil, false, nz)
     notify(player, string.format("Teleportado para (%.0f, %.0f).", nx, ny))
 end
 
@@ -478,8 +615,19 @@ local function handleTeleportPlayer(targetName)
     local tx, ty, tz = getElementPosition(target)
     local tInt = getElementInterior(target) or 0
     local tDim = getElementDimension(target) or 0
-    teleportPlayerSafely(player, tx + 2.0, ty + 2.0, tz + 0.5, tInt, tDim)
+    teleportPlayerSafely(player, tx + 2.0, ty + 2.0, tz + 0.5, tInt, tDim, nil, tInt == 0, tz)
     notify(player, "Teleportado ate " .. tostring(targetName) .. "!")
+end
+
+local function handleGroundReady(token)
+    local player = validateClient("groundReady")
+    if not player then
+        return
+    end
+    local entry = pendingGroundFreeze[player]
+    if entry and entry.token == tonumber(token) then
+        releaseGroundFreeze(player)
+    end
 end
 
 local function handleSetWanted(stars)
@@ -582,9 +730,7 @@ local function handleSetChaos(kind, value)
             notify(player, "Gravidade fora do limite (0.001 - 0.05).", 230, 80, 80)
             return
         end
-        if type(setGravity) == "function" then
-            setGravity(g)
-        end
+        applyWorldGravity(g)
         outputChatBox(
             string.format("[Sandbox] %s alterou a gravidade para %.3f.", getPlayerName(player) or "Player", g),
             root,
@@ -633,8 +779,9 @@ local function handleRequestStatus()
 end
 
 local function handlePlayerJoin()
+    applyGravityToPlayer(source, currentWorldGravity)
     outputChatBox(
-        "[Sandbox] Pressione F1 (ou /menu) para abrir o ModMenu | M para Mapa Interativo | F11 para Radar.",
+        "[Sandbox] Pressione F1 (ou /menu) para abrir o ModMenu | M para Mapa de Localizacao | F11 para Radar.",
         source,
         110,
         220,
@@ -642,8 +789,24 @@ local function handlePlayerJoin()
     )
 end
 
+local function handlePlayerResourceStart(loadedResource)
+    if loadedResource == resource and isElement(source) then
+        applyGravityToPlayer(source, currentWorldGravity)
+        triggerClientEvent(source, "gtasa:fr:syncGravity", resourceRoot, currentWorldGravity)
+    end
+end
+
+local function handlePlayerSpawn()
+    applyGravityToPlayer(source, currentWorldGravity)
+end
+
+local function handlePlayerWasted()
+    releaseGroundFreeze(source)
+end
+
 local function handlePlayerQuit()
     local player = source
+    releaseGroundFreeze(player)
     rateLimiter.clearPlayer(player)
     local list = vehicleTracker.popAllForPlayer(player)
     for i = 1, #list do
@@ -659,7 +822,32 @@ local function handleElementDestroy()
     end
 end
 
+local function handleElementDataChange(theKey, oldValue, _newValue)
+    if isRevertingElementData then
+        return
+    end
+    if client == nil then
+        return
+    end
+    if type(theKey) == "string" and string.sub(theKey, 1, 6) == "gtasa:" then
+        isRevertingElementData = true
+        if oldValue == nil and type(removeElementData) == "function" then
+            removeElementData(source, theKey)
+        else
+            setElementData(source, theKey, oldValue)
+        end
+        isRevertingElementData = false
+    end
+end
+
 local function handleResourceStop()
+    local frozenPlayers = {}
+    for p, _ in pairs(pendingGroundFreeze) do
+        table.insert(frozenPlayers, p)
+    end
+    for i = 1, #frozenPlayers do
+        releaseGroundFreeze(frozenPlayers[i])
+    end
     local all = vehicleTracker.popAll()
     for i = 1, #all do
         if isElement(all[i]) then
@@ -677,6 +865,7 @@ addEventHandler("gtasa:fr:giveWeapon", root, handleGiveWeapon)
 addEventHandler("gtasa:fr:teleportPreset", root, handleTeleportPreset)
 addEventHandler("gtasa:fr:teleportCoords", root, handleTeleportCoords)
 addEventHandler("gtasa:fr:teleportPlayer", root, handleTeleportPlayer)
+addEventHandler("gtasa:fr:groundReady", root, handleGroundReady)
 addEventHandler("gtasa:fr:setWanted", root, handleSetWanted)
 addEventHandler("gtasa:fr:setWeather", root, handleSetWeather)
 addEventHandler("gtasa:fr:setTime", root, handleSetTime)
@@ -685,6 +874,10 @@ addEventHandler("gtasa:fr:setChaos", root, handleSetChaos)
 addEventHandler("gtasa:fr:requestStatus", root, handleRequestStatus)
 
 addEventHandler("onPlayerJoin", root, handlePlayerJoin)
+addEventHandler("onPlayerResourceStart", root, handlePlayerResourceStart)
+addEventHandler("onPlayerSpawn", root, handlePlayerSpawn)
+addEventHandler("onPlayerWasted", root, handlePlayerWasted)
 addEventHandler("onPlayerQuit", root, handlePlayerQuit)
 addEventHandler("onElementDestroy", root, handleElementDestroy)
+addEventHandler("onElementDataChange", root, handleElementDataChange)
 addEventHandler("onResourceStop", resourceRoot, handleResourceStop)
