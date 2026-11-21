@@ -1002,6 +1002,32 @@ describe("mta_mock", function()
         fileClose(fhHandle)
         dbFree(qhHandle)
     end)
+
+    it("copies tables by value across multi-return exports and call() without corrupting visited", function()
+        local internalState = { a = 1, nested = { k = "orig" } }
+        mock.registerExport("gtasa_world", "multiReturnExport", function(tbl, code)
+            tbl.touched = true
+            return true, internalState, code or 200
+        end)
+
+        local inputTbl = { touched = false }
+        local okColon, retTbl, retCode = exports.gtasa_world:multiReturnExport(inputTbl, 200)
+        assert_true(okColon)
+        assert_eq(retTbl, { a = 1, nested = { k = "orig" } })
+        assert_eq(retCode, 200)
+        assert_false(inputTbl.touched)
+
+        retTbl.a = 999
+        retTbl.nested.k = "mutated"
+        assert_eq(internalState.a, 1)
+        assert_eq(internalState.nested.k, "orig")
+
+        local okCall, callTbl, callCode = call(getResourceFromName("gtasa_world"), "multiReturnExport", inputTbl, 200)
+        assert_true(okCall)
+        assert_eq(callTbl, { a = 1, nested = { k = "orig" } })
+        assert_eq(callCode, 200)
+        assert_false(inputTbl.touched)
+    end)
 end)
 
 local summary = runner.run()

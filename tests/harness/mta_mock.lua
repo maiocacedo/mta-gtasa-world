@@ -161,7 +161,8 @@ local function packAndCopyReturnValues(...)
     end
     local out = {}
     for i = 1, n do
-        out[i] = copyExportValue(select(i, ...))
+        local val = select(i, ...)
+        out[i] = copyExportValue(val)
     end
     return unpack(out, 1, n)
 end
@@ -2050,7 +2051,8 @@ function api.call(resourceOrName, fnName, ...)
     local argc = select("#", ...)
     local copiedArgs = {}
     for i = 1, argc do
-        copiedArgs[i] = copyExportValue(select(i, ...))
+        local val = select(i, ...)
+        copiedArgs[i] = copyExportValue(val)
     end
     return packAndCopyReturnValues(fn(unpack(copiedArgs, 1, argc)))
 end
