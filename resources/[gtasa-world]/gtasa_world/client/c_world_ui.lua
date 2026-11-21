@@ -1,0 +1,431 @@
+-- luacheck: globals root resourceRoot localPlayer source
+-- luacheck: globals isElement getElementType getElementPosition setElementRotation getElementData
+-- luacheck: globals isPedDead getPedWeapon isElementSyncer setPedControlState setPedAimTarget
+-- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent
+-- luacheck: globals getTickCount setTimer bindKey
+-- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor
+-- luacheck: globals GtasaWorldData
+
+local menuState = {
+    open = false,
+    category = nil,
+    storeId = nil,
+    items = {},
+    selected = 1,
+}
+
+local overlayState = {
+    label = nil,
+    untilTick = 0,
+}
+
+local robberyHudState = {
+    storeId = nil,
+    state = nil,
+    untilTick = 0,
+}
+
+local toastState = {
+    text = nil,
+    r = 230,
+    g = 220,
+    b = 120,
+    untilTick = 0,
+}
+
+local clientConfig = {
+    friendly_fire = true,
+}
+
+local lastAimTriggerTick = 0
+local lastShotTriggerTick = 0
+local combatClerks = {}
+
+local function isFirearmWeapon(weaponId)
+    local id = tonumber(weaponId)
+    if not id or math.floor(id) ~= id then
+        return false
+    end
+    if GtasaWorldData and type(GtasaWorldData.isFirearmWeapon) == "function" then
+        return GtasaWorldData.isFirearmWeapon(id)
+    end
+    return id >= 22 and id <= 38
+end
+
+addEvent("gtasa:world:openMenu", true)
+addEvent("gtasa:world:showOverlay", true)
+addEvent("gtasa:world:notify", true)
+addEvent("gtasa:world:robberyUpdate", true)
+addEvent("gtasa:world:clerkCombat", true)
+addEvent("gtasa:world:syncConfig", true)
+
+local function buildMenuItems(category)
+    local list = {}
+    if not GtasaWorldData then
+        return list
+    end
+    if category == "ammu_nation" then
+        for i = 1, #GtasaWorldData.AMMU_CATALOG do
+            local it = GtasaWorldData.AMMU_CATALOG[i]
+            table.insert(list, {
+                id = it.id,
+                label = string.format("%s - $%d", it.name, it.price),
+            })
+        end
+    elseif category == "restaurant" then
+        for i = 1, #GtasaWorldData.FOOD_CATALOG do
+            local it = GtasaWorldData.FOOD_CATALOG[i]
+            table.insert(list, {
+                id = it.id,
+                label = string.format("%s - $%d", it.name, it.price),
+            })
+        end
+    elseif category == "safehouse" then
+        for i = 1, #GtasaWorldData.SAFEHOUSE_SKINS do
+            local sid = GtasaWorldData.SAFEHOUSE_SKINS[i]
+            table.insert(list, {
+                id = sid,
+                label = string.format("Skin #%d", sid),
+            })
+        end
+    end
+    return list
+end
+
+local function closeMenu()
+    menuState.open = false
+    menuState.category = nil
+    menuState.storeId = nil
+    menuState.items = {}
+    menuState.selected = 1
+end
+
+addEventHandler("gtasa:world:openMenu", resourceRoot, function(category, storeId)
+    menuState.category = category
+    menuState.storeId = storeId
+    menuState.items = buildMenuItems(category)
+    menuState.selected = 1
+    menuState.open = (#menuState.items > 0)
+end)
+
+addEventHandler("gtasa:world:showOverlay", resourceRoot, function(label, durationMs)
+    closeMenu()
+    overlayState.label = tostring(label or "")
+    overlayState.untilTick = getTickCount() + (tonumber(durationMs) or 3000)
+end)
+
+addEventHandler("gtasa:world:notify", resourceRoot, function(msg, r, g, b)
+    toastState.text = tostring(msg or "")
+    toastState.r = tonumber(r) or 230
+    toastState.g = tonumber(g) or 220
+    toastState.b = tonumber(b) or 120
+    toastState.untilTick = getTickCount() + 4000
+end)
+
+addEventHandler("gtasa:world:robberyUpdate", resourceRoot, function(data)
+    if type(data) ~= "table" then
+        return
+    end
+    if data.state == "completed" or data.state == "idle" or data.state == "cancelled" then
+        robberyHudState.storeId = nil
+        robberyHudState.state = nil
+        robberyHudState.untilTick = 0
+        return
+    end
+    robberyHudState.storeId = data.storeId
+    robberyHudState.state = data.state
+    local dur = tonumber(data.durationMs) or tonumber(data.windowMs) or 3000
+    robberyHudState.untilTick = getTickCount() + dur
+end)
+
+addEventHandler("gtasa:world:syncConfig", resourceRoot, function(cfg)
+    if type(cfg) == "table" and cfg.friendly_fire ~= nil then
+        clientConfig.friendly_fire = (cfg.friendly_fire == true)
+    end
+end)
+
+addEventHandler("gtasa:world:clerkCombat", resourceRoot, function(ped, targetPlayer, active)
+    if not isElement(ped) then
+        return
+    end
+    if active == true and isElement(targetPlayer) then
+        combatClerks[ped] = { target = targetPlayer, firePulse = false }
+    else
+        combatClerks[ped] = nil
+        setPedControlState(ped, "aim_weapon", false)
+        setPedControlState(ped, "fire", false)
+    end
+end)
+
+addEventHandler("onClientPlayerDamage", localPlayer, function(attacker)
+    if clientConfig.friendly_fire == false
+        and isElement(attacker)
+        and attacker ~= localPlayer
+        and getElementType(attacker) == "player"
+    then
+        cancelEvent()
+    end
+end)
+
+addEventHandler("onClientPlayerTarget", localPlayer, function(targetElement)
+    if not isElement(targetElement) or getElementType(targetElement) ~= "ped" then
+        return
+    end
+    local storeId = getElementData(targetElement, "gtasa:clerkStoreId")
+    if type(storeId) ~= "string" or storeId == "" then
+        return
+    end
+    local weaponId = getPedWeapon(localPlayer) or 0
+    if not isFirearmWeapon(weaponId) then
+        return
+    end
+    local now = getTickCount()
+    if (now - lastAimTriggerTick) < 1000 then
+        return
+    end
+    lastAimTriggerTick = now
+    -- Only send storeId; server validates weapon, interior, distance, and cooldown
+    triggerServerEvent("gtasa:world:aimAtClerk", resourceRoot, storeId)
+end)
+
+addEventHandler("onClientPedDamage", resourceRoot, function(attacker, weapon)
+    if attacker ~= localPlayer then
+        return
+    end
+    if not isElement(source) or getElementType(source) ~= "ped" then
+        return
+    end
+    local storeId = getElementData(source, "gtasa:clerkStoreId")
+    if type(storeId) ~= "string" or storeId == "" then
+        return
+    end
+    local store = GtasaWorldData and GtasaWorldData.INTERIORS_BY_ID and GtasaWorldData.INTERIORS_BY_ID[storeId]
+    if store and store.category ~= "ammu_nation" then
+        return
+    end
+    local weaponId = tonumber(weapon) or getPedWeapon(localPlayer) or 0
+    if not isFirearmWeapon(weaponId) then
+        return
+    end
+    local now = getTickCount()
+    if (now - lastShotTriggerTick) < 1000 then
+        return
+    end
+    lastShotTriggerTick = now
+    triggerServerEvent("gtasa:world:shotClerk", resourceRoot, storeId)
+end)
+
+addEventHandler("onClientResourceStart", resourceRoot, function()
+    triggerServerEvent("gtasa:world:clientReady", resourceRoot)
+end)
+
+local function moveMenuSelection(delta)
+    if not menuState.open or #menuState.items == 0 then
+        return
+    end
+    local nextIdx = menuState.selected + delta
+    if nextIdx < 1 then
+        nextIdx = #menuState.items
+    elseif nextIdx > #menuState.items then
+        nextIdx = 1
+    end
+    menuState.selected = nextIdx
+end
+
+local function confirmMenuSelection()
+    if not menuState.open or #menuState.items == 0 then
+        return
+    end
+    local item = menuState.items[menuState.selected]
+    if not item then
+        return
+    end
+    if menuState.category == "ammu_nation" then
+        triggerServerEvent("gtasa:world:buyAmmu", resourceRoot, item.id, menuState.storeId)
+    elseif menuState.category == "restaurant" then
+        triggerServerEvent("gtasa:world:buyFood", resourceRoot, item.id, menuState.storeId)
+    elseif menuState.category == "safehouse" then
+        triggerServerEvent("gtasa:world:setSkin", resourceRoot, item.id)
+    end
+end
+
+local function tryClaimRegister()
+    if isPedDead(localPlayer) then
+        return
+    end
+    local now = getTickCount()
+    if robberyHudState.state == "register_open" and robberyHudState.storeId and now <= robberyHudState.untilTick then
+        triggerServerEvent("gtasa:world:claimRegister", resourceRoot, robberyHudState.storeId)
+    end
+end
+
+bindKey("arrow_u", "down", function()
+    moveMenuSelection(-1)
+end)
+bindKey("arrow_d", "down", function()
+    moveMenuSelection(1)
+end)
+bindKey("enter", "down", confirmMenuSelection)
+bindKey("backspace", "down", closeMenu)
+bindKey("e", "down", tryClaimRegister)
+
+local function updateCombatClerks()
+    for ped, info in pairs(combatClerks) do
+        if not isElement(ped) or isPedDead(ped) or not isElement(info.target) or isPedDead(info.target) then
+            if isElement(ped) then
+                setPedControlState(ped, "aim_weapon", false)
+                setPedControlState(ped, "fire", false)
+            end
+            combatClerks[ped] = nil
+        elseif isElementSyncer(ped) then
+            local px, py = getElementPosition(ped)
+            local tx, ty, tz = getElementPosition(info.target)
+            local rotZ = -math.deg(math.atan2(tx - px, ty - py))
+            setElementRotation(ped, 0, 0, rotZ)
+            setPedAimTarget(ped, tx, ty, tz)
+            setPedControlState(ped, "aim_weapon", true)
+            info.firePulse = not info.firePulse
+            setPedControlState(ped, "fire", info.firePulse)
+        end
+    end
+end
+
+setTimer(updateCombatClerks, 150, 0)
+
+local function renderWorldHud()
+    local sw, sh = guiGetScreenSize()
+    local now = getTickCount()
+
+    -- WASTED / BUSTED overlay
+    if overlayState.label and now <= overlayState.untilTick then
+        local color = tocolor(220, 40, 40, 240)
+        if overlayState.label == "BUSTED" then
+            color = tocolor(70, 140, 240, 240)
+        end
+        dxDrawRectangle(0, sh * 0.38, sw, sh * 0.16, tocolor(0, 0, 0, 170))
+        dxDrawText(
+            overlayState.label,
+            0,
+            sh * 0.38,
+            sw,
+            sh * 0.54,
+            color,
+            3.0,
+            "pricedown",
+            "center",
+            "center"
+        )
+    end
+
+    -- Robbery status bar
+    if robberyHudState.state and now <= robberyHudState.untilTick then
+        local msg = nil
+        if robberyHudState.state == "in_progress" then
+            msg = "ASSALTO EM ANDAMENTO - FIQUE NA LOJA!"
+        elseif robberyHudState.state == "register_open" then
+            msg = "CAIXA ABERTO - PRESSIONE [E] NO BALCAO!"
+        end
+        if msg then
+            dxDrawRectangle(sw * 0.30, sh * 0.10, sw * 0.40, 34, tocolor(0, 0, 0, 180))
+            dxDrawText(
+                msg,
+                sw * 0.30,
+                sh * 0.10,
+                sw * 0.70,
+                sh * 0.10 + 34,
+                tocolor(250, 210, 60, 255),
+                1.1,
+                "default-bold",
+                "center",
+                "center"
+            )
+        end
+    end
+
+    -- Brief toast notification
+    if toastState.text and toastState.text ~= "" and now <= toastState.untilTick then
+        dxDrawRectangle(sw * 0.25, sh * 0.86, sw * 0.50, 30, tocolor(0, 0, 0, 165))
+        dxDrawText(
+            toastState.text,
+            sw * 0.25,
+            sh * 0.86,
+            sw * 0.75,
+            sh * 0.86 + 30,
+            tocolor(toastState.r, toastState.g, toastState.b, 255),
+            1.0,
+            "default-bold",
+            "center",
+            "center"
+        )
+    end
+
+    -- Shop / Safehouse Menu
+    if menuState.open and #menuState.items > 0 then
+        local boxW = 320
+        local rowH = 28
+        local headerH = 38
+        local footerH = 26
+        local boxH = headerH + (#menuState.items * rowH) + footerH
+        local bx = 36
+        local by = math.floor((sh - boxH) * 0.5)
+
+        dxDrawRectangle(bx, by, boxW, boxH, tocolor(15, 15, 20, 215))
+        dxDrawRectangle(bx, by, boxW, headerH, tocolor(35, 35, 45, 240))
+
+        local title = "MENU"
+        if menuState.category == "ammu_nation" then
+            title = "AMMU-NATION"
+        elseif menuState.category == "restaurant" then
+            title = "FAST-FOOD"
+        elseif menuState.category == "safehouse" then
+            title = "SAFEHOUSE - SKINS"
+        end
+        dxDrawText(
+            title,
+            bx + 12,
+            by,
+            bx + boxW,
+            by + headerH,
+            tocolor(255, 215, 70, 255),
+            1.2,
+            "default-bold",
+            "left",
+            "center"
+        )
+
+        for i = 1, #menuState.items do
+            local ry = by + headerH + ((i - 1) * rowH)
+            local isSel = (i == menuState.selected)
+            if isSel then
+                dxDrawRectangle(bx + 4, ry, boxW - 8, rowH - 2, tocolor(220, 180, 40, 180))
+            end
+            dxDrawText(
+                menuState.items[i].label,
+                bx + 14,
+                ry,
+                bx + boxW - 10,
+                ry + rowH,
+                isSel and tocolor(15, 15, 15, 255) or tocolor(235, 235, 235, 240),
+                1.0,
+                "default-bold",
+                "left",
+                "center"
+            )
+        end
+
+        dxDrawText(
+            "[Setas] Navegar  [Enter] Comprar  [Backspace] Fechar",
+            bx + 10,
+            by + boxH - footerH,
+            bx + boxW - 10,
+            by + boxH,
+            tocolor(180, 180, 180, 220),
+            0.9,
+            "default",
+            "center",
+            "center"
+        )
+    end
+end
+
+addEventHandler("onClientRender", root, renderWorldHud)

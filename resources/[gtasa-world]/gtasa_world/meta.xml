@@ -1,0 +1,20 @@
+<meta>
+    <info author="Equipe GTASA World" version="1.0.0" name="GTASA World" type="script" />
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <oop>false</oop>
+    <download_priority_group>10</download_priority_group>
+
+    <include resource="gtasa_core" />
+
+    <script src="shared/g_world_data.lua" type="shared" cache="false" />
+    <script src="server/s_world_logic.lua" type="server" />
+    <script src="server/s_robbery_logic.lua" type="server" />
+    <script src="server/s_main.lua" type="server" />
+    <script src="client/c_world_ui.lua" type="client" cache="false" />
+
+    <export function="getNearestHospital" type="server" http="false" />
+    <export function="getNearestPoliceStation" type="server" http="false" />
+    <export function="triggerBustedRespawn" type="server" http="false" />
+    <export function="isEmergencyVehicle" type="server" http="false" />
+    <export function="getStoreRobberyState" type="server" http="false" />
+</meta>
