@@ -1,0 +1,25 @@
+<meta>
+    <info author="Equipe GTASA World" version="1.0.0" name="GTASA Police" type="script" />
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <oop>false</oop>
+    <download_priority_group>10</download_priority_group>
+
+    <include resource="gtasa_core" />
+    <include resource="gtasa_nav" />
+    <include resource="gtasa_world" />
+
+    <script src="shared/g_police_data.lua" type="shared" cache="false" />
+
+    <script src="server/s_police_logic.lua" type="server" />
+    <script src="server/s_main.lua" type="server" />
+
+    <script src="client/c_police_sync.lua" type="client" cache="false" />
+
+    <export function="getWantedLevel" type="server" http="false" />
+    <export function="setWantedLevel" type="server" http="false" />
+    <export function="addCrime" type="server" http="false" />
+    <export function="clearWantedLevel" type="server" http="false" />
+    <export function="isPolicePed" type="server" http="false" />
+    <export function="isPoliceVehicle" type="server" http="false" />
+    <export function="getActivePoliceCount" type="server" http="false" />
+</meta>
