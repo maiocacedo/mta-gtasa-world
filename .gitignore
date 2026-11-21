@@ -1,0 +1,7 @@
+/databases/
+/http-cache/
+/modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+resources/\[gtasa-world\]/gtasa_nav/assets/nav_graph.dat

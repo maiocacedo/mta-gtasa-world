@@ -1,0 +1,374 @@
+<acl>
+    <!--
+        Configuração padrão de ACL para MTA:SA 1.6.0.
+        Para dar permissão de Admin (/gtasa, debugscript, restart) a um jogador:
+        1. Crie a conta no console do servidor: addaccount <usuario> <senha>
+        2. Adicione <object name="user.<usuario>" /> dentro de <group name="Admin"> abaixo.
+        3. No jogo, faça login com: /login <usuario> <senha>
+    -->
+    <group name="Everyone">
+        <acl name="Default" />
+        <object name="user.*" />
+        <object name="resource.*" />
+    </group>
+
+    <group name="Moderator">
+        <acl name="Moderator" />
+        <object name="resource.mapcycler" />
+        <object name="resource.mapmanager" />
+        <object name="resource.votemanager" />
+    </group>
+
+    <group name="SuperModerator">
+        <acl name="Moderator" />
+        <acl name="SuperModerator" />
+    </group>
+
+    <group name="Admin">
+        <acl name="Moderator" />
+        <acl name="SuperModerator" />
+        <acl name="Admin" />
+        <acl name="RPC" />
+        <object name="resource.admin" />
+        <object name="resource.webadmin" />
+        <!-- Adicione contas de administradores aqui: -->
+        <!-- <object name="user.seu_usuario" /> -->
+    </group>
+
+    <group name="Console">
+        <acl name="Moderator" />
+        <acl name="SuperModerator" />
+        <acl name="Admin" />
+        <acl name="RPC" />
+        <object name="user.Console" />
+    </group>
+
+    <group name="RPC">
+        <acl name="RPC" />
+    </group>
+
+    <group name="GtasaCore">
+        <acl name="GtasaCore" />
+        <object name="resource.gtasa_core" />
+    </group>
+
+    <acl name="Default">
+        <right name="general.ModifyOtherObjects" access="false" />
+        <right name="general.http" access="false" />
+        <right name="command.start" access="false" />
+        <right name="command.stop" access="false" />
+        <right name="command.stopall" access="false" />
+        <right name="command.gamemode" access="false" />
+        <right name="command.changemode" access="false" />
+        <right name="command.changemap" access="false" />
+        <right name="command.stopmode" access="false" />
+        <right name="command.stopmap" access="false" />
+        <right name="command.skipmap" access="false" />
+        <right name="command.restart" access="false" />
+        <right name="command.refresh" access="false" />
+        <right name="command.refreshall" access="false" />
+        <right name="command.addaccount" access="false" />
+        <right name="command.delaccount" access="false" />
+        <right name="command.chgpass" access="false" />
+        <right name="command.shutdown" access="false" />
+        <right name="command.aexec" access="false" />
+        <right name="command.debugscript" access="false" />
+        <right name="command.upgrade" access="false" />
+        <right name="command.install" access="false" />
+        <right name="command.whois" access="false" />
+        <right name="command.whowas" access="false" />
+        <right name="command.sinfo" access="false" />
+        <right name="command.openports" access="false" />
+        <right name="command.aclrequest" access="false" />
+        <right name="command.authserial" access="false" />
+        <right name="command.kick" access="false" />
+        <right name="command.ban" access="false" />
+        <right name="command.banip" access="false" />
+        <right name="command.unban" access="false" />
+        <right name="command.unbanip" access="false" />
+        <right name="command.reloadbans" access="false" />
+        <right name="command.mute" access="false" />
+        <right name="command.unmute" access="false" />
+        <right name="command.setmap" access="false" />
+        <right name="command.setmode" access="false" />
+        <right name="command.loadmodule" access="false" />
+        <right name="command.unloadmodule" access="false" />
+        <right name="command.reloadmodule" access="false" />
+        <right name="command.reloadacl" access="false" />
+        <right name="command.run" access="false" />
+        <right name="command.srun" access="false" />
+        <right name="command.crun" access="false" />
+        <right name="command.gtasa" access="false" />
+        <right name="command.ver" access="true" />
+        <right name="command.me" access="true" />
+        <right name="command.say" access="true" />
+        <right name="command.teamsay" access="true" />
+        <right name="command.msg" access="true" />
+        <right name="command.nick" access="true" />
+        <right name="command.login" access="true" />
+        <right name="command.logout" access="true" />
+        <right name="command.register" access="true" />
+        <right name="command.help" access="true" />
+        <right name="function.executeCommandHandler" access="false" />
+        <right name="function.setPlayerMuted" access="false" />
+        <right name="function.addAccount" access="false" />
+        <right name="function.removeAccount" access="false" />
+        <right name="function.setAccountPassword" access="false" />
+        <right name="function.setAccountSerial" access="false" />
+        <right name="function.setAccountName" access="false" />
+        <right name="function.setAccountData" access="false" />
+        <right name="function.getAccountData" access="false" />
+        <right name="function.copyAccountData" access="false" />
+        <right name="function.getAccounts" access="false" />
+        <right name="function.getAccount" access="false" />
+        <right name="function.getAccountPlayer" access="false" />
+        <right name="function.getAccountSerial" access="false" />
+        <right name="function.getAccountID" access="false" />
+        <right name="function.getAccountIP" access="false" />
+        <right name="function.getAccountsBySerial" access="false" />
+        <right name="function.getAccountsByIP" access="false" />
+        <right name="function.getAccountsByData" access="false" />
+        <right name="function.addBan" access="false" />
+        <right name="function.removeBan" access="false" />
+        <right name="function.setBanAdmin" access="false" />
+        <right name="function.setBanReason" access="false" />
+        <right name="function.setBanNick" access="false" />
+        <right name="function.setUnbanTime" access="false" />
+        <right name="function.kickPlayer" access="false" />
+        <right name="function.banIP" access="false" />
+        <right name="function.banPlayer" access="false" />
+        <right name="function.banSerial" access="false" />
+        <right name="function.getBansXML" access="false" />
+        <right name="function.unbanIP" access="false" />
+        <right name="function.unbanSerial" access="false" />
+        <right name="function.reloadBans" access="false" />
+        <right name="function.getClientIP" access="false" />
+        <right name="function.setServerPassword" access="false" />
+        <right name="function.getServerPassword" access="false" />
+        <right name="function.setServerConfigSetting" access="false" />
+        <right name="function.setServerName" access="false" />
+        <right name="function.setMaxPlayers" access="false" />
+        <right name="function.setGameType" access="false" />
+        <right name="function.setMapName" access="false" />
+        <right name="function.setGlitchEnabled" access="false" />
+        <right name="function.setFPSLimit" access="false" />
+        <right name="function.setUnoccupiedVehicleDamage" access="false" />
+        <right name="function.callRemote" access="false" />
+        <right name="function.fetchRemote" access="false" />
+        <right name="function.startResource" access="false" />
+        <right name="function.stopResource" access="false" />
+        <right name="function.restartResource" access="false" />
+        <right name="function.createResource" access="false" />
+        <right name="function.copyResource" access="false" />
+        <right name="function.renameResource" access="false" />
+        <right name="function.deleteResource" access="false" />
+        <right name="function.addResourceMap" access="false" />
+        <right name="function.addResourceConfig" access="false" />
+        <right name="function.removeResourceFile" access="false" />
+        <right name="function.setResourceDefaultSetting" access="false" />
+        <right name="function.removeResourceDefaultSetting" access="false" />
+        <right name="function.redirectPlayer" access="false" />
+        <right name="function.aclReload" access="false" />
+        <right name="function.aclSave" access="false" />
+        <right name="function.aclCreate" access="false" />
+        <right name="function.aclDestroy" access="false" />
+        <right name="function.aclSetRight" access="false" />
+        <right name="function.aclRemoveRight" access="false" />
+        <right name="function.aclCreateGroup" access="false" />
+        <right name="function.aclDestroyGroup" access="false" />
+        <right name="function.aclGroupAddACL" access="false" />
+        <right name="function.aclGroupRemoveACL" access="false" />
+        <right name="function.aclGroupAddObject" access="false" />
+        <right name="function.aclGroupRemoveObject" access="false" />
+        <right name="function.refreshResources" access="false" />
+        <right name="function.updateResourceACLRequest" access="false" />
+        <right name="function.shutdown" access="false" />
+        <right name="function.loadstring" access="false" />
+        <right name="function.load" access="false" />
+        <right name="general.adminpanel" access="false" />
+        <right name="general.tab_players" access="false" />
+        <right name="general.tab_resources" access="false" />
+        <right name="general.tab_maps" access="false" />
+        <right name="general.tab_server" access="false" />
+        <right name="general.tab_bans" access="false" />
+        <right name="general.tab_adminchat" access="false" />
+    </acl>
+
+    <acl name="Moderator">
+        <right name="general.ModifyOtherObjects" access="false" />
+        <right name="command.gamemode" access="true" />
+        <right name="command.changemode" access="true" />
+        <right name="command.changemap" access="true" />
+        <right name="command.stopmode" access="true" />
+        <right name="command.stopmap" access="true" />
+        <right name="command.skipmap" access="true" />
+        <right name="command.kick" access="true" />
+        <right name="command.mute" access="true" />
+        <right name="command.unmute" access="true" />
+        <right name="command.whois" access="true" />
+        <right name="command.whowas" access="true" />
+        <right name="function.setPlayerMuted" access="true" />
+        <right name="function.kickPlayer" access="true" />
+        <right name="function.setGameType" access="true" />
+        <right name="function.setMapName" access="true" />
+        <right name="general.adminpanel" access="true" />
+        <right name="general.tab_players" access="true" />
+        <right name="general.tab_maps" access="true" />
+        <right name="general.tab_adminchat" access="true" />
+    </acl>
+
+    <acl name="SuperModerator">
+        <right name="general.ModifyOtherObjects" access="false" />
+        <right name="command.start" access="true" />
+        <right name="command.stop" access="true" />
+        <right name="command.restart" access="true" />
+        <right name="command.kick" access="true" />
+        <right name="command.ban" access="true" />
+        <right name="command.unban" access="true" />
+        <right name="command.reloadbans" access="true" />
+        <right name="command.mute" access="true" />
+        <right name="command.unmute" access="true" />
+        <right name="command.whois" access="true" />
+        <right name="command.whowas" access="true" />
+        <right name="command.setmap" access="true" />
+        <right name="command.setmode" access="true" />
+        <right name="function.setPlayerMuted" access="true" />
+        <right name="function.kickPlayer" access="true" />
+        <right name="function.banPlayer" access="true" />
+        <right name="function.addBan" access="true" />
+        <right name="function.removeBan" access="true" />
+        <right name="function.reloadBans" access="true" />
+        <right name="function.startResource" access="true" />
+        <right name="function.stopResource" access="true" />
+        <right name="function.restartResource" access="true" />
+        <right name="function.redirectPlayer" access="true" />
+        <right name="general.tab_resources" access="true" />
+        <right name="general.tab_bans" access="true" />
+    </acl>
+
+    <acl name="Admin">
+        <right name="general.ModifyOtherObjects" access="true" />
+        <right name="general.http" access="true" />
+        <right name="general.adminpanel" access="true" />
+        <right name="general.tab_players" access="true" />
+        <right name="general.tab_resources" access="true" />
+        <right name="general.tab_maps" access="true" />
+        <right name="general.tab_server" access="true" />
+        <right name="general.tab_bans" access="true" />
+        <right name="general.tab_adminchat" access="true" />
+        <right name="command.shutdown" access="true" />
+        <right name="command.install" access="true" />
+        <right name="command.upgrade" access="true" />
+        <right name="command.refresh" access="true" />
+        <right name="command.refreshall" access="true" />
+        <right name="command.addaccount" access="true" />
+        <right name="command.delaccount" access="true" />
+        <right name="command.chgpass" access="true" />
+        <right name="command.stopall" access="true" />
+        <right name="command.debugscript" access="true" />
+        <right name="command.aexec" access="true" />
+        <right name="command.reloadacl" access="true" />
+        <right name="command.aclrequest" access="true" />
+        <right name="command.authserial" access="true" />
+        <right name="command.sinfo" access="true" />
+        <right name="command.openports" access="true" />
+        <right name="command.banip" access="true" />
+        <right name="command.unbanip" access="true" />
+        <right name="command.reloadbans" access="true" />
+        <right name="command.loadmodule" access="true" />
+        <right name="command.unloadmodule" access="true" />
+        <right name="command.reloadmodule" access="true" />
+        <right name="command.run" access="true" />
+        <right name="command.srun" access="true" />
+        <right name="command.crun" access="true" />
+        <right name="command.gtasa" access="true" />
+        <right name="function.executeCommandHandler" access="true" />
+        <right name="function.setPlayerMuted" access="true" />
+        <right name="function.addAccount" access="true" />
+        <right name="function.removeAccount" access="true" />
+        <right name="function.setAccountPassword" access="true" />
+        <right name="function.setAccountSerial" access="true" />
+        <right name="function.setAccountName" access="true" />
+        <right name="function.setAccountData" access="true" />
+        <right name="function.getAccountData" access="true" />
+        <right name="function.copyAccountData" access="true" />
+        <right name="function.getAccounts" access="true" />
+        <right name="function.getAccount" access="true" />
+        <right name="function.getAccountPlayer" access="true" />
+        <right name="function.getAccountSerial" access="true" />
+        <right name="function.getAccountID" access="true" />
+        <right name="function.getAccountIP" access="true" />
+        <right name="function.getAccountsBySerial" access="true" />
+        <right name="function.getAccountsByIP" access="true" />
+        <right name="function.getAccountsByData" access="true" />
+        <right name="function.addBan" access="true" />
+        <right name="function.removeBan" access="true" />
+        <right name="function.setBanAdmin" access="true" />
+        <right name="function.setBanReason" access="true" />
+        <right name="function.setBanNick" access="true" />
+        <right name="function.setUnbanTime" access="true" />
+        <right name="function.kickPlayer" access="true" />
+        <right name="function.banIP" access="true" />
+        <right name="function.banPlayer" access="true" />
+        <right name="function.banSerial" access="true" />
+        <right name="function.getBansXML" access="true" />
+        <right name="function.unbanIP" access="true" />
+        <right name="function.unbanSerial" access="true" />
+        <right name="function.reloadBans" access="true" />
+        <right name="function.getClientIP" access="true" />
+        <right name="function.setServerPassword" access="true" />
+        <right name="function.getServerPassword" access="true" />
+        <right name="function.setServerConfigSetting" access="true" />
+        <right name="function.setServerName" access="true" />
+        <right name="function.setMaxPlayers" access="true" />
+        <right name="function.setGameType" access="true" />
+        <right name="function.setMapName" access="true" />
+        <right name="function.setGlitchEnabled" access="true" />
+        <right name="function.setFPSLimit" access="true" />
+        <right name="function.setUnoccupiedVehicleDamage" access="true" />
+        <right name="function.set" access="true" />
+        <right name="function.startResource" access="true" />
+        <right name="function.stopResource" access="true" />
+        <right name="function.restartResource" access="true" />
+        <right name="function.createResource" access="true" />
+        <right name="function.copyResource" access="true" />
+        <right name="function.renameResource" access="true" />
+        <right name="function.deleteResource" access="true" />
+        <right name="function.addResourceMap" access="true" />
+        <right name="function.addResourceConfig" access="true" />
+        <right name="function.removeResourceFile" access="true" />
+        <right name="function.setResourceDefaultSetting" access="true" />
+        <right name="function.removeResourceDefaultSetting" access="true" />
+        <right name="function.redirectPlayer" access="true" />
+        <right name="function.aclReload" access="true" />
+        <right name="function.aclSave" access="true" />
+        <right name="function.aclCreate" access="true" />
+        <right name="function.aclDestroy" access="true" />
+        <right name="function.aclSetRight" access="true" />
+        <right name="function.aclRemoveRight" access="true" />
+        <right name="function.aclCreateGroup" access="true" />
+        <right name="function.aclDestroyGroup" access="true" />
+        <right name="function.aclGroupAddACL" access="true" />
+        <right name="function.aclGroupRemoveACL" access="true" />
+        <right name="function.aclGroupAddObject" access="true" />
+        <right name="function.aclGroupRemoveObject" access="true" />
+        <right name="function.refreshResources" access="true" />
+        <right name="function.updateResourceACLRequest" access="true" />
+        <right name="function.shutdown" access="true" />
+        <right name="function.loadstring" access="true" />
+        <right name="function.load" access="true" />
+    </acl>
+
+    <acl name="RPC">
+        <right name="function.callRemote" access="true" />
+        <right name="function.fetchRemote" access="true" />
+    </acl>
+
+    <acl name="GtasaCore">
+        <!--
+            Permissoes dedicadas de menor privilegio para resource.gtasa_core.
+            dbConnect("sqlite", ":/gtasa_world.db") e hasObjectPermissionTo nao exigem ModifyOtherObjects.
+            Permissoes extras devem ser concedidas explicitamente via /aclrequest caso futuramente necessarias.
+        -->
+    </acl>
+</acl>

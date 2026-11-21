@@ -1,0 +1,25 @@
+services:
+  mta-server:
+    image: ghcr.io/luminaire1337/mtasa-docker:latest
+    container_name: mta-gtasa-world
+    restart: unless-stopped
+    tty: true
+    stdin_open: true
+    ports:
+      - "0.0.0.0:22003:22003/udp"
+      - "0.0.0.0:22005:22005/tcp"
+      - "0.0.0.0:22126:22126/udp"
+    volumes:
+      - ./config:/src/shared-config
+      - ./resources:/src/shared-resources
+      - ./http-cache:/src/shared-http-cache
+      - ./databases:/src/shared-databases
+
+  lua-test:
+    build:
+      context: .
+      dockerfile: tests/Dockerfile
+    profiles: ["test"]
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
