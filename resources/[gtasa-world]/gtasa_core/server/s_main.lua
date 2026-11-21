@@ -3,7 +3,7 @@
 -- luacheck: globals getElementInterior getElementDimension getElementHealth setElementHealth getPedArmor setPedArmor
 -- luacheck: globals getElementModel getPlayerName getPlayerSerial getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons getPedWeapon getPedTotalAmmo spawnPlayer fadeCamera setCameraTarget
--- luacheck: globals addPedClothes removePedClothes getPedClothes
+-- luacheck: globals addPedClothes removePedClothes getPedClothes getPedStat setPedStat
 -- luacheck: globals getPlayerAccount getAccountName isGuestAccount aclGetGroup isObjectInACLGroup
 -- luacheck: globals hasObjectPermissionTo addEvent addEventHandler removeEventHandler triggerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
@@ -60,28 +60,67 @@ local function initSettings()
     end
 end
 
-local function migratePlayersTableSchema()
+local MIGRATION_COLUMNS = {
+    { name = "clothes_json", ddl = "TEXT DEFAULT '{}'" },
+    { name = "stats_json", ddl = "TEXT DEFAULT '{}'" },
+}
+
+local function fetchPlayersColumnSet()
     if not dbConn then
-        return
+        return nil
     end
     local qh = dbQuery(dbConn, "PRAGMA table_info(players)")
     if not qh then
-        return
+        return nil
     end
     local cols = dbPoll(qh, -1)
     if type(cols) ~= "table" then
-        return
+        return nil
     end
-    local hasClothes = false
+    local colSet = {}
     for i = 1, #cols do
-        if type(cols[i]) == "table" and cols[i].name == "clothes_json" then
-            hasClothes = true
-            break
+        if type(cols[i]) == "table" and type(cols[i].name) == "string" then
+            colSet[string.lower(cols[i].name)] = true
         end
     end
-    if not hasClothes then
-        dbExec(dbConn, "ALTER TABLE players ADD COLUMN clothes_json TEXT DEFAULT '{}'")
+    return colSet
+end
+
+local function migratePlayersTableSchema()
+    local colSet = fetchPlayersColumnSet()
+    if not colSet then
+        dbTableReady = false
+        return false
     end
+    local hadMissing = false
+    for i = 1, #MIGRATION_COLUMNS do
+        local spec = MIGRATION_COLUMNS[i]
+        if not colSet[spec.name] then
+            hadMissing = true
+            local alterSql = string.format("ALTER TABLE players ADD COLUMN %s %s", spec.name, spec.ddl)
+            dbExec(dbConn, alterSql)
+        end
+    end
+    if not hadMissing then
+        return true
+    end
+    local updatedColSet = fetchPlayersColumnSet()
+    local allPresent = true
+    for i = 1, #MIGRATION_COLUMNS do
+        local spec = MIGRATION_COLUMNS[i]
+        if not updatedColSet or not updatedColSet[spec.name] then
+            outputDebugString(
+                "[gtasa_core] Falha ao migrar coluna '" .. spec.name .. "' na tabela players.",
+                1
+            )
+            allPresent = false
+        end
+    end
+    if not allPresent then
+        dbTableReady = false
+        return false
+    end
+    return true
 end
 
 local function initDatabase()
@@ -97,7 +136,7 @@ local function initDatabase()
         outputDebugString("[gtasa_core] Falha ao criar tabela players no SQLite; usando fallback em memoria.", 2)
         return
     end
-    migratePlayersTableSchema()
+    dbTableReady = migratePlayersTableSchema()
 end
 
 local function ensureDbTable()
@@ -109,6 +148,9 @@ local function ensureDbTable()
     end
     local ok = dbExec(dbConn, GtasaProfileLogic.CREATE_TABLE_SQL)
     dbTableReady = (ok == true)
+    if dbTableReady then
+        dbTableReady = migratePlayersTableSchema()
+    end
     return dbTableReady
 end
 
@@ -172,6 +214,12 @@ local function shallowCopyProfile(profile)
                     end
                 end
                 copy.weapons = wCopy
+            elseif (k == "clothes" or k == "stats") and type(v) == "table" then
+                local tCopy = {}
+                for tk, tv in pairs(v) do
+                    tCopy[tk] = tv
+                end
+                copy[k] = tCopy
             else
                 copy[k] = v
             end
@@ -261,6 +309,60 @@ local function applyProfileClothes(player, profile)
     end
 end
 
+local function collectPlayerStats(player, existingStats)
+    local stats = {}
+    if type(getPedStat) ~= "function" then
+        if type(existingStats) == "table" then
+            for k, v in pairs(existingStats) do
+                stats[k] = v
+            end
+        end
+        return stats
+    end
+    local statIds = GtasaProfileLogic.STAT_IDS
+    for i = 1, #statIds do
+        local statId = statIds[i]
+        local val = getPedStat(player, statId)
+        if type(val) == "number" then
+            local intVal = math.max(0, math.min(1000, math.floor(val)))
+            local defaultVal = (statId == 24) and 569 or 0
+            local hadExisting = type(existingStats) == "table" and existingStats[statId] ~= nil
+            if intVal ~= defaultVal or hadExisting then
+                stats[statId] = intVal
+            end
+        end
+    end
+    return stats
+end
+
+local function resetPlayerStatsToDefaults(player)
+    if type(setPedStat) ~= "function" then
+        return
+    end
+    local statIds = GtasaProfileLogic.STAT_IDS
+    for i = 1, #statIds do
+        local statId = statIds[i]
+        setPedStat(player, statId, (statId == 24) and 569 or 0)
+    end
+end
+
+local function applyProfileStats(player, profile)
+    if type(setPedStat) ~= "function" or type(profile.stats) ~= "table" then
+        return
+    end
+    if next(profile.stats) == nil then
+        return
+    end
+    local statIds = GtasaProfileLogic.STAT_IDS
+    for i = 1, #statIds do
+        local statId = statIds[i]
+        local val = profile.stats[statId]
+        if type(val) == "number" then
+            setPedStat(player, statId, math.max(0, math.min(1000, math.floor(val))))
+        end
+    end
+end
+
 local function syncProfileFromElement(player, profile)
     local x, y, z = getElementPosition(player)
     if type(x) == "number" and type(y) == "number" and type(z) == "number" then
@@ -305,10 +407,13 @@ local function syncProfileFromElement(player, profile)
         profile.clothes = {}
     end
     profile.clothes_json = GtasaProfileLogic.encodeClothesJson(profile.clothes)
+    profile.stats = collectPlayerStats(player, profile.stats)
+    profile.stats_json = GtasaProfileLogic.encodeStatsJson(profile.stats)
 end
 
 local function applyProfileToPlayer(player, profile)
     spawnPlayer(player, profile.x, profile.y, profile.z, profile.rot, profile.skin, profile.interior, profile.dimension)
+    applyProfileStats(player, profile)
     setElementHealth(player, profile.health > 0 and profile.health or 100)
     setPedArmor(player, profile.armor)
     setPlayerMoney(player, profile.money)
@@ -593,7 +698,7 @@ function savePlayerProfile(player)
     memoryProfilesByKey[accountKey] = GtasaProfileLogic.rowToProfile(profile)
 
     if dbConn and ensureDbTable() then
-        local ok = dbExec(dbConn, GtasaProfileLogic.UPSERT_PLAYER_SQL, unpack(params, 1, 18))
+        local ok = dbExec(dbConn, GtasaProfileLogic.UPSERT_PLAYER_SQL, unpack(params, 1, 19))
         if not ok then
             outputDebugString(
                 "[gtasa_core] Falha em dbExec ao salvar perfil de " .. tostring(accountKey) .. "; mantido em memoria.",
@@ -722,6 +827,7 @@ local function handlePlayerLogin(_prevAcc, curAcc)
     end
 
     if shouldApplyToElement then
+        resetPlayerStatsToDefaults(player)
         applyProfileToPlayer(player, newProfile)
     elseif migrated then
         savePlayerProfile(player)
@@ -762,6 +868,7 @@ local function handlePlayerLogout(_prevAcc, curAcc)
         memoryProfilesByKey[serialKey] = GtasaProfileLogic.rowToProfile(profile)
     end
 
+    resetPlayerStatsToDefaults(player)
     applyProfileToPlayer(player, profile)
     triggerEvent("gtasa:onPlayerProfileLoaded", player, player, shallowCopyProfile(profile))
 end

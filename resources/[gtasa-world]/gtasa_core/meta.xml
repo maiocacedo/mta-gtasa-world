@@ -22,6 +22,7 @@
         <setting name="*enable_army_rhino" value="true" />
         <setting name="*minute_duration_ms" value="60000" />
         <setting name="*robbery_cooldown_sec" value="300" />
+        <setting name="*armed_ped_chance" value="0.12" />
     </settings>
 
     <export function="getConfig" type="server" http="false" />

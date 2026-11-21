@@ -4,6 +4,24 @@ local M = GtasaProfileLogic
 
 M.MAX_MONEY = 99999999
 
+M.STAT_WHITELIST = {
+    21, 22, 23, 24, 225,
+    69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    160, 223, 229, 230,
+}
+M.STAT_IDS = M.STAT_WHITELIST
+
+local SORTED_STAT_IDS = {
+    21, 22, 23, 24,
+    69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    160, 223, 225, 229, 230,
+}
+
+local VALID_STAT_IDS = {}
+for i = 1, #M.STAT_WHITELIST do
+    VALID_STAT_IDS[M.STAT_WHITELIST[i]] = true
+end
+
 M.DEFAULT_PROFILE = {
     x = 2495.3,
     y = -1688.2,
@@ -17,6 +35,7 @@ M.DEFAULT_PROFILE = {
     skin = 0,
     weapons = {},
     clothes = {},
+    stats = {},
     deaths = 0,
     arrests = 0,
     crimes = 0,
@@ -41,6 +60,7 @@ M.COLUMNS = {
     "crimes",
     "updated_at",
     "clothes_json",
+    "stats_json",
 }
 
 M.CREATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS players ("
@@ -61,12 +81,13 @@ M.CREATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS players ("
     .. "arrests INTEGER, "
     .. "crimes INTEGER, "
     .. "updated_at INTEGER, "
-    .. "clothes_json TEXT DEFAULT '{}')"
+    .. "clothes_json TEXT DEFAULT '{}', "
+    .. "stats_json TEXT DEFAULT '{}')"
 
 M.UPSERT_PLAYER_SQL = "INSERT OR REPLACE INTO players ("
     .. "account_key, last_nick, x, y, z, rot, interior, dimension, "
-    .. "money, health, armor, skin, weapons_json, deaths, arrests, crimes, updated_at, clothes_json"
-    .. ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    .. "money, health, armor, skin, weapons_json, deaths, arrests, crimes, updated_at, clothes_json, stats_json"
+    .. ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 M.SELECT_PLAYER_SQL = "SELECT * FROM players WHERE account_key = ?"
 
@@ -210,6 +231,61 @@ function M.decodeClothesJson(jsonStr)
     return clothes
 end
 
+function M.encodeStatsJson(statsMap)
+    if type(statsMap) ~= "table" then
+        return "{}"
+    end
+    local parts = {}
+    for i = 1, #SORTED_STAT_IDS do
+        local statId = SORTED_STAT_IDS[i]
+        local rawVal = statsMap[statId]
+        if rawVal == nil then
+            rawVal = statsMap[tostring(statId)]
+        end
+        if rawVal ~= nil then
+            local num = tonumber(rawVal)
+            if isFiniteNumber(num) then
+                local clamped = math.max(0, math.min(1000, math.floor(num)))
+                table.insert(parts, string.format('"%d":%d', statId, clamped))
+            end
+        end
+    end
+    if #parts == 0 then
+        return "{}"
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+function M.decodeStatsJson(jsonStr)
+    if type(jsonStr) ~= "string" then
+        return {}
+    end
+    local cleaned = trim(jsonStr)
+    if cleaned == "" or cleaned == "{}" then
+        return {}
+    end
+    if string.sub(cleaned, 1, 1) ~= "{" or string.sub(cleaned, -1) ~= "}" then
+        return {}
+    end
+    local inner = trim(string.sub(cleaned, 2, -2))
+    if inner == "" or string.find(inner, "[{}]") then
+        return {}
+    end
+
+    local stats = {}
+    for statStr, valStr in string.gmatch(inner, '"(%d+)"%s*:%s*(%-?%d+%.?%d*)') do
+        local statId = tonumber(statStr)
+        local val = tonumber(valStr)
+        if statId and VALID_STAT_IDS[statId] and isFiniteNumber(val) then
+            local intVal = math.floor(val)
+            if intVal == val and intVal >= 0 and intVal <= 1000 then
+                stats[statId] = intVal
+            end
+        end
+    end
+    return stats
+end
+
 function M.createDefaultProfile(accountKey, lastNick)
     local d = M.DEFAULT_PROFILE
     return {
@@ -229,12 +305,16 @@ function M.createDefaultProfile(accountKey, lastNick)
         weapons_json = "[]",
         clothes = {},
         clothes_json = "{}",
+        stats = {},
+        stats_json = "{}",
         deaths = d.deaths,
         arrests = d.arrests,
         crimes = d.crimes,
         updated_at = 0,
     }
 end
+
+M.makeDefaultProfile = M.createDefaultProfile
 
 function M.computeMoneyAdjustment(currentMoney, delta)
     local base = isFiniteNumber(currentMoney) and math.floor(currentMoney) or 0
@@ -310,6 +390,15 @@ function M.buildSaveParams(accountKey, lastNick, profile, nowTs)
         clothesJson = "{}"
     end
 
+    local statsJson
+    if type(p.stats) == "table" then
+        statsJson = M.encodeStatsJson(p.stats)
+    elseif type(p.stats_json) == "string" then
+        statsJson = M.encodeStatsJson(M.decodeStatsJson(p.stats_json))
+    else
+        statsJson = "{}"
+    end
+
     local deaths = isFiniteNumber(tonumber(p.deaths)) and math.max(0, math.floor(tonumber(p.deaths))) or d.deaths
     local arrests = isFiniteNumber(tonumber(p.arrests)) and math.max(0, math.floor(tonumber(p.arrests))) or d.arrests
     local crimes = isFiniteNumber(tonumber(p.crimes)) and math.max(0, math.floor(tonumber(p.crimes))) or d.crimes
@@ -335,6 +424,7 @@ function M.buildSaveParams(accountKey, lastNick, profile, nowTs)
         crimes,
         updatedAt,
         clothesJson,
+        statsJson,
     }
 end
 
@@ -361,6 +451,15 @@ function M.rowToProfile(row)
         clothes = {}
     end
 
+    local stats
+    if type(row.stats_json) == "string" then
+        stats = M.decodeStatsJson(row.stats_json)
+    elseif type(row.stats) == "table" then
+        stats = M.decodeStatsJson(M.encodeStatsJson(row.stats))
+    else
+        stats = {}
+    end
+
     return {
         account_key = tostring(row.account_key or "guest"),
         last_nick = tostring(row.last_nick or "Player"),
@@ -380,11 +479,15 @@ function M.rowToProfile(row)
         weapons_json = M.encodeWeaponsJson(weapons),
         clothes = clothes,
         clothes_json = M.encodeClothesJson(clothes),
+        stats = stats,
+        stats_json = M.encodeStatsJson(stats),
         deaths = isFiniteNumber(tonumber(row.deaths)) and math.max(0, math.floor(tonumber(row.deaths))) or d.deaths,
         arrests = isFiniteNumber(tonumber(row.arrests)) and math.max(0, math.floor(tonumber(row.arrests))) or d.arrests,
         crimes = isFiniteNumber(tonumber(row.crimes)) and math.max(0, math.floor(tonumber(row.crimes))) or d.crimes,
         updated_at = isFiniteNumber(tonumber(row.updated_at)) and math.floor(tonumber(row.updated_at)) or 0,
     }
 end
+
+M.hydrateProfileFromRow = M.rowToProfile
 
 return M

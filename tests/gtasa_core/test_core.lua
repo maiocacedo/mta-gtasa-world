@@ -12,6 +12,7 @@
 -- luacheck: globals getPlayerMoney setPlayerMoney givePlayerMoney takePlayerMoney getPlayerWantedLevel
 -- luacheck: globals setPlayerWantedLevel giveWeapon takeWeapon takeAllWeapons getPedWeapon getPedTotalAmmo
 -- luacheck: globals getPedWeaponSlot setPedWeaponSlot spawnPlayer fadeCamera setCameraTarget setPedAnimation
+-- luacheck: globals getPedStat setPedStat getPedGravity setPedGravity
 -- luacheck: globals getPlayerAccount getAccountName isGuestAccount aclGetGroup isObjectInACLGroup
 -- luacheck: globals hasObjectPermissionTo addEvent addEventHandler removeEventHandler cancelEvent wasEventCancelled
 -- luacheck: globals triggerEvent triggerClientEvent triggerServerEvent getTickCount setTimer killTimer isTimer
@@ -117,7 +118,8 @@ describe("gtasa_core :: g_config_schema", function()
         Schema = dofile(CORE_DIR .. "shared/g_config_schema.lua")
     end)
 
-    it("validates and parses all 9 runtime parameters with defaults and bounds", function()
+    it("validates and parses all 10 runtime parameters with defaults and bounds", function()
+        assert_eq(#Schema.KEYS, 10)
         local defaults = Schema.getDefaults()
         assert_eq(defaults.traffic_density, 1.0)
         assert_eq(defaults.ped_density, 1.0)
@@ -128,6 +130,7 @@ describe("gtasa_core :: g_config_schema", function()
         assert_eq(defaults.enable_army_rhino, true)
         assert_eq(defaults.minute_duration_ms, 60000)
         assert_eq(defaults.robbery_cooldown_sec, 300)
+        assert_eq(defaults.armed_ped_chance, 0.12)
 
         local ok, val = Schema.validateAndParse("traffic_density", "0.5")
         assert_true(ok)
@@ -164,6 +167,10 @@ describe("gtasa_core :: g_config_schema", function()
         ok, val = Schema.validateAndParse("robbery_cooldown_sec", "120")
         assert_true(ok)
         assert_eq(val, 120)
+
+        ok, val = Schema.validateAndParse("armed_ped_chance", "0.25")
+        assert_true(ok)
+        assert_near(val, 0.25, 1e-6)
     end)
 
     it("rejects unknown keys, out-of-range numbers, NaN, inf, and invalid types", function()
@@ -498,18 +505,21 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_eq(newBal, 500)
     end)
 
-    it("builds 18 SQLite save parameters (including clothes_json) and converts DB row back to profile", function()
+    it("builds 19 SQLite save parameters (including clothes_json and stats_json) and converts DB row back", function()
         local p = Profile.createDefaultProfile("SERIAL_123", "Sweet")
+        assert_eq(p.stats, {})
+        assert_eq(p.stats_json, "{}")
         p.money = 1200
         p.skin = 270
         p.weapons = { { id = 24, ammo = 50 } }
         p.clothes = { [0] = { tex = "tshirtwhite", mod = "tshirt" } }
+        p.stats = { [23] = 1000, [24] = 1000 }
         p.deaths = 2
         p.arrests = 1
         p.crimes = 5
 
         local params = Profile.buildSaveParams("SERIAL_123", "Sweet", p, 1700000000)
-        assert_eq(#params, 18)
+        assert_eq(#params, 19)
         assert_eq(params[1], "SERIAL_123")
         assert_eq(params[2], "Sweet")
         assert_near(params[3], 2495.3, 1e-4)
@@ -523,6 +533,7 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_eq(params[16], 5)
         assert_eq(params[17], 1700000000)
         assert_eq(params[18], '{"0":{"tex":"tshirtwhite","mod":"tshirt"}}')
+        assert_eq(params[19], '{"23":1000,"24":1000}')
 
         local row = {
             account_key = params[1],
@@ -543,6 +554,7 @@ describe("gtasa_core :: s_profile_logic", function()
             crimes = params[16],
             updated_at = params[17],
             clothes_json = params[18],
+            stats_json = params[19],
         }
         local loaded = Profile.rowToProfile(row)
         assert_eq(loaded.account_key, "SERIAL_123")
@@ -550,6 +562,8 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_eq(loaded.skin, 270)
         assert_eq(loaded.weapons, { { id = 24, ammo = 50 } })
         assert_eq(loaded.clothes[0], { tex = "tshirtwhite", mod = "tshirt" })
+        assert_eq(loaded.stats[23], 1000)
+        assert_eq(loaded.stats[24], 1000)
         assert_eq(loaded.deaths, 2)
         assert_eq(loaded.arrests, 1)
         assert_eq(loaded.crimes, 5)
@@ -568,6 +582,34 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_nil(decoded[99])
         assert_eq(Profile.decodeClothesJson("{}"), {})
         assert_eq(Profile.decodeClothesJson("corrupted"), {})
+    end)
+
+    it("encodes and decodes stats_json with numerical key order, 20-stat whitelist, and 0..1000 clamping", function()
+        assert_eq(Profile.encodeStatsJson(nil), "{}")
+        assert_eq(Profile.encodeStatsJson({}), "{}")
+        local encoded = Profile.encodeStatsJson({
+            [225] = 800,
+            [21] = -25,
+            [23] = 1500,
+            [69] = 1000,
+            [999] = 500,
+        })
+        assert_eq(encoded, '{"21":0,"23":1000,"69":1000,"225":800}')
+
+        local decoded = Profile.decodeStatsJson(encoded)
+        assert_eq(decoded[21], 0)
+        assert_eq(decoded[23], 1000)
+        assert_eq(decoded[69], 1000)
+        assert_eq(decoded[225], 800)
+        assert_nil(decoded[999])
+
+        local filtered = Profile.decodeStatsJson('{"24":1000,"999":500,"23":1500,"21":-5}')
+        assert_eq(filtered[24], 1000)
+        assert_nil(filtered[999])
+        assert_nil(filtered[23])
+        assert_nil(filtered[21])
+        assert_eq(Profile.decodeStatsJson("{}"), {})
+        assert_eq(Profile.decodeStatsJson("corrupted_json"), {})
     end)
 end)
 
@@ -1211,5 +1253,277 @@ describe("gtasa_core :: s_main integration (MTA mock)", function()
         assert_eq(mod0, "tshirt")
         assert_eq(tex16, "capgreen")
         assert_eq(mod16, "cap")
+    end)
+
+    it("migrates legacy players table idempotently (init 2x) and persists stats_json + 200 HP round-trip", function()
+        -- Seed a legacy 17-column players table (missing clothes_json and stats_json)
+        local conn = dbConnect("sqlite", ":/gtasa_world.db")
+        assert_true(
+            dbExec(
+                conn,
+                "CREATE TABLE players ("
+                    .. "account_key TEXT PRIMARY KEY, last_nick TEXT, x REAL, y REAL, z REAL, rot REAL, "
+                    .. "interior INTEGER, dimension INTEGER, money INTEGER, health REAL, armor REAL, "
+                    .. "skin INTEGER, weapons_json TEXT, deaths INTEGER, arrests INTEGER, crimes INTEGER, "
+                    .. "updated_at INTEGER)"
+            )
+        )
+
+        -- Run init 2x to verify idempotent schema migration
+        loadCoreMain()
+        triggerEvent("onResourceStop", resourceRoot, resource)
+        loadCoreMain()
+
+        local qh = dbQuery(conn, "PRAGMA table_info(players)")
+        local cols = dbPoll(qh, -1)
+        assert_eq(#cols, 19)
+        assert_eq(cols[18].name, "clothes_json")
+        assert_eq(cols[19].name, "stats_json")
+
+        -- Novice join must NOT overwrite default stat 24 (569)
+        local p = mock.createPlayer("BuffCJ", "SER_BUFF_CJ", { accountName = "buff_cj" })
+        triggerEvent("onPlayerJoin", p)
+        assert_eq(getPedStat(p, 24), 569)
+        assert_eq(getElementHealth(p), 100)
+
+        -- Upgrade stats (stat 24 = 1000 allows 200 HP)
+        assert_true(setPedStat(p, 24, 1000))
+        assert_true(setPedStat(p, 23, 1000))
+        assert_true(setPedStat(p, 69, 1000))
+        assert_true(setElementHealth(p, 200))
+        assert_eq(getElementHealth(p), 200)
+
+        triggerEvent("onPlayerQuit", p)
+        destroyElement(p)
+
+        -- Reconnect: applyProfileToPlayer must apply setPedStat BEFORE setElementHealth so 200 HP is restored
+        local pBack = mock.createPlayer("BuffCJ", "SER_BUFF_CJ", { accountName = "buff_cj" })
+        triggerEvent("onPlayerJoin", pBack)
+        assert_eq(getPedStat(pBack, 24), 1000)
+        assert_eq(getPedStat(pBack, 23), 1000)
+        assert_eq(getPedStat(pBack, 69), 1000)
+        assert_eq(getElementHealth(pBack), 200)
+    end)
+
+    it("verifies async ALTER TABLE via PRAGMA and marks dbTableReady = false when columns stay missing", function()
+        -- Seed a legacy 17-column players table (missing clothes_json and stats_json)
+        local conn = dbConnect("sqlite", ":/gtasa_world.db")
+        assert_true(
+            dbExec(
+                conn,
+                "CREATE TABLE players ("
+                    .. "account_key TEXT PRIMARY KEY, last_nick TEXT, x REAL, y REAL, z REAL, rot REAL, "
+                    .. "interior INTEGER, dimension INTEGER, money INTEGER, health REAL, armor REAL, "
+                    .. "skin INTEGER, weapons_json TEXT, deaths INTEGER, arrests INTEGER, crimes INTEGER, "
+                    .. "updated_at INTEGER)"
+            )
+        )
+
+        local origDbExec = _G.dbExec
+        local origOutputDebugString = _G.outputDebugString
+        local debugLogs = {}
+        local upsertCalls = 0
+        _G.outputDebugString = function(msg, level)
+            table.insert(debugLogs, { msg = tostring(msg), level = level })
+            return origOutputDebugString(msg, level)
+        end
+        _G.dbExec = function(c, sql, ...)
+            if type(sql) == "string" and string.find(sql, "ALTER TABLE players ADD COLUMN", 1, true) then
+                -- Simulate MTA 1.6 async dbExec returning true while SQLite ALTER fails silently
+                return true
+            end
+            if type(sql) == "string" and string.find(sql, "INSERT OR REPLACE INTO players", 1, true) then
+                upsertCalls = upsertCalls + 1
+            end
+            return origDbExec(c, sql, ...)
+        end
+
+        loadCoreMain()
+
+        local foundClothesErr = false
+        local foundStatsErr = false
+        for i = 1, #debugLogs do
+            if debugLogs[i].level == 1 then
+                if string.find(debugLogs[i].msg, "clothes_json", 1, true) then
+                    foundClothesErr = true
+                end
+                if string.find(debugLogs[i].msg, "stats_json", 1, true) then
+                    foundStatsErr = true
+                end
+            end
+        end
+        assert_true(foundClothesErr, "must log level-1 error when clothes_json remains missing after ALTER")
+        assert_true(foundStatsErr, "must log level-1 error when stats_json remains missing after ALTER")
+
+        local p = mock.createPlayer("LegacyAsync", "SER_ASYNC_FAIL")
+        triggerEvent("onPlayerJoin", p)
+        assert_true(savePlayerProfile(p))
+        assert_eq(upsertCalls, 0, "ensureDbTable() must return false when migration failed, avoiding broken UPSERT")
+
+        _G.dbExec = origDbExec
+        _G.outputDebugString = origOutputDebugString
+    end)
+
+    it("resets whitelist stats to native GTA:SA defaults on logout/login identity switch without leaking", function()
+        loadCoreMain()
+
+        -- 1. Join as guest (stats = {}, stat 24 = 569, stat 23 = 0)
+        local p = mock.createPlayer("StatSwitch", "SER_STAT_SWITCH")
+        triggerEvent("onPlayerJoin", p)
+        assert_eq(getPedStat(p, 24), 569)
+        assert_eq(getPedStat(p, 23), 0)
+
+        -- 2. Create existing account 'empty_acc' with stats = {} by logging in clean, then logging out
+        local guestAcc = getPlayerAccount(p)
+        mock.setPlayerAccount(p, "empty_acc")
+        local emptyAcc = getPlayerAccount(p)
+        triggerEvent("onPlayerLogin", p, guestAcc, emptyAcc)
+        assert_true(savePlayerProfile(p))
+        mock.setPlayerAccount(p, nil)
+        triggerEvent("onPlayerLogout", p, emptyAcc, getPlayerAccount(p))
+
+        -- 3. Login into brand-new account 'buff_acc' and raise stats to 1000
+        mock.setPlayerAccount(p, "buff_acc")
+        local buffAcc = getPlayerAccount(p)
+        triggerEvent("onPlayerLogin", p, getPlayerAccount(p), buffAcc)
+        assert_true(setPedStat(p, 24, 1000))
+        assert_true(setPedStat(p, 23, 1000))
+        assert_true(setPedStat(p, 69, 1000))
+        assert_true(setElementHealth(p, 200))
+        assert_eq(getElementHealth(p), 200)
+
+        -- 4. Logout from buff_acc -> guest has stats = {}; stats MUST reset to 24->569, 23->0, 69->0 (no leak!)
+        mock.setPlayerAccount(p, nil)
+        local guestAfterLogout = getPlayerAccount(p)
+        triggerEvent("onPlayerLogout", p, buffAcc, guestAfterLogout)
+        assert_eq(getPlayerProfile(p).account_key, "serial:SER_STAT_SWITCH")
+        assert_eq(getPedStat(p, 24), 569)
+        assert_eq(getPedStat(p, 23), 0)
+        assert_eq(getPedStat(p, 69), 0)
+        assert_eq(getElementHealth(p), 100)
+        assert_true(savePlayerProfile(p))
+        assert_nil(getPlayerProfile(p).stats[24])
+        assert_nil(getPlayerProfile(p).stats[23])
+
+        -- 5. Raise guest stats and login into existing 'empty_acc' (stats = {}) -> must also reset cleanly
+        assert_true(setPedStat(p, 24, 1000))
+        assert_true(setPedStat(p, 23, 1000))
+        mock.setPlayerAccount(p, "empty_acc")
+        triggerEvent("onPlayerLogin", p, guestAfterLogout, getPlayerAccount(p))
+        assert_eq(getPlayerProfile(p).account_key, "acc:empty_acc")
+        assert_eq(getPedStat(p, 24), 569)
+        assert_eq(getPedStat(p, 23), 0)
+        assert_eq(getElementHealth(p), 100)
+    end)
+
+    it("provides all Wave 1-3 MTA 1.6 mock harness functions cleanly", function()
+        local ped = createPed(105, 10, 20, 30)
+        assert_true(setPedAnimation(ped, "ROB_BANK", "SHP_HandsUp_Scr", -1, false, false, false, true, 100, true))
+        assert_not_nil(ped.animation)
+        assert_eq(ped.animation.block, "ROB_BANK")
+        assert_eq(ped.animation.anim, "SHP_HandsUp_Scr")
+        assert_eq(ped.animation.time, -1)
+        assert_eq(ped.animation.loop, false)
+        assert_eq(ped.animation.updatePosition, false)
+        assert_eq(ped.animation.interruptable, false)
+        assert_eq(ped.animation.freezeLastFrame, true)
+        assert_eq(ped.animation.blendTime, 100)
+        assert_eq(ped.animation.retainPedState, true)
+        assert_true(setPedAnimation(ped, "PED", "walk_civi"))
+        assert_eq(ped.animation.time, -1)
+        assert_eq(ped.animation.loop, true)
+        assert_eq(ped.animation.updatePosition, true)
+        assert_eq(ped.animation.interruptable, true)
+        assert_eq(ped.animation.freezeLastFrame, true)
+        assert_eq(ped.animation.blendTime, 250)
+        assert_eq(ped.animation.retainPedState, false)
+        assert_true(setPedAnimation(ped, false))
+        assert_nil(ped.animation)
+
+        assert_near(getPedGravity(ped), 0.008, 1e-6)
+        assert_true(setPedGravity(ped, 0.002))
+        assert_near(getPedGravity(ped), 0.002, 1e-6)
+
+        local bx, by, bz = _G.getPedBonePosition(ped, 8)
+        assert_near(bx, 10, 1e-6)
+        assert_near(by, 20, 1e-6)
+        assert_near(bz, 30.65, 1e-6)
+
+        assert_true(_G.setPedDoingGangDriveby(ped, true))
+        assert_true(_G.isPedDoingGangDriveby(ped))
+        assert_true(_G.setPedControlState(ped, "vehicle_fire", true))
+        assert_true(_G.getPedControlState(ped, "vehicle_fire"))
+        assert_true(_G.setPedAnalogControlState(ped, "accelerate", 0.75))
+        assert_near(_G.getPedAnalogControlState(ped, "accelerate"), 0.75, 1e-6)
+        assert_true(_G.setPedAimTarget(ped, 1, 2, 3))
+
+        local veh = createVehicle(432, 0, 0, 10)
+        assert_eq(_G.getVehicleMaxPassengers(veh), 0)
+        assert_true(_G.setVehicleTurretPosition(veh, 0.5, 0.1))
+        local tx, ty = _G.getVehicleTurretPosition(veh)
+        assert_near(tx, 0.5, 1e-6)
+        assert_near(ty, 0.1, 1e-6)
+
+        assert_true(_G.setElementAngularVelocity(veh, 0.1, 0.2, 0.3))
+        local avx, avy, avz = _G.getElementAngularVelocity(veh)
+        assert_near(avx, 0.1, 1e-6)
+        assert_near(avy, 0.2, 1e-6)
+        assert_near(avz, 0.3, 1e-6)
+
+        assert_true(_G.setElementFrozen(veh, true))
+        assert_true(_G.isElementFrozen(veh))
+        assert_false(_G.isVehicleBlown(veh))
+        assert_true(_G.setElementCollisionsEnabled(veh, false))
+        local mat = _G.getElementMatrix(veh)
+        assert_eq(#mat, 4)
+
+        assert_true(_G.addVehicleUpgrade(veh, 1010))
+        assert_eq(#_G.getVehicleUpgrades(veh), 1)
+        assert_eq(_G.getVehicleUpgradeSlotName(1010), "Nitro")
+        assert_true(#_G.getVehicleCompatibleUpgrades(veh) > 0)
+        assert_true(_G.removeVehicleUpgrade(veh, 1010))
+        assert_eq(#_G.getVehicleUpgrades(veh), 0)
+
+        assert_true(_G.setVehicleHeadLightColor(veh, 100, 150, 200))
+        local hr, hg, hb = _G.getVehicleHeadLightColor(veh)
+        assert_eq(hr, 100)
+        assert_eq(hg, 150)
+        assert_eq(hb, 200)
+        assert_eq(_G.getVehiclePaintjob(veh), 3)
+        assert_true(_G.setVehiclePaintjob(veh, 1))
+        assert_eq(_G.getVehiclePaintjob(veh), 1)
+        assert_true(_G.setVehiclePlateText(veh, "GROVE4LF99"))
+        assert_eq(_G.getVehiclePlateText(veh), "GROVE4LF")
+        assert_eq(_G.getVehicleOverrideLights(veh), 0)
+        assert_true(_G.setVehicleOverrideLights(veh, 2))
+        assert_eq(_G.getVehicleOverrideLights(veh), 2)
+        assert_true(_G.getVehicleEngineState(veh))
+        assert_true(_G.setVehicleEngineState(veh, false))
+        assert_false(_G.getVehicleEngineState(veh))
+        assert_false(_G.isVehicleLocked(veh))
+        assert_true(_G.setVehicleLocked(veh, true))
+        assert_true(_G.isVehicleLocked(veh))
+
+        assert_true(_G.isLineOfSightClear(0, 0, 0, 10, 10, 10))
+        mock.setLineOfSightHandler(function() return false end)
+        assert_false(_G.isLineOfSightClear(0, 0, 0, 10, 10, 10))
+        assert_false(_G.processLineOfSight(0, 0, 0, 10, 10, 10))
+        mock.setProcessLineOfSightHandler(function() return true, 5, 5, 5 end)
+        assert_true(_G.processLineOfSight(0, 0, 0, 10, 10, 10))
+        assert_eq(_G.getTrafficLightState(), 0)
+        assert_true(_G.setTrafficLightState(4))
+        assert_eq(_G.getTrafficLightState(), 4)
+
+        local snd = _G.playSFX3D("pain_a", 1, 90, 10, 20, 30, false)
+        assert_true(isElement(snd))
+        assert_true(setElementInterior(snd, 10))
+        assert_eq(getElementInterior(snd), 10)
+        assert_true(_G.setSoundMaxDistance(snd, 30))
+        assert_true(_G.setSoundVolume(snd, 0.8))
+        assert_true(_G.engineSetModelLODDistance(18450, 300))
+
+        local pCam = mock.createPlayer("CamP", "SER_CAM")
+        assert_true(_G.setCameraInterior(pCam, 5))
+        assert_eq(_G.getCameraInterior(pCam), 5)
     end)
 end)

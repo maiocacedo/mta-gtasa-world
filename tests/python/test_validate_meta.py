@@ -472,6 +472,103 @@ class ValidateMetaTests(unittest.TestCase):
                         f"Expected forbidden runtime extension error for <script src='{bad_script}'>, got: {errors}",
                     )
 
+    def test_valid_map_file_passes_including_scaled_non_collidable_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            meta = """<meta>
+    <oop>false</oop>
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <script src="server/s_main.lua" type="server" />
+    <map src="maps/stunt.map" dimension="0" />
+</meta>
+"""
+            map_xml = """<map version="1.0">
+    <object id="ramp_1" model="18450" posX="70.0" posY="2504.0" posZ="15.14" rotX="0.0" rotY="-16.0" rotZ="90.0" scale="1.0" collisions="true" />
+    <object id="ring_visual" model="13592" posX="-88.0" posY="2504.0" posZ="42.5" scale="2" collisions="false" />
+</map>
+"""
+            _create_resource(
+                base,
+                "gtasa_world",
+                meta,
+                {"server/s_main.lua": "-- ok\n", "maps/stunt.map": map_xml},
+            )
+            errors = validate_resources_dir(base)
+            self.assertEqual(errors, [])
+
+    def test_rejects_malformed_map_xml_and_non_map_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            meta = """<meta>
+    <oop>false</oop>
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <map src="maps/broken.map" dimension="0" />
+</meta>
+"""
+            _create_resource(
+                base,
+                "gtasa_badmap",
+                meta,
+                {"maps/broken.map": "<map><object model=\"18450\" posX=\"0\"></map>"},
+            )
+            errors = validate_resources_dir(base)
+            self.assertTrue(
+                any("XML malformado" in e and "maps/broken.map" in e for e in errors),
+                f"Expected malformed map XML error, got: {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            meta = """<meta>
+    <oop>false</oop>
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <map src="maps/wrong_root.map" dimension="0" />
+</meta>
+"""
+            _create_resource(
+                base,
+                "gtasa_wrongroot",
+                meta,
+                {"maps/wrong_root.map": "<notmap><object model=\"18450\" posX=\"0\" posY=\"0\" posZ=\"0\" /></notmap>"},
+            )
+            errors = validate_resources_dir(base)
+            self.assertTrue(
+                any("raiz <map>" in e and "maps/wrong_root.map" in e for e in errors),
+                f"Expected <map> root error, got: {errors}",
+            )
+
+    def test_rejects_map_object_with_invalid_model_coords_or_collidable_scale(self) -> None:
+        bad_objects = [
+            ("missing_model", '<object id="o1" posX="0" posY="0" posZ="10" />', "model"),
+            ("non_positive_model", '<object id="o2" model="0" posX="0" posY="0" posZ="10" />', "model"),
+            ("invalid_coord", '<object id="o3" model="18450" posX="abc" posY="0" posZ="10" />', "posX"),
+            ("missing_posZ", '<object id="o4" model="18450" posX="0" posY="0" />', "posZ"),
+            ("non_finite_rot", '<object id="o5" model="18450" posX="0" posY="0" posZ="10" rotY="nan" />', "rotY"),
+            ("scaled_with_collisions", '<object id="o6" model="18450" posX="0" posY="0" posZ="10" scale="2" collisions="true" />', "scale"),
+            ("scaled_default_collisions", '<object id="o7" model="18450" posX="0" posY="0" posZ="10" scale="1.5" />', "scale"),
+        ]
+        for case_name, obj_tag, expected_token in bad_objects:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    meta = """<meta>
+    <oop>false</oop>
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <map src="maps/bad_obj.map" dimension="0" />
+</meta>
+"""
+                    _create_resource(
+                        base,
+                        "gtasa_badobj",
+                        meta,
+                        {"maps/bad_obj.map": f"<map>{obj_tag}</map>"},
+                    )
+                    errors = validate_resources_dir(base)
+                    self.assertTrue(
+                        any("maps/bad_obj.map" in e and expected_token in e for e in errors),
+                        f"Case '{case_name}' expected '{expected_token}' error, got: {errors}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

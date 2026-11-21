@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -387,6 +388,92 @@ def _validate_src_path(
     return target_path
 
 
+def _validate_map_xml(
+    map_path: Path,
+    res_name: str,
+    src: str,
+    errors: list[str],
+) -> None:
+    try:
+        tree = ET.parse(map_path)
+    except ET.ParseError as exc:
+        errors.append(f'[{res_name}] XML malformado em <map src="{src}">: {exc}')
+        return
+
+    map_root = tree.getroot()
+    if map_root.tag != "map":
+        errors.append(
+            f'[{res_name}] <map src="{src}"> deve ter elemento raiz <map> (encontrado: <{map_root.tag}>)'
+        )
+        return
+
+    for idx, obj_elem in enumerate(map_root.findall("object"), start=1):
+        obj_id = obj_elem.attrib.get("id") or f"#{idx}"
+
+        raw_model = (obj_elem.attrib.get("model") or "").strip()
+        model_ok = False
+        if raw_model:
+            try:
+                model_val = int(raw_model)
+                model_ok = model_val > 0
+            except ValueError:
+                model_ok = False
+        if not model_ok:
+            errors.append(
+                f'[{res_name}] <map src="{src}"> <object id="{obj_id}"> com model invalido ou ausente: \'{raw_model}\' (esperado inteiro > 0)'
+            )
+
+        for coord_attr in ("posX", "posY", "posZ"):
+            raw_coord = (obj_elem.attrib.get(coord_attr) or "").strip()
+            coord_ok = False
+            if raw_coord:
+                try:
+                    cval = float(raw_coord)
+                    coord_ok = math.isfinite(cval)
+                except ValueError:
+                    coord_ok = False
+            if not coord_ok:
+                errors.append(
+                    f'[{res_name}] <map src="{src}"> <object id="{obj_id}"> com {coord_attr} invalido ou ausente: \'{raw_coord}\''
+                )
+
+        for rot_attr in ("rotX", "rotY", "rotZ"):
+            if rot_attr in obj_elem.attrib:
+                raw_rot = (obj_elem.attrib.get(rot_attr) or "").strip()
+                rot_ok = False
+                if raw_rot:
+                    try:
+                        rval = float(raw_rot)
+                        rot_ok = math.isfinite(rval)
+                    except ValueError:
+                        rot_ok = False
+                if not rot_ok:
+                    errors.append(
+                        f'[{res_name}] <map src="{src}"> <object id="{obj_id}"> com {rot_attr} invalido: \'{raw_rot}\''
+                    )
+
+        if "scale" in obj_elem.attrib:
+            raw_scale = (obj_elem.attrib.get("scale") or "").strip()
+            scale_val: float | None = None
+            if raw_scale:
+                try:
+                    parsed_scale = float(raw_scale)
+                    if math.isfinite(parsed_scale):
+                        scale_val = parsed_scale
+                except ValueError:
+                    scale_val = None
+            if scale_val is None:
+                errors.append(
+                    f'[{res_name}] <map src="{src}"> <object id="{obj_id}"> com scale invalido: \'{raw_scale}\''
+                )
+            else:
+                collisions_attr = (obj_elem.attrib.get("collisions") or "true").strip().lower()
+                if collisions_attr != "false" and abs(scale_val - 1.0) > 1e-6:
+                    errors.append(
+                        f'[{res_name}] <map src="{src}"> <object id="{obj_id}"> com scale=\'{raw_scale}\' e collisions!=\'false\' (scale deve ser 1.0 quando colisao estiver ativa)'
+                    )
+
+
 def validate_resource_dir(res_dir: Path) -> list[str]:
     """Valida um unico diretorio de resource contendo meta.xml."""
     errors: list[str] = []
@@ -468,7 +555,9 @@ def validate_resource_dir(res_dir: Path) -> list[str]:
                     f"[{res_name}] <{tag}> nao pode incluir banco/log de runtime no manifesto: {src}"
                 )
 
-            _validate_src_path(res_dir, res_name, tag, src, errors)
+            asset_path = _validate_src_path(res_dir, res_name, tag, src, errors)
+            if tag == "map" and asset_path is not None:
+                _validate_map_xml(asset_path, res_name, src, errors)
 
     for export_elem in root.findall("export"):
         fn_name = (export_elem.attrib.get("function") or "").strip()

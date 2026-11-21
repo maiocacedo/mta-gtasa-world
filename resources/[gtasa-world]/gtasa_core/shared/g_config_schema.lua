@@ -12,6 +12,7 @@ M.KEYS = {
     "enable_army_rhino",
     "minute_duration_ms",
     "robbery_cooldown_sec",
+    "armed_ped_chance",
 }
 
 M.SCHEMA = {
@@ -62,6 +63,12 @@ M.SCHEMA = {
         min = 30,
         max = 1800,
         default = 300,
+    },
+    armed_ped_chance = {
+        type = "number",
+        min = 0.0,
+        max = 1.0,
+        default = 0.12,
     },
 }
 

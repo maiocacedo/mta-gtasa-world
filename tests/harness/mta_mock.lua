@@ -254,6 +254,11 @@ local function initState()
         exportProxies = {},
         exportsTable = nil,
         accountAclGroups = {},
+        trafficLightState = 0,
+        lineOfSightHandler = nil,
+        processLineOfSightHandler = nil,
+        modelLodDistances = {},
+        clientCameraInterior = 0,
     }
 
     state.nextElementId = 1
@@ -494,6 +499,92 @@ function api.setElementVelocity(elem, vx, vy, vz)
     return true
 end
 
+function api.getElementAngularVelocity(elem)
+    if not isValidElement(elem) then
+        return false
+    end
+    local av = elem.angularVel or { 0, 0, 0 }
+    return av[1], av[2], av[3]
+end
+
+function api.setElementAngularVelocity(elem, rx, ry, rz)
+    if not isValidElement(elem) then
+        return false
+    end
+    elem.angularVel = { tonumber(rx) or 0, tonumber(ry) or 0, tonumber(rz) or 0 }
+    return true
+end
+
+function api.setElementFrozen(elem, frozenState)
+    if not isValidElement(elem) then
+        return false
+    end
+    elem.frozen = (frozenState == true)
+    return true
+end
+
+function api.isElementFrozen(elem)
+    if not isValidElement(elem) then
+        return false
+    end
+    return elem.frozen == true
+end
+
+function api.setElementCollisionsEnabled(elem, enabled)
+    if not isValidElement(elem) then
+        return false
+    end
+    elem.collisionsEnabled = (enabled ~= false)
+    return true
+end
+
+function api.areElementCollisionsEnabled(elem)
+    if not isValidElement(elem) then
+        return false
+    end
+    return elem.collisionsEnabled ~= false
+end
+
+function api.getElementMatrix(elem)
+    if not isValidElement(elem) then
+        return false
+    end
+    local rx = math.rad(elem.rot[1] or 0)
+    local ry = math.rad(elem.rot[2] or 0)
+    local rz = math.rad(elem.rot[3] or 0)
+    local cx, sx = math.cos(rx), math.sin(rx)
+    local cy, sy = math.cos(ry), math.sin(ry)
+    local cz, sz = math.cos(rz), math.sin(rz)
+    local rightX = cy * cz - sx * sy * sz
+    local rightY = cy * sz + sx * sy * cz
+    local rightZ = -cx * sy
+    local fwdX = -cx * sz
+    local fwdY = cx * cz
+    local fwdZ = sx
+    local upX = sy * cz + sx * cy * sz
+    local upY = sy * sz - sx * cy * cz
+    local upZ = cx * cy
+    return {
+        { rightX, rightY, rightZ, 0 },
+        { fwdX, fwdY, fwdZ, 0 },
+        { upX, upY, upZ, 0 },
+        { elem.pos[1], elem.pos[2], elem.pos[3], 1 },
+    }
+end
+
+function api.getPedBonePosition(ped, boneId)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local bId = tonumber(boneId) or 0
+    if ped.bonePositions and ped.bonePositions[bId] then
+        local bp = ped.bonePositions[bId]
+        return bp[1], bp[2], bp[3]
+    end
+    local zOffset = (bId == 8) and 0.65 or 0.35
+    return ped.pos[1], ped.pos[2], ped.pos[3] + zOffset
+end
+
 function api.getElementInterior(elem)
     if not isValidElement(elem) then
         return false
@@ -539,10 +630,16 @@ function api.setElementHealth(elem, health)
         return false
     end
     local h = math.max(0, tonumber(health) or 0)
-    elem.health = h
     if elem._type == "ped" or elem._type == "player" then
+        local stat24 = (elem.stats and elem.stats[24]) or 569
+        local maxHp = 100
+        if stat24 > 569 then
+            maxHp = math.floor(100 + ((stat24 - 569) / (1000 - 569)) * 100 + 0.5)
+        end
+        h = math.min(maxHp, h)
         elem.dead = (h <= 0)
     end
+    elem.health = h
     return true
 end
 
@@ -631,6 +728,19 @@ function api.setElementSyncer(elem, syncer)
     end
     elem.syncer = syncer
     return true
+end
+
+function api.isElementSyncer(elem)
+    if not isValidElement(elem) then
+        return false
+    end
+    if elem.isLocalSyncer ~= nil then
+        return elem.isLocalSyncer == true
+    end
+    if elem.syncer ~= nil and _G.localPlayer ~= nil then
+        return elem.syncer == _G.localPlayer
+    end
+    return false
 end
 
 function api.isElementInWater(elem)
@@ -777,6 +887,281 @@ function api.addVehicleUpgrade(veh, upgradeId)
     veh.upgrades = veh.upgrades or {}
     veh.upgrades[math.floor(id)] = true
     return true
+end
+
+local UPGRADE_SLOT_NAMES = {
+    [0] = "Hood",
+    [1] = "Vent",
+    [2] = "Spoiler",
+    [3] = "Sideskirt",
+    [4] = "Front Bullbars",
+    [5] = "Rear Bullbars",
+    [6] = "Headlights",
+    [7] = "Roof",
+    [8] = "Nitro",
+    [9] = "Hydraulics",
+    [10] = "Stereo",
+    [11] = "Unknown",
+    [12] = "Wheels",
+    [13] = "Exhaust",
+    [14] = "Front Bumper",
+    [15] = "Rear Bumper",
+    [16] = "Misc",
+}
+
+local UPGRADE_ID_TO_SLOT = {
+    [1000] = 2, [1001] = 2, [1002] = 2, [1003] = 2,
+    [1004] = 0, [1005] = 0, [1006] = 7, [1007] = 3,
+    [1008] = 8, [1009] = 8, [1010] = 8,
+    [1011] = 0, [1012] = 0, [1013] = 6, [1014] = 2, [1015] = 2, [1016] = 2, [1017] = 3,
+    [1018] = 13, [1019] = 13, [1020] = 13, [1021] = 13, [1022] = 13, [1023] = 2, [1024] = 6,
+    [1025] = 12,
+    [1073] = 12, [1074] = 12, [1075] = 12, [1076] = 12, [1077] = 12, [1078] = 12,
+    [1079] = 12, [1080] = 12, [1081] = 12, [1082] = 12, [1083] = 12, [1084] = 12, [1085] = 12,
+    [1086] = 10, [1087] = 9,
+    [1096] = 12, [1097] = 12, [1098] = 12,
+    [1138] = 2, [1139] = 2, [1140] = 15, [1141] = 15,
+    [1146] = 2, [1147] = 2, [1158] = 2, [1162] = 2, [1163] = 2, [1164] = 2,
+    [1169] = 14, [1170] = 14,
+}
+
+local DEFAULT_COMPATIBLE_UPGRADES = {
+    1000, 1001, 1002, 1003,
+    1008, 1009, 1010,
+    1018, 1019, 1020,
+    1025, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085,
+    1086, 1087,
+    1096, 1097, 1098,
+}
+
+local VEHICLE_MAX_PASSENGERS = {
+    [432] = 0,
+    [523] = 0,
+    [599] = 1,
+    [433] = 1,
+    [528] = 1,
+    [601] = 1,
+}
+
+function api.removeVehicleUpgrade(veh, upgradeId)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local id = tonumber(upgradeId)
+    if not id then
+        return false
+    end
+    veh.upgrades = veh.upgrades or {}
+    local key = math.floor(id)
+    local existed = veh.upgrades[key] == true
+    veh.upgrades[key] = nil
+    return existed
+end
+
+function api.getVehicleUpgrades(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local out = {}
+    if type(veh.upgrades) == "table" then
+        for id, enabled in pairs(veh.upgrades) do
+            if enabled then
+                table.insert(out, id)
+            end
+        end
+        table.sort(out)
+    end
+    return out
+end
+
+function api.getVehicleUpgradeSlotName(slotOrId)
+    local n = tonumber(slotOrId)
+    if not n then
+        return false
+    end
+    n = math.floor(n)
+    if UPGRADE_SLOT_NAMES[n] then
+        return UPGRADE_SLOT_NAMES[n]
+    end
+    if n >= 1000 and n <= 1193 then
+        local slot = UPGRADE_ID_TO_SLOT[n] or 16
+        return UPGRADE_SLOT_NAMES[slot] or "Misc"
+    end
+    return false
+end
+
+function api.getVehicleCompatibleUpgrades(veh, slot)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local srcList = type(veh.compatibleUpgrades) == "table"
+        and veh.compatibleUpgrades
+        or DEFAULT_COMPATIBLE_UPGRADES
+    local slotNum = slot ~= nil and tonumber(slot) or nil
+    local out = {}
+    for i = 1, #srcList do
+        local upgId = srcList[i]
+        if slotNum == nil or (UPGRADE_ID_TO_SLOT[upgId] or 16) == math.floor(slotNum) then
+            table.insert(out, upgId)
+        end
+    end
+    return out
+end
+
+function api.setVehicleHeadLightColor(veh, r, g, b)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local nr, ng, nb = tonumber(r), tonumber(g), tonumber(b)
+    if not nr or not ng or not nb then
+        return false
+    end
+    veh.headlightColor = {
+        math.max(0, math.min(255, math.floor(nr))),
+        math.max(0, math.min(255, math.floor(ng))),
+        math.max(0, math.min(255, math.floor(nb))),
+    }
+    return true
+end
+
+function api.getVehicleHeadLightColor(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local c = veh.headlightColor or { 255, 255, 255 }
+    return c[1], c[2], c[3]
+end
+
+function api.setVehiclePaintjob(veh, pj)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local num = tonumber(pj)
+    if not num then
+        return false
+    end
+    local val = math.floor(num)
+    if val < 0 or val > 3 then
+        return false
+    end
+    veh.paintjob = val
+    return true
+end
+
+function api.getVehiclePaintjob(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    if type(veh.paintjob) == "number" then
+        return veh.paintjob
+    end
+    return 3
+end
+
+function api.setVehiclePlateText(veh, text)
+    if not isValidElement(veh) or veh._type ~= "vehicle" or type(text) ~= "string" then
+        return false
+    end
+    veh.plate = string.sub(text, 1, 8)
+    return true
+end
+
+function api.getVehiclePlateText(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.plate or "GTASA"
+end
+
+function api.setVehicleOverrideLights(veh, lightState)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local s = tonumber(lightState)
+    if not s then
+        return false
+    end
+    s = math.floor(s)
+    if s < 0 or s > 2 then
+        return false
+    end
+    veh.overrideLights = s
+    return true
+end
+
+function api.getVehicleOverrideLights(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.overrideLights or 0
+end
+
+function api.setVehicleEngineState(veh, engineState)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    veh.engineState = (engineState == true)
+    return true
+end
+
+function api.getVehicleEngineState(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.engineState ~= false
+end
+
+function api.setVehicleLocked(veh, locked)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    veh.locked = (locked == true)
+    return true
+end
+
+function api.isVehicleLocked(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.locked == true
+end
+
+function api.isVehicleBlown(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.blown == true or (veh.health or 1000) <= 0
+end
+
+function api.setVehicleTurretPosition(veh, rx, ry)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    veh.turretPos = { tonumber(rx) or 0, tonumber(ry) or 0 }
+    return true
+end
+
+function api.getVehicleTurretPosition(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local tp = veh.turretPos or { 0, 0 }
+    return tp[1], tp[2]
+end
+
+function api.getVehicleMaxPassengers(vehOrModel)
+    local model
+    if type(vehOrModel) == "number" then
+        model = math.floor(vehOrModel)
+    elseif isValidElement(vehOrModel) and vehOrModel._type == "vehicle" then
+        model = vehOrModel.model
+    else
+        return false
+    end
+    if VEHICLE_MAX_PASSENGERS[model] ~= nil then
+        return VEHICLE_MAX_PASSENGERS[model]
+    end
+    return 3
 end
 
 function api.setPedCameraRotation(ped, rot)
@@ -1137,16 +1522,269 @@ function api.setCameraTarget(player, target)
     return true
 end
 
-function api.setPedAnimation(ped, block, anim)
+function api.setPedAnimation(
+    ped,
+    block,
+    anim,
+    time,
+    loop,
+    updatePosition,
+    interruptable,
+    freezeLastFrame,
+    blendTime,
+    retainPedState
+)
     if not isValidElement(ped) then
         return false
     end
     if block == false or block == nil then
         ped.animation = nil
     else
-        ped.animation = { block = block, anim = anim }
+        ped.animation = {
+            block = block,
+            anim = anim,
+            time = (time == nil) and -1 or time,
+            loop = (loop == nil) and true or (loop == true),
+            updatePosition = (updatePosition == nil) and true or (updatePosition == true),
+            interruptable = (interruptable == nil) and true or (interruptable == true),
+            freezeLastFrame = (freezeLastFrame == nil) and true or (freezeLastFrame == true),
+            blendTime = (blendTime == nil) and 250 or blendTime,
+            retainPedState = (retainPedState == nil) and false or (retainPedState == true),
+        }
     end
     return true
+end
+
+function api.setPedDoingGangDriveby(ped, stateVal)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local active = (stateVal == true)
+    ped.gangDriveby = active
+    ped.doingGangDriveby = active
+    return true
+end
+
+function api.isPedDoingGangDriveby(ped)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    return ped.gangDriveby == true or ped.doingGangDriveby == true
+end
+
+function api.setPedControlState(ped, ctrl, stateVal)
+    if not isValidElement(ped) or type(ctrl) ~= "string" then
+        return false
+    end
+    ped.controls = ped.controls or {}
+    ped.controls[ctrl] = (stateVal == true)
+    return true
+end
+
+function api.getPedControlState(ped, ctrl)
+    if not isValidElement(ped) or type(ctrl) ~= "string" then
+        return false
+    end
+    return (ped.controls and ped.controls[ctrl]) == true
+end
+
+function api.setPedAnalogControlState(ped, ctrl, val)
+    if not isValidElement(ped) or type(ctrl) ~= "string" then
+        return false
+    end
+    ped.analogControls = ped.analogControls or {}
+    ped.analogControls[ctrl] = math.max(0, math.min(1, tonumber(val) or 0))
+    return true
+end
+
+function api.getPedAnalogControlState(ped, ctrl)
+    if not isValidElement(ped) or type(ctrl) ~= "string" then
+        return false
+    end
+    return (ped.analogControls and ped.analogControls[ctrl]) or 0
+end
+
+function api.setPedAimTarget(ped, x, y, z)
+    if not isValidElement(ped) then
+        return false
+    end
+    ped.aimTarget = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+    return true
+end
+
+function api.setPedGravity(ped, g)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local num = tonumber(g)
+    if not num then
+        return false
+    end
+    ped.gravity = num
+    return true
+end
+
+function api.getPedGravity(ped)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    if type(ped.gravity) == "number" then
+        return ped.gravity
+    end
+    return 0.008
+end
+
+function api.setPedStat(ped, statId, value)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local id = tonumber(statId)
+    local val = tonumber(value)
+    if not id or not val then
+        return false
+    end
+    id = math.floor(id)
+    if id < 0 or id > 350 then
+        return false
+    end
+    ped.stats = ped.stats or {}
+    ped.stats[id] = math.max(0, math.min(1000, math.floor(val)))
+    return true
+end
+
+function api.getPedStat(ped, statId)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local id = tonumber(statId)
+    if not id then
+        return false
+    end
+    id = math.floor(id)
+    if ped.stats and ped.stats[id] ~= nil then
+        return ped.stats[id]
+    end
+    if id == 24 then
+        return 569
+    end
+    return 0
+end
+
+function api.isLineOfSightClear(...)
+    if type(state.lineOfSightHandler) == "function" then
+        return state.lineOfSightHandler(...)
+    end
+    return true
+end
+
+function api.processLineOfSight(...)
+    if type(state.processLineOfSightHandler) == "function" then
+        return state.processLineOfSightHandler(...)
+    end
+    return false
+end
+
+function api.getTrafficLightState()
+    return state.trafficLightState or 0
+end
+
+function api.setTrafficLightState(tlState)
+    local s = tonumber(tlState)
+    if not s then
+        return false
+    end
+    state.trafficLightState = math.floor(s)
+    return true
+end
+
+function api.playSFX3D(container, bank, sound, x, y, z, looped)
+    if type(container) ~= "string" then
+        return false
+    end
+    local snd = newElement("sound")
+    snd.container = container
+    snd.bank = tonumber(bank) or 0
+    snd.sound = tonumber(sound) or 0
+    snd.pos = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+    snd.looped = (looped == true)
+    snd.maxDistance = 20
+    snd.volume = 1.0
+    return snd
+end
+
+function api.setSoundMaxDistance(snd, dist)
+    if not isValidElement(snd) or snd._type ~= "sound" then
+        return false
+    end
+    local d = tonumber(dist)
+    if not d then
+        return false
+    end
+    snd.maxDistance = d
+    return true
+end
+
+function api.getSoundMaxDistance(snd)
+    if not isValidElement(snd) or snd._type ~= "sound" then
+        return false
+    end
+    return snd.maxDistance or 20
+end
+
+function api.setSoundVolume(snd, vol)
+    if not isValidElement(snd) or snd._type ~= "sound" then
+        return false
+    end
+    local v = tonumber(vol)
+    if not v then
+        return false
+    end
+    snd.volume = v
+    return true
+end
+
+function api.getSoundVolume(snd)
+    if not isValidElement(snd) or snd._type ~= "sound" then
+        return false
+    end
+    return snd.volume or 1.0
+end
+
+function api.engineSetModelLODDistance(model, dist)
+    local m = tonumber(model)
+    local d = tonumber(dist)
+    if not m or not d then
+        return false
+    end
+    state.modelLodDistances = state.modelLodDistances or {}
+    state.modelLodDistances[math.floor(m)] = d
+    return true
+end
+
+function api.setCameraInterior(playerOrInt, interior)
+    if isValidElement(playerOrInt) and playerOrInt._type == "player" then
+        playerOrInt.cameraInterior = tonumber(interior) or 0
+        return true
+    elseif type(playerOrInt) == "number" then
+        state.clientCameraInterior = math.floor(playerOrInt)
+        if isValidElement(_G.localPlayer) then
+            _G.localPlayer.cameraInterior = state.clientCameraInterior
+        end
+        return true
+    end
+    return false
+end
+
+function api.getCameraInterior(player)
+    if isValidElement(player) and player._type == "player" then
+        return player.cameraInterior or 0
+    elseif player == nil then
+        if isValidElement(_G.localPlayer) then
+            return _G.localPlayer.cameraInterior or 0
+        end
+        return state.clientCameraInterior or 0
+    end
+    return false
 end
 
 -- Accounts & ACL
@@ -2465,6 +3103,14 @@ end
 
 function M.setDbFailMode(enabled)
     state.dbFailMode = (enabled == true)
+end
+
+function M.setLineOfSightHandler(fn)
+    state.lineOfSightHandler = type(fn) == "function" and fn or nil
+end
+
+function M.setProcessLineOfSightHandler(fn)
+    state.processLineOfSightHandler = type(fn) == "function" and fn or nil
 end
 
 function M.registerExport(resourceName, fnName, fn)
