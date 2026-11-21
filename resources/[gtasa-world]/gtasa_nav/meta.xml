@@ -1,0 +1,20 @@
+<meta>
+    <info author="gtasa-open-world" version="1.0.0" name="gtasa_nav" description="GTA:SA spatial navigation graph (24x24 grid, bounded A*, Los Santos fallback)" type="script" />
+    <oop>false</oop>
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <download_priority_group>20</download_priority_group>
+
+    <include resource="gtasa_core" />
+
+    <script src="server/s_fallback_graph.lua" type="server" />
+    <script src="server/s_nav_logic.lua" type="server" />
+    <script src="server/s_main.lua" type="server" />
+
+    <export function="isLoaded" type="server" http="false" />
+    <export function="getStats" type="server" http="false" />
+    <export function="getNodeById" type="server" http="false" />
+    <export function="findNearestNode" type="server" http="false" />
+    <export function="getNodesInRing" type="server" http="false" />
+    <export function="getNextNode" type="server" http="false" />
+    <export function="findPath" type="server" http="false" />
+</meta>
