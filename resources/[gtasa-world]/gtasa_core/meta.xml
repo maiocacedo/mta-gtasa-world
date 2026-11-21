@@ -1,0 +1,39 @@
+<meta>
+    <info author="Equipe GTASA World" version="1.0.0" name="GTASA Core" type="script" />
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <oop>false</oop>
+    <download_priority_group>30</download_priority_group>
+
+    <script src="shared/g_math.lua" type="shared" cache="false" />
+    <script src="shared/g_config_schema.lua" type="shared" cache="false" />
+
+    <script src="server/s_pool_logic.lua" type="server" />
+    <script src="server/s_profile_logic.lua" type="server" />
+    <script src="server/s_commands_logic.lua" type="server" />
+    <script src="server/s_main.lua" type="server" />
+
+    <settings>
+        <setting name="*traffic_density" value="1.0" />
+        <setting name="*ped_density" value="1.0" />
+        <setting name="*angry_ped_chance" value="0.35" />
+        <setting name="*angry_driver_chance" value="0.30" />
+        <setting name="*keep_weapons_on_wasted" value="false" />
+        <setting name="*friendly_fire" value="true" />
+        <setting name="*enable_army_rhino" value="true" />
+        <setting name="*minute_duration_ms" value="60000" />
+        <setting name="*robbery_cooldown_sec" value="300" />
+    </settings>
+
+    <export function="getConfig" type="server" http="false" />
+    <export function="setConfig" type="server" http="false" />
+    <export function="getAllConfig" type="server" http="false" />
+    <export function="getSpatialClusters" type="server" http="false" />
+    <export function="reserveSlot" type="server" http="false" />
+    <export function="releaseSlot" type="server" http="false" />
+    <export function="getPoolUsage" type="server" http="false" />
+    <export function="getPlayerProfile" type="server" http="false" />
+    <export function="savePlayerProfile" type="server" http="false" />
+    <export function="adjustPlayerMoney" type="server" http="false" />
+    <export function="chargeFee" type="server" http="false" />
+    <export function="getRegionAt" type="server" http="false" />
+</meta>
