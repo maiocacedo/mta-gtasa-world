@@ -116,6 +116,9 @@
    - Toggle na aba **Caos / Extras** (e no menu do controle `LB+RB` + atalho opcional no ar pulando novamente).
    - Referência nativa já disponível em `C:\Program Files (x86)\MTA San Andreas 1.6\server\mods\deathmatch\resources\[gameplay]\superman.zip`!
    - Implementação limpa em `gtasa_freeroam/client/` + sync leve de estado (`elementData "gtasa:superman"`): usa animação de nado (`SWIM` / `Swim_crawl` / `SWIM_glide`), inclina o ped na direção da câmera (`getCameraMatrix`), controla aceleração com `forwards`/`sprint`/`jump`/`crouch`, e cancela dano de queda enquanto ativo!
+7. **Gravidade não se altera no jogador:**
+   - **Causa-raiz:** Em MTA:SA, `setGravity(g)` no servidor altera apenas a gravidade global padrão de veículos/objetos, mas **não altera automaticamente a gravidade de jogadores já spawnados** (`setPedGravity` é separado por ped/jogador!).
+   - **Fix:** Em `gtasa_freeroam/server/s_main.lua`, ao alterar gravidade (`handleSetChaos`), chamar `setGravity(g)` **E** `setPedGravity(p, g)` em todos os jogadores conectados (e reaplicar `setPedGravity` em `onPlayerJoin` / `onPlayerSpawn` + sincronizar `setGravity(g)` no cliente se necessário).
 
 ---
 
