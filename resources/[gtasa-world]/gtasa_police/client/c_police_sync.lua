@@ -2,7 +2,7 @@
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerServerEvent
 -- luacheck: globals isElement getElementType isElementSyncer isPedDead getPedOccupiedVehicle getPedOccupiedVehicleSeat
 -- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity
--- luacheck: globals setPedControlState setPedAnalogControlState setPedAimTarget isLineOfSightClear
+-- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation setPedAimTarget isLineOfSightClear
 -- luacheck: globals getTickCount setTimer killTimer isTimer
 -- Client Syncer pursuit & combat controller for gtasa_police (strict Lua 5.1.5, cache="false", <oop>false</oop>)
 
@@ -142,6 +142,20 @@ local function updateVehiclePursuit(ped, veh, st, tx, ty, targetInVeh)
     end
 end
 
+local function applyCopFootHeading(ped, st, dx, dy, isMoving)
+    local heading = GtasaPoliceData.computeHeadingMTA(dx, dy)
+    if type(setPedCameraRotation) == "function" then
+        local camRot = GtasaPoliceData.computePedCameraRotation(dx, dy)
+        setPedCameraRotation(ped, camRot)
+        if not isMoving or not st.rotInitialized then
+            setElementRotation(ped, 0, 0, heading)
+            st.rotInitialized = true
+        end
+    else
+        setElementRotation(ped, 0, 0, heading)
+    end
+end
+
 local function updateFootPursuit(ped, st, px, py, tx, ty, tz, hasLOS)
     clearVehicleControls(ped)
     if type(setPedControlState) ~= "function" then
@@ -151,11 +165,11 @@ local function updateFootPursuit(ped, st, px, py, tx, ty, tz, hasLOS)
     local dx = tx - px
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
-    local heading = GtasaPoliceData.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, heading)
 
     local stars = st.stars or 1
     if stars <= 1 then
+        local moving = dist > 1.4
+        applyCopFootHeading(ped, st, dx, dy, moving)
         setPedControlState(ped, "aim_weapon", false)
         if dist > GtasaPoliceData.MELEE_RANGE then
             setPedControlState(ped, "forwards", true)
@@ -164,7 +178,7 @@ local function updateFootPursuit(ped, st, px, py, tx, ty, tz, hasLOS)
             st.meleePhase = false
         else
             setPedControlState(ped, "sprint", false)
-            setPedControlState(ped, "forwards", dist > 1.4)
+            setPedControlState(ped, "forwards", moving)
             st.meleePhase = not st.meleePhase
             setPedControlState(ped, "fire", st.meleePhase)
         end
@@ -172,11 +186,13 @@ local function updateFootPursuit(ped, st, px, py, tx, ty, tz, hasLOS)
     end
 
     if dist > GtasaPoliceData.SHOOT_RANGE or not hasLOS then
+        applyCopFootHeading(ped, st, dx, dy, true)
         setPedControlState(ped, "aim_weapon", false)
         setPedControlState(ped, "fire", false)
         setPedControlState(ped, "forwards", true)
         setPedControlState(ped, "sprint", dist > 6.0)
     else
+        applyCopFootHeading(ped, st, dx, dy, false)
         if type(setPedAimTarget) == "function" then
             setPedAimTarget(ped, tx, ty, tz + 0.4)
         end

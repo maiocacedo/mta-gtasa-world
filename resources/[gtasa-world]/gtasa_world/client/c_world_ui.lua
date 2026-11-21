@@ -88,6 +88,15 @@ local function buildMenuItems(category)
                 label = string.format("Skin #%d", sid),
             })
         end
+    elseif category == "clothes" and type(GtasaWorldData.CJ_CLOTHES_CATALOG) == "table" then
+        for i = 1, #GtasaWorldData.CJ_CLOTHES_CATALOG do
+            local it = GtasaWorldData.CJ_CLOTHES_CATALOG[i]
+            local suffix = (tonumber(it.price) or 0) > 0 and string.format(" - $%d", it.price) or " (Gratis)"
+            table.insert(list, {
+                id = it.id,
+                label = it.name .. suffix,
+            })
+        end
     end
     return list
 end
@@ -246,6 +255,8 @@ local function confirmMenuSelection()
         triggerServerEvent("gtasa:world:buyFood", resourceRoot, item.id, menuState.storeId)
     elseif menuState.category == "safehouse" then
         triggerServerEvent("gtasa:world:setSkin", resourceRoot, item.id)
+    elseif menuState.category == "clothes" then
+        triggerServerEvent("gtasa:world:buyClothes", resourceRoot, item.id, menuState.storeId)
     end
 end
 
@@ -268,6 +279,26 @@ end)
 bindKey("enter", "down", confirmMenuSelection)
 bindKey("backspace", "down", closeMenu)
 bindKey("e", "down", tryClaimRegister)
+
+-- Controller / Gamepad support for store & safehouse menus (D-Pad + A/B)
+bindKey("pov_up", "down", function()
+    moveMenuSelection(-1)
+end)
+bindKey("pov_down", "down", function()
+    moveMenuSelection(1)
+end)
+bindKey("joy1", "down", function()
+    if menuState.open then
+        confirmMenuSelection()
+    else
+        tryClaimRegister()
+    end
+end)
+bindKey("joy2", "down", function()
+    if menuState.open then
+        closeMenu()
+    end
+end)
 
 local function updateCombatClerks()
     for ped, info in pairs(combatClerks) do
@@ -359,17 +390,27 @@ local function renderWorldHud()
         )
     end
 
-    -- Shop / Safehouse Menu
+    -- Shop / Safehouse Menu (supports scrolling when > 12 items)
     if menuState.open and #menuState.items > 0 then
-        local boxW = 320
-        local rowH = 28
+        local maxVisible = 12
+        local totalItems = #menuState.items
+        local visibleCount = math.min(totalItems, maxVisible)
+        local startIdx = 1
+        if totalItems > maxVisible then
+            local centered = menuState.selected - math.floor(maxVisible / 2)
+            startIdx = math.max(1, math.min(totalItems - maxVisible + 1, centered))
+        end
+        local endIdx = math.min(totalItems, startIdx + maxVisible - 1)
+
+        local boxW = 360
+        local rowH = 26
         local headerH = 38
         local footerH = 26
-        local boxH = headerH + (#menuState.items * rowH) + footerH
+        local boxH = headerH + (visibleCount * rowH) + footerH
         local bx = 36
         local by = math.floor((sh - boxH) * 0.5)
 
-        dxDrawRectangle(bx, by, boxW, boxH, tocolor(15, 15, 20, 215))
+        dxDrawRectangle(bx, by, boxW, boxH, tocolor(15, 15, 20, 220))
         dxDrawRectangle(bx, by, boxW, headerH, tocolor(35, 35, 45, 240))
 
         local title = "MENU"
@@ -379,6 +420,8 @@ local function renderWorldHud()
             title = "FAST-FOOD"
         elseif menuState.category == "safehouse" then
             title = "SAFEHOUSE - SKINS"
+        elseif menuState.category == "clothes" then
+            title = string.format("LOJA DE ROUPAS CJ (%d/%d)", menuState.selected, totalItems)
         end
         dxDrawText(
             title,
@@ -387,17 +430,19 @@ local function renderWorldHud()
             bx + boxW,
             by + headerH,
             tocolor(255, 215, 70, 255),
-            1.2,
+            1.15,
             "default-bold",
             "left",
             "center"
         )
 
-        for i = 1, #menuState.items do
-            local ry = by + headerH + ((i - 1) * rowH)
+        local row = 0
+        for i = startIdx, endIdx do
+            local ry = by + headerH + (row * rowH)
+            row = row + 1
             local isSel = (i == menuState.selected)
             if isSel then
-                dxDrawRectangle(bx + 4, ry, boxW - 8, rowH - 2, tocolor(220, 180, 40, 180))
+                dxDrawRectangle(bx + 4, ry, boxW - 8, rowH - 2, tocolor(220, 180, 40, 185))
             end
             dxDrawText(
                 menuState.items[i].label,
@@ -414,7 +459,7 @@ local function renderWorldHud()
         end
 
         dxDrawText(
-            "[Setas] Navegar  [Enter] Comprar  [Backspace] Fechar",
+            "[Setas] Navegar  [Enter] Confirmar  [Backspace] Fechar",
             bx + 10,
             by + boxH - footerH,
             bx + boxW - 10,

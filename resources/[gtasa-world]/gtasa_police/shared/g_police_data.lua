@@ -228,6 +228,15 @@ function M.computeHeadingMTA(dx, dy)
     return heading
 end
 
+function M.computePedCameraRotation(dx, dy)
+    local heading = M.computeHeadingMTA(dx, dy)
+    local camRot = (360 - heading) % 360
+    if camRot == 0 then
+        return 0
+    end
+    return camRot
+end
+
 function M.angleDiffDeg(fromDeg, toDeg)
     local f = tonumber(fromDeg) or 0
     local t = tonumber(toDeg) or 0

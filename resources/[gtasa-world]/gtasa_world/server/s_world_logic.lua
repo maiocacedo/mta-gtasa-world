@@ -138,6 +138,31 @@ function M.validateFoodPurchase(itemId, playerInterior, px, py, pz, store)
     return true, shallowCopy(item)
 end
 
+function M.validateClothesPurchase(itemId, playerSkin, playerInterior, px, py, pz, store)
+    if type(itemId) ~= "string" then
+        return false, "invalid_item"
+    end
+    local item = GtasaWorldData and rawget(GtasaWorldData.CJ_CLOTHES_BY_ID, itemId)
+    if not item then
+        return false, "invalid_item"
+    end
+    if type(store) ~= "table" or store.category ~= "clothes" or not store.counter then
+        return false, "invalid_store"
+    end
+    if tonumber(playerInterior) ~= store.interior then
+        return false, "wrong_interior"
+    end
+    local maxDist = (GtasaWorldData and GtasaWorldData.COUNTER_MAX_DIST) or 6.0
+    local dist = M.dist3D(px, py, pz, store.counter.x, store.counter.y, store.counter.z)
+    if dist > maxDist then
+        return false, "too_far"
+    end
+    if item.action ~= "switch_cj" and tonumber(playerSkin) ~= 0 then
+        return false, "cj_only"
+    end
+    return true, shallowCopy(item)
+end
+
 function M.computeHealedHealth(currentHealth, healAmount)
     local cur = tonumber(currentHealth) or 0
     local add = math.max(0, tonumber(healAmount) or 0)

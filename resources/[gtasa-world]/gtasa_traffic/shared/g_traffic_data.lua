@@ -204,4 +204,121 @@ function M.computeSteerAndSpeed(curX, curY, curRotZ, targetX, targetY, baseSpeed
     return steer, targetSpeedKmh, distToTarget
 end
 
+-- MTA setPedCameraRotation uses clockwise degrees from North:
+-- 0 = North, 90 = East, 180 = South, 270 = West.
+function M.computePedCameraRotation(dx, dy)
+    local heading = M.computeHeadingMTA(dx, dy)
+    local camRot = (360 - heading) % 360
+    if camRot == 0 then
+        return 0
+    end
+    return camRot
+end
+
+-- Multi-ray obstacle avoidance and unstuck recovery decision.
+-- Returns { steer, targetKmh, mode = "drive"|"avoid"|"brake"|"reverse", startReverse, reverseSteer }.
+function M.computeObstacleAvoidance(
+    baseSteer,
+    baseTargetKmh,
+    centerHit,
+    leftHit,
+    rightHit,
+    speedKmh,
+    stuckMs,
+    isReversing,
+    reverseSteer
+)
+    local bSteer = M.clamp(baseSteer or 0, -1.0, 1.0)
+    local bSpeed = math.max(0, tonumber(baseTargetKmh) or 0)
+    local spd = math.max(0, tonumber(speedKmh) or 0)
+    local stuck = math.max(0, tonumber(stuckMs) or 0)
+
+    if isReversing then
+        local rSteer = M.clamp(reverseSteer or -0.85, -1.0, 1.0)
+        return {
+            steer = rSteer,
+            targetKmh = 0,
+            mode = "reverse",
+            startReverse = false,
+            reverseSteer = rSteer,
+        }
+    end
+
+    if not centerHit then
+        local steer = bSteer
+        if leftHit and not rightHit then
+            steer = M.clamp(steer - 0.35, -1.0, 1.0)
+        elseif rightHit and not leftHit then
+            steer = M.clamp(steer + 0.35, -1.0, 1.0)
+        end
+
+        if stuck >= 3000 and spd < 2.0 then
+            local rSteer = (steer >= 0) and -0.85 or 0.85
+            return {
+                steer = rSteer,
+                targetKmh = 0,
+                mode = "reverse",
+                startReverse = true,
+                reverseSteer = rSteer,
+            }
+        end
+
+        return {
+            steer = steer,
+            targetKmh = bSpeed,
+            mode = "drive",
+            startReverse = false,
+            reverseSteer = 0,
+        }
+    end
+
+    -- Center ray blocked: actively steer around the obstacle if either side is clear
+    if not leftHit and rightHit then
+        return {
+            steer = 0.85,
+            targetKmh = math.min(bSpeed, 28.0),
+            mode = "avoid",
+            startReverse = false,
+            reverseSteer = 0,
+        }
+    elseif leftHit and not rightHit then
+        return {
+            steer = -0.85,
+            targetKmh = math.min(bSpeed, 28.0),
+            mode = "avoid",
+            startReverse = false,
+            reverseSteer = 0,
+        }
+    elseif not leftHit and not rightHit then
+        local side = (bSteer < -0.1) and -0.85 or 0.85
+        return {
+            steer = side,
+            targetKmh = math.min(bSpeed, 28.0),
+            mode = "avoid",
+            startReverse = false,
+            reverseSteer = 0,
+        }
+    end
+
+    -- All three rays blocked: brake cleanly, and reverse out if stuck >= 2.2s
+    if stuck >= 2200 and spd < 3.0 then
+        local rSteer = (bSteer >= 0) and -0.85 or 0.85
+        return {
+            steer = rSteer,
+            targetKmh = 0,
+            mode = "reverse",
+            startReverse = true,
+            reverseSteer = rSteer,
+        }
+    end
+
+    return {
+        steer = bSteer,
+        targetKmh = 0,
+        mode = "brake",
+        startReverse = false,
+        reverseSteer = 0,
+    }
+end
+
 return M

@@ -1352,4 +1352,30 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         assert_eq(analogControls[ped].brake_reverse, 0)
         assert_true(controls[ped].handbrake)
     end)
+
+    it("steers around obstacles using 3-ray feelers and reverses out when stuck >= 2.2s", function()
+        local Data = dofile(TRAFFIC_DIR .. "shared/g_traffic_data.lua")
+
+        -- Center blocked, left clear, right blocked -> swerve left (+0.85) at reduced speed
+        local leftAvoid = Data.computeObstacleAvoidance(0, 60, true, false, true, 30, 0, false, 0)
+        assert_eq(leftAvoid.mode, "avoid")
+        assert_true(leftAvoid.steer > 0.5)
+        assert_true(leftAvoid.targetKmh <= 28.0)
+
+        -- Center blocked, left blocked, right clear -> swerve right (-0.85)
+        local rightAvoid = Data.computeObstacleAvoidance(0, 60, true, true, false, 30, 0, false, 0)
+        assert_eq(rightAvoid.mode, "avoid")
+        assert_true(rightAvoid.steer < -0.5)
+        assert_true(rightAvoid.targetKmh <= 28.0)
+
+        -- All 3 blocked & moving -> brake; once stuck >= 2200ms at low speed -> reverse recovery
+        local brakeDec = Data.computeObstacleAvoidance(0, 60, true, true, true, 20, 500, false, 0)
+        assert_eq(brakeDec.mode, "brake")
+        assert_false(brakeDec.startReverse)
+
+        local revDec = Data.computeObstacleAvoidance(0, 60, true, true, true, 0.5, 2300, false, 0)
+        assert_eq(revDec.mode, "reverse")
+        assert_true(revDec.startReverse)
+        assert_true(math.abs(revDec.reverseSteer) > 0.5)
+    end)
 end)

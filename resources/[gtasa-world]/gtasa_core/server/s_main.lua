@@ -3,6 +3,7 @@
 -- luacheck: globals getElementInterior getElementDimension getElementHealth setElementHealth getPedArmor setPedArmor
 -- luacheck: globals getElementModel getPlayerName getPlayerSerial getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons getPedWeapon getPedTotalAmmo spawnPlayer fadeCamera setCameraTarget
+-- luacheck: globals addPedClothes removePedClothes getPedClothes
 -- luacheck: globals getPlayerAccount getAccountName isGuestAccount aclGetGroup isObjectInACLGroup
 -- luacheck: globals hasObjectPermissionTo addEvent addEventHandler removeEventHandler triggerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
@@ -59,6 +60,30 @@ local function initSettings()
     end
 end
 
+local function migratePlayersTableSchema()
+    if not dbConn then
+        return
+    end
+    local qh = dbQuery(dbConn, "PRAGMA table_info(players)")
+    if not qh then
+        return
+    end
+    local cols = dbPoll(qh, -1)
+    if type(cols) ~= "table" then
+        return
+    end
+    local hasClothes = false
+    for i = 1, #cols do
+        if type(cols[i]) == "table" and cols[i].name == "clothes_json" then
+            hasClothes = true
+            break
+        end
+    end
+    if not hasClothes then
+        dbExec(dbConn, "ALTER TABLE players ADD COLUMN clothes_json TEXT DEFAULT '{}'")
+    end
+end
+
 local function initDatabase()
     dbConn = dbConnect("sqlite", ":/gtasa_world.db")
     if not dbConn then
@@ -70,7 +95,9 @@ local function initDatabase()
     dbTableReady = (ok == true)
     if not ok then
         outputDebugString("[gtasa_core] Falha ao criar tabela players no SQLite; usando fallback em memoria.", 2)
+        return
     end
+    migratePlayersTableSchema()
 end
 
 local function ensureDbTable()
@@ -205,6 +232,35 @@ local function collectPlayerWeapons(player)
     return weapons
 end
 
+local function collectPlayerClothes(player)
+    local clothes = {}
+    if type(getPedClothes) ~= "function" then
+        return clothes
+    end
+    for slot = 0, 17 do
+        local tex, mod = getPedClothes(player, slot)
+        if type(tex) == "string" and tex ~= "" and type(mod) == "string" and mod ~= "" then
+            clothes[slot] = { tex = tex, mod = mod }
+        end
+    end
+    return clothes
+end
+
+local function applyProfileClothes(player, profile)
+    if profile.skin ~= 0 or type(addPedClothes) ~= "function" then
+        return
+    end
+    if type(profile.clothes) ~= "table" then
+        return
+    end
+    for slot = 0, 17 do
+        local entry = profile.clothes[slot]
+        if type(entry) == "table" and type(entry.tex) == "string" and type(entry.mod) == "string" then
+            addPedClothes(player, entry.tex, entry.mod, slot)
+        end
+    end
+end
+
 local function syncProfileFromElement(player, profile)
     local x, y, z = getElementPosition(player)
     if type(x) == "number" and type(y) == "number" and type(z) == "number" then
@@ -243,6 +299,12 @@ local function syncProfileFromElement(player, profile)
     local weapons = collectPlayerWeapons(player)
     profile.weapons = weapons
     profile.weapons_json = GtasaProfileLogic.encodeWeaponsJson(weapons)
+    if profile.skin == 0 then
+        profile.clothes = collectPlayerClothes(player)
+    elseif type(profile.clothes) ~= "table" then
+        profile.clothes = {}
+    end
+    profile.clothes_json = GtasaProfileLogic.encodeClothesJson(profile.clothes)
 end
 
 local function applyProfileToPlayer(player, profile)
@@ -259,6 +321,7 @@ local function applyProfileToPlayer(player, profile)
             end
         end
     end
+    applyProfileClothes(player, profile)
     fadeCamera(player, true)
     setCameraTarget(player, player)
 end
@@ -530,7 +593,7 @@ function savePlayerProfile(player)
     memoryProfilesByKey[accountKey] = GtasaProfileLogic.rowToProfile(profile)
 
     if dbConn and ensureDbTable() then
-        local ok = dbExec(dbConn, GtasaProfileLogic.UPSERT_PLAYER_SQL, unpack(params, 1, 17))
+        local ok = dbExec(dbConn, GtasaProfileLogic.UPSERT_PLAYER_SQL, unpack(params, 1, 18))
         if not ok then
             outputDebugString(
                 "[gtasa_core] Falha em dbExec ao salvar perfil de " .. tostring(accountKey) .. "; mantido em memoria.",

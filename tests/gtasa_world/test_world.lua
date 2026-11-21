@@ -10,6 +10,7 @@
 -- luacheck: globals fixVehicle setVehicleColor getVehicleColor setVehicleDamageProof getPlayerName getPlayerSerial
 -- luacheck: globals getPlayerMoney setPlayerMoney givePlayerMoney takePlayerMoney getPlayerWantedLevel
 -- luacheck: globals setPlayerWantedLevel giveWeapon takeWeapon takeAllWeapons getPedWeapon getPedTotalAmmo
+-- luacheck: globals isGarageOpen addPedClothes removePedClothes getPedClothes
 -- luacheck: globals getPedWeaponSlot setPedWeaponSlot spawnPlayer fadeCamera setCameraTarget setPedAnimation
 -- luacheck: globals addEvent addEventHandler removeEventHandler cancelEvent wasEventCancelled
 -- luacheck: globals triggerEvent triggerClientEvent triggerServerEvent getTickCount setTimer killTimer isTimer
@@ -1304,5 +1305,47 @@ describe("gtasa_world :: s_main integration (MTA mock)", function()
             end
         end
         assert_eq(countAfter, 2, "onPedDamage after 500ms must notify other player")
+    end)
+
+    it("opens all Pay 'n' Spray garages via setGarageOpen and enforces CJ-only clothing stores", function()
+        loadWorldMain()
+
+        -- Every Pay 'n' Spray garage door must be physically open on world init
+        for i = 1, #GtasaWorldData.PAY_N_SPRAYS do
+            local pns = GtasaWorldData.PAY_N_SPRAYS[i]
+            assert_not_nil(pns.garageId)
+            assert_true(isGarageOpen(pns.garageId), "Expected garage open: " .. tostring(pns.id))
+        end
+
+        -- Clothing store Binco (LS) exists with shared interior 15
+        local binco = GtasaWorldData.INTERIORS_BY_ID.binco_ls
+        assert_not_nil(binco)
+        assert_eq(binco.category, "clothes")
+        assert_eq(binco.interior, 15)
+
+        -- Non-CJ skin (105) is rejected when trying to buy CJ clothes
+        local p1 = mock.createPlayer("Shopper", "SER_SHOP", {
+            money = 500,
+            model = 105,
+            pos = { binco.counter.x, binco.counter.y, binco.counter.z },
+            interior = binco.interior,
+        })
+        mock.triggerServerEvent(p1, "gtasa:world:buyClothes", resourceRoot, "shirt_grove_green", "binco_ls")
+        assert_eq(getPlayerMoney(p1), 500)
+        local texDenied = getPedClothes(p1, 0)
+        assert_false(texDenied)
+
+        -- Switching to CJ via store menu sets model to 0
+        mock.advanceTime(600)
+        mock.triggerServerEvent(p1, "gtasa:world:buyClothes", resourceRoot, "switch_cj", "binco_ls")
+        assert_eq(getElementModel(p1), 0)
+
+        -- Now as CJ (skin 0), buying clothes deducts $40 and equips slot 0
+        mock.advanceTime(600)
+        mock.triggerServerEvent(p1, "gtasa:world:buyClothes", resourceRoot, "shirt_grove_green", "binco_ls")
+        assert_eq(getPlayerMoney(p1), 460)
+        local tex0, mod0 = getPedClothes(p1, 0)
+        assert_eq(tex0, "tex_0_12")
+        assert_eq(mod0, "mod_0_12")
     end)
 end)

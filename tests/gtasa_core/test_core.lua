@@ -1,6 +1,6 @@
 -- luacheck: globals root resourceRoot resource exports source sourceResource client eventName this os
 -- luacheck: globals getRootElement getResourceRootElement getThisResource getResourceFromName getResourceName
--- luacheck: globals getResourceState
+-- luacheck: globals getResourceState addPedClothes removePedClothes getPedClothes
 -- luacheck: globals createElement createPed createVehicle createMarker createBlip destroyElement isElement
 -- luacheck: globals getElementType getElementsByType getElementPosition setElementPosition getElementRotation
 -- luacheck: globals setElementRotation getElementVelocity setElementVelocity getElementInterior setElementInterior
@@ -498,17 +498,18 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_eq(newBal, 500)
     end)
 
-    it("builds 17 SQLite save parameters and converts DB row back to profile", function()
+    it("builds 18 SQLite save parameters (including clothes_json) and converts DB row back to profile", function()
         local p = Profile.createDefaultProfile("SERIAL_123", "Sweet")
         p.money = 1200
         p.skin = 270
         p.weapons = { { id = 24, ammo = 50 } }
+        p.clothes = { [0] = { tex = "tshirtwhite", mod = "tshirt" } }
         p.deaths = 2
         p.arrests = 1
         p.crimes = 5
 
         local params = Profile.buildSaveParams("SERIAL_123", "Sweet", p, 1700000000)
-        assert_eq(#params, 17)
+        assert_eq(#params, 18)
         assert_eq(params[1], "SERIAL_123")
         assert_eq(params[2], "Sweet")
         assert_near(params[3], 2495.3, 1e-4)
@@ -521,6 +522,7 @@ describe("gtasa_core :: s_profile_logic", function()
         assert_eq(params[15], 1)
         assert_eq(params[16], 5)
         assert_eq(params[17], 1700000000)
+        assert_eq(params[18], '{"0":{"tex":"tshirtwhite","mod":"tshirt"}}')
 
         local row = {
             account_key = params[1],
@@ -540,15 +542,32 @@ describe("gtasa_core :: s_profile_logic", function()
             arrests = params[15],
             crimes = params[16],
             updated_at = params[17],
+            clothes_json = params[18],
         }
         local loaded = Profile.rowToProfile(row)
         assert_eq(loaded.account_key, "SERIAL_123")
         assert_eq(loaded.money, 1200)
         assert_eq(loaded.skin, 270)
         assert_eq(loaded.weapons, { { id = 24, ammo = 50 } })
+        assert_eq(loaded.clothes[0], { tex = "tshirtwhite", mod = "tshirt" })
         assert_eq(loaded.deaths, 2)
         assert_eq(loaded.arrests, 1)
         assert_eq(loaded.crimes, 5)
+    end)
+
+    it("encodes and decodes CJ clothes_json safely while rejecting malformed inputs", function()
+        local encoded = Profile.encodeClothesJson({
+            [0] = { tex = "vest", mod = "vest" },
+            [16] = { tex = "capgreen", mod = "cap" },
+            [99] = { tex = "bad", mod = "slot" },
+        })
+        assert_eq(encoded, '{"0":{"tex":"vest","mod":"vest"},"16":{"tex":"capgreen","mod":"cap"}}')
+        local decoded = Profile.decodeClothesJson(encoded)
+        assert_eq(decoded[0], { tex = "vest", mod = "vest" })
+        assert_eq(decoded[16], { tex = "capgreen", mod = "cap" })
+        assert_nil(decoded[99])
+        assert_eq(Profile.decodeClothesJson("{}"), {})
+        assert_eq(Profile.decodeClothesJson("corrupted"), {})
     end)
 end)
 
@@ -1171,5 +1190,26 @@ describe("gtasa_core :: s_main integration (MTA mock)", function()
         triggerEvent("onPlayerJoin", guestAgain)
         assert_eq(getPlayerProfile(guestAgain).account_key, "serial:COLLIDE_ID_999")
         assert_eq(getPlayerMoney(guestAgain), 900)
+    end)
+
+    it("persists and restores CJ clothes across SQLite reconnect", function()
+        loadCoreMain()
+
+        local cj = mock.createPlayer("CJStyle", "SER_CJ_CLOTHES", { model = 0 })
+        triggerEvent("onPlayerJoin", cj)
+        addPedClothes(cj, "tshirtwhite", "tshirt", 0)
+        addPedClothes(cj, "capgreen", "cap", 16)
+        assert_true(savePlayerProfile(cj))
+        triggerEvent("onPlayerQuit", cj)
+        destroyElement(cj)
+
+        local cjBack = mock.createPlayer("CJStyle", "SER_CJ_CLOTHES", { model = 0 })
+        triggerEvent("onPlayerJoin", cjBack)
+        local tex0, mod0 = getPedClothes(cjBack, 0)
+        local tex16, mod16 = getPedClothes(cjBack, 16)
+        assert_eq(tex0, "tshirtwhite")
+        assert_eq(mod0, "tshirt")
+        assert_eq(tex16, "capgreen")
+        assert_eq(mod16, "cap")
     end)
 end)

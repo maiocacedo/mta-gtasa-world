@@ -73,15 +73,18 @@ Cada alteração feita via `/gtasa set <param> <valor>` é validada pelo schema 
 
 ### 3.1 Comandos do Jogador
 
-| Comando | Sintaxe | Onde usar | Descrição |
+| Comando / Tecla | Sintaxe | Onde usar | Descrição |
 | --- | --- | --- | --- |
-| `/salvar` | `/salvar` | Dentro de uma Safehouse | Salva manualmente posição, dinheiro, armas, vida, colete e skin no banco SQLite (`gtasa_core`) |
+| `F1` ou `/menu` | `F1` / `/menu` | Qualquer lugar | Abre o **ModMenu Sandbox (`gtasa_freeroam`)** com mouse/teclado (Veículos, Jogador & Roupas CJ, Teleporte, Mundo & Polícia, Caos) |
+| `LB + RB` (ou `L3 + R3` / `F2`) | Controle / `F2` | Qualquer lugar | Abre o **ModMenu Sandbox para Controle** (D-Pad/Analógico navega, `LB/RB` troca de aba, `A` confirma, `B` fecha) |
+| `M` (ou `LB + Back` / `/mapa`) | `M` / `/mapa` | Qualquer lugar | Abre o **Mapa Interativo de San Andreas** com jogadores ao vivo; clique esquerdo ou `A` no controle teleporta levando o carro (`F11` abre o radar nativo do MTA) |
+| `/salvar` | `/salvar` | Dentro de uma Safehouse | Salva manualmente posição, dinheiro, armas, vida, colete, skin e roupas do CJ no banco SQLite (`gtasa_core`) |
 | `/ajuda` | `/ajuda` | Qualquer lugar | Exibe no chat um resumo rápido dos comandos e mecânicas cooperativas |
 
 ### 3.2 Mecânicas de Mundo Aberto Coop
 
 - **Interiores Compartilhados (`dimension = 0`):**
-  Todos os jogadores entram na mesma dimensão (`0`) nos interiores de **Ammu-Nation** (LS, SF, LV), restaurantes **Fast-Food** (Burger Shot, Cluckin' Bell, Well Stacked Pizza) e **Safehouses** (Grove Street, Doherty SF, Redsands LV), permitindo cooperação ou cobertura no mesmo ambiente. Nas safehouses há marcador de salvamento (`/salvar`) e guarda-roupa para trocar skin.
+  Todos os jogadores entram na mesma dimensão (`0`) nos interiores de **Ammu-Nation** (9 unidades em LS, SF, LV e Interior), **Lojas de Roupa** (Binco, Sub Urban, ProLaps, ZIP, Victim e Didier Sachs — customização de roupas para a skin `0` do CJ com persistência SQLite), restaurantes **Fast-Food** (Burger Shot, Cluckin' Bell, Well Stacked Pizza) e **Safehouses** (Grove Street, Doherty SF, Redsands LV), permitindo cooperação ou cobertura no mesmo ambiente. Menus de lojas também funcionam no controle (`D-Pad` navega, `A` compra/equipa, `B` fecha).
 - **Assalto a Restaurantes vs. Assalto à Ammu-Nation:**
   - **Restaurantes:** entre com uma arma de fogo equipada e mire no atendente. O atendente levanta as mãos, a polícia é acionada com **`2★`** e o saque é concluído em **6 segundos** rendendo **`$250` a `$800`**. Sair da loja antes de completar cancela o pagamento; abater o atendente antes do fim libera saque reduzido (`$100`–`$250`).
   - **Ammu-Nation (Alto Risco):** mirar ou atirar no atendente coloca o vendedor armado em estado **`combat`** (ele revida com shotgun/pistola) e aciona a polícia com **`3★`**. Após neutralizar o atendente, aproxime-se do balcão dentro da janela de **20 segundos** para saquear **`$600` a `$1.500`** antes do cooldown da loja.

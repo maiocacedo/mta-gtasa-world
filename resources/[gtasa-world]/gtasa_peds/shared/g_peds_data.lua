@@ -70,4 +70,15 @@ function D.computeHeadingMTA(dx, dy)
     return deg
 end
 
+-- MTA setPedCameraRotation uses clockwise degrees from North:
+-- 0 = North, 90 = East, 180 = South, 270 = West.
+function D.computePedCameraRotation(dx, dy)
+    local heading = D.computeHeadingMTA(dx, dy)
+    local camRot = (360 - heading) % 360
+    if camRot == 0 then
+        return 0
+    end
+    return camRot
+end
+
 return D

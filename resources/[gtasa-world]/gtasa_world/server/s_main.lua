@@ -15,6 +15,7 @@
 -- luacheck: globals setTime setWeather getWeather setMinuteDuration
 -- luacheck: globals getResourceFromName getResourceState
 -- luacheck: globals createTeam setTeamFriendlyFire setPlayerTeam
+-- luacheck: globals setGarageOpen addPedClothes removePedClothes getClothesByTypeIndex
 -- luacheck: globals GtasaWorldData GtasaWorldLogic GtasaRobberyLogic
 -- luacheck: globals getNearestHospital getNearestPoliceStation triggerBustedRespawn
 -- luacheck: globals isEmergencyVehicle getStoreRobberyState
@@ -38,6 +39,7 @@ addEvent("gtasa:onStoreRobberyStarted", false)
 -- Remote client -> server events (allowRemote = true, strict client validation)
 addEvent("gtasa:world:buyAmmu", true)
 addEvent("gtasa:world:buyFood", true)
+addEvent("gtasa:world:buyClothes", true)
 addEvent("gtasa:world:setSkin", true)
 addEvent("gtasa:world:aimAtClerk", true)
 addEvent("gtasa:world:shotClerk", true)
@@ -691,6 +693,62 @@ local function handleBuyFood(itemId, storeId)
     notifyPlayer(player, "Consumiu " .. itemOrErr.name .. " por $" .. tostring(itemOrErr.price) .. ".", 90, 220, 120)
 end
 
+local function handleBuyClothes(itemId, storeId)
+    local player = validateRemoteClient()
+    if not player or isPedDead(player) then
+        return
+    end
+    if not checkRemoteRateLimit(player, "gtasa:world:buyClothes") then
+        return
+    end
+    local store, pInt, px, py, pz = resolveTargetStore(player, "clothes", storeId)
+    local skin = getElementModel(player) or 0
+    local ok, itemOrErr = GtasaWorldLogic.validateClothesPurchase(itemId, skin, pInt, px, py, pz, store)
+    if not ok then
+        if itemOrErr == "cj_only" then
+            notifyPlayer(
+                player,
+                "Roupas customizadas so funcionam na skin do CJ (ID 0). Selecione 'Trocar para Skin do CJ'.",
+                240,
+                180,
+                70
+            )
+        else
+            notifyPlayer(player, "Troca de roupa invalida (" .. tostring(itemOrErr) .. ").", 230, 80, 80)
+        end
+        return
+    end
+
+    if itemOrErr.action == "switch_cj" then
+        setElementModel(player, 0)
+        coreSaveProfile(player)
+        notifyPlayer(player, "Skin alterada para CJ (ID 0). Agora voce pode personalizar roupas!", 90, 220, 120)
+        return
+    end
+
+    local price = tonumber(itemOrErr.price) or 0
+    if price > 0 then
+        local paid = coreAdjustMoney(player, -price)
+        if not paid then
+            notifyPlayer(player, "Dinheiro insuficiente ($" .. tostring(price) .. ").", 230, 80, 80)
+            return
+        end
+    end
+
+    if itemOrErr.remove then
+        if type(removePedClothes) == "function" then
+            removePedClothes(player, itemOrErr.slot)
+        end
+    elseif type(getClothesByTypeIndex) == "function" and type(addPedClothes) == "function" then
+        local tex, mod = getClothesByTypeIndex(itemOrErr.slot, itemOrErr.index)
+        if tex and mod then
+            addPedClothes(player, tex, mod, itemOrErr.slot)
+        end
+    end
+    coreSaveProfile(player)
+    notifyPlayer(player, "Equipou " .. itemOrErr.name .. "!", 90, 220, 120)
+end
+
 local function handleSetSkin(skinId)
     local player = validateRemoteClient()
     if not player or isPedDead(player) then
@@ -1299,14 +1357,22 @@ local function initWorld()
     setTime(12, 0)
     setWeather(0)
 
-    -- Create Pay 'n' Spray markers and blips
+    -- Open Pay 'n' Spray garage doors physically and create markers/blips
     for i = 1, #GtasaWorldData.PAY_N_SPRAYS do
         local pns = GtasaWorldData.PAY_N_SPRAYS[i]
-        local m = createMarker(pns.x, pns.y, pns.z - 1.0, "cylinder", 3.5, 255, 190, 0, 160)
+        if pns.garageId ~= nil and type(setGarageOpen) == "function" then
+            setGarageOpen(pns.garageId, true)
+        end
+        local m = createMarker(pns.x, pns.y, pns.z - 1.0, "cylinder", 4.0, 255, 190, 0, 160)
         setElementInterior(m, 0)
         setElementDimension(m, 0)
         markerActions[m] = { kind = "pay_n_spray", def = pns }
         createBlip(pns.x, pns.y, pns.z, 63, 2, 255, 255, 255, 255, 0, 350)
+    end
+    if type(GtasaWorldData.EXTRA_OPEN_GARAGES) == "table" and type(setGarageOpen) == "function" then
+        for i = 1, #GtasaWorldData.EXTRA_OPEN_GARAGES do
+            setGarageOpen(GtasaWorldData.EXTRA_OPEN_GARAGES[i], true)
+        end
     end
 
     -- Create shared interiors (dimension = 0), deduplicating physical rooms
@@ -1333,6 +1399,8 @@ local function initWorld()
             blipIcon = 6
         elseif def.category == "restaurant" then
             blipIcon = 10
+        elseif def.category == "clothes" then
+            blipIcon = 45
         end
         createBlip(def.enter.x, def.enter.y, def.enter.z, blipIcon, 2, 255, 255, 255, 255, 0, 350)
 
@@ -1475,6 +1543,7 @@ addEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
 
 addEventHandler("gtasa:world:buyAmmu", root, handleBuyAmmu)
 addEventHandler("gtasa:world:buyFood", root, handleBuyFood)
+addEventHandler("gtasa:world:buyClothes", root, handleBuyClothes)
 addEventHandler("gtasa:world:setSkin", root, handleSetSkin)
 addEventHandler("gtasa:world:aimAtClerk", root, handleAimAtClerk)
 addEventHandler("gtasa:world:shotClerk", root, handleShotClerk)

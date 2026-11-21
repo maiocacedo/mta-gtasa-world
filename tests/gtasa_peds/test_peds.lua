@@ -6,7 +6,7 @@
 -- luacheck: globals getElementSyncer setElementSyncer isPedDead killPed
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerEvent triggerClientEvent triggerServerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
--- luacheck: globals localPlayer isElementSyncer setPedControlState
+-- luacheck: globals localPlayer isElementSyncer setPedControlState setPedCameraRotation getPedCameraRotation
 -- luacheck: globals GtasaPedsData GtasaPedsLogic
 -- luacheck: globals getActivePedCount isCivilianPed triggerPanicAt
 
@@ -1192,5 +1192,47 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         mock.advanceTime(120)
         assert_eq(#requests, 2)
         assert_eq(requests[2], ped)
+    end)
+
+    it("computes clockwise ped camera rotation and guides walking without jittering element rotation", function()
+        local Data = loadPedsDataAndLogic()
+        assert_near(Data.computePedCameraRotation(0, 10), 0, 1e-4)
+        assert_near(Data.computePedCameraRotation(10, 0), 90, 1e-4)
+        assert_near(Data.computePedCameraRotation(0, -10), 180, 1e-4)
+        assert_near(Data.computePedCameraRotation(-10, 0), 270, 1e-4)
+
+        dofile(PEDS_DIR .. "client/c_peds_sync.lua")
+
+        local ped = createPed(10, 0, 0, 0)
+        syncerMap[ped] = true
+
+        local setElemRotCalls = 0
+        local origSetElemRot = _G.setElementRotation
+        _G.setElementRotation = function(el, rx, ry, rz)
+            if el == ped then
+                setElemRotCalls = setElemRotCalls + 1
+            end
+            return origSetElemRot(el, rx, ry, rz)
+        end
+
+        triggerEvent("gtasa:pedSyncState", resourceRoot, {
+            ped = ped,
+            mode = "walk",
+            waypoints = {
+                { id = 1, x = 20, y = 0, z = 0 },
+                { id = 2, x = 40, y = 0, z = 0 },
+            },
+        })
+
+        -- Tick 1 initializes body rotation once and sets camera rotation East (90 deg)
+        mock.advanceTime(120)
+        assert_near(getPedCameraRotation(ped), 90, 1e-4)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Subsequent walk ticks update camera rotation smoothly without re-snapping setElementRotation
+        mock.advanceTime(120)
+        mock.advanceTime(120)
+        assert_near(getPedCameraRotation(ped), 90, 1e-4)
+        assert_eq(setElemRotCalls, 1)
     end)
 end)

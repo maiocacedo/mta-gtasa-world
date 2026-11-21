@@ -1,0 +1,17 @@
+<meta>
+    <info author="Equipe GTASA World" version="1.0.0" name="GTASA Freeroam ModMenu" type="script" />
+    <min_mta_version both="1.6.0-9.22279.0" />
+    <oop>false</oop>
+    <download_priority_group>5</download_priority_group>
+
+    <include resource="gtasa_core" />
+    <include resource="gtasa_world" />
+    <include resource="gtasa_police" />
+
+    <file src="img/map.png" />
+
+    <script src="shared/g_freeroam_data.lua" type="shared" cache="false" />
+    <script src="server/s_freeroam_logic.lua" type="server" />
+    <script src="server/s_main.lua" type="server" />
+    <script src="client/c_freeroam_ui.lua" type="client" cache="false" />
+</meta>

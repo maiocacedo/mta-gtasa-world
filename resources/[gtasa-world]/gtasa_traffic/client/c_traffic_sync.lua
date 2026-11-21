@@ -2,7 +2,7 @@
 -- luacheck: globals addEvent addEventHandler triggerServerEvent setTimer killTimer isTimer
 -- luacheck: globals isElement isElementSyncer isPedDead getPedOccupiedVehicle
 -- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity getElementMatrix
--- luacheck: globals setPedControlState setPedAnalogControlState processLineOfSight getTickCount
+-- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation processLineOfSight getTickCount
 -- Client Syncer controller for gtasa_traffic (strict Lua 5.1.5, cache="false", <oop>false</oop>)
 
 addEvent("gtasa:npcSyncState", true)
@@ -12,6 +12,10 @@ local WAYPOINT_REACH_DIST = 12.0
 local WAYPOINT_REQUEST_COOLDOWN_MS = 800
 local OBSTACLE_START_DIST = 3.2
 local OBSTACLE_LOOKAHEAD_DIST = 14.0
+local OBSTACLE_SIDE_LOOKAHEAD_DIST = 12.5
+local OBSTACLE_FEELER_COS = math.cos(math.rad(24))
+local OBSTACLE_FEELER_SIN = math.sin(math.rad(24))
+local UNSTUCK_REVERSE_DURATION_MS = 1200
 local MELEE_RANGE = 2.2
 local MELEE_STOP_WALK_RANGE = 1.3
 local SPRINT_CHASE_DIST = 5.0
@@ -90,18 +94,13 @@ local function getForwardVector(veh, x, y, z, rotZ, targetWp)
     return -math.sin(rad), math.cos(rad), 0
 end
 
-local function detectObstacleAhead(veh, x, y, z, rotZ, targetWp)
-    if type(processLineOfSight) ~= "function" then
-        return false
-    end
-    local fwdX, fwdY, fwdZ = getForwardVector(veh, x, y, z, rotZ, targetWp)
-    local baseZ = z + 0.7
-    local startX = x + (fwdX * OBSTACLE_START_DIST)
-    local startY = y + (fwdY * OBSTACLE_START_DIST)
-    local startZ = baseZ + (fwdZ * OBSTACLE_START_DIST)
-    local endX = x + (fwdX * OBSTACLE_LOOKAHEAD_DIST)
-    local endY = y + (fwdY * OBSTACLE_LOOKAHEAD_DIST)
-    local endZ = baseZ + (fwdZ * OBSTACLE_LOOKAHEAD_DIST)
+local function castObstacleRay(veh, x, y, baseZ, dirX, dirY, dirZ, lookahead)
+    local startX = x + (dirX * OBSTACLE_START_DIST)
+    local startY = y + (dirY * OBSTACLE_START_DIST)
+    local startZ = baseZ + (dirZ * OBSTACLE_START_DIST)
+    local endX = x + (dirX * lookahead)
+    local endY = y + (dirY * lookahead)
+    local endZ = baseZ + (dirZ * lookahead)
     -- Disable static building/terrain checks so T-junctions and steep SF hills do not stall traffic
     local hit = processLineOfSight(
         startX, startY, startZ,
@@ -111,6 +110,54 @@ local function detectObstacleAhead(veh, x, y, z, rotZ, targetWp)
         veh
     )
     return hit == true
+end
+
+local function detectObstacles3Ray(veh, x, y, z, rotZ, targetWp)
+    if type(processLineOfSight) ~= "function" then
+        return false, false, false
+    end
+    local fwdX, fwdY, fwdZ = getForwardVector(veh, x, y, z, rotZ, targetWp)
+    local baseZ = z + 0.7
+
+    local centerHit = castObstacleRay(veh, x, y, baseZ, fwdX, fwdY, fwdZ, OBSTACLE_LOOKAHEAD_DIST)
+
+    -- Left (+24 deg CCW) and Right (-24 deg CW) angled feeler rays in XY plane
+    local leftX = (fwdX * OBSTACLE_FEELER_COS) - (fwdY * OBSTACLE_FEELER_SIN)
+    local leftY = (fwdX * OBSTACLE_FEELER_SIN) + (fwdY * OBSTACLE_FEELER_COS)
+    local rightX = (fwdX * OBSTACLE_FEELER_COS) + (fwdY * OBSTACLE_FEELER_SIN)
+    local rightY = -(fwdX * OBSTACLE_FEELER_SIN) + (fwdY * OBSTACLE_FEELER_COS)
+
+    local leftHit = castObstacleRay(veh, x, y, baseZ, leftX, leftY, fwdZ, OBSTACLE_SIDE_LOOKAHEAD_DIST)
+    local rightHit = castObstacleRay(veh, x, y, baseZ, rightX, rightY, fwdZ, OBSTACLE_SIDE_LOOKAHEAD_DIST)
+
+    return centerHit, leftHit, rightHit
+end
+
+local function applySteerControls(ped, steer)
+    if steer > 0 then
+        setAnalogOrBool(ped, "vehicle_left", steer)
+        setAnalogOrBool(ped, "vehicle_right", 0)
+    elseif steer < 0 then
+        setAnalogOrBool(ped, "vehicle_left", 0)
+        setAnalogOrBool(ped, "vehicle_right", -steer)
+    else
+        setAnalogOrBool(ped, "vehicle_left", 0)
+        setAnalogOrBool(ped, "vehicle_right", 0)
+    end
+end
+
+local function applyPedFootHeading(ped, state, dx, dy, isMoving)
+    local heading = GtasaTrafficData.computeHeadingMTA(dx, dy)
+    if type(setPedCameraRotation) == "function" then
+        local camRot = GtasaTrafficData.computePedCameraRotation(dx, dy)
+        setPedCameraRotation(ped, camRot)
+        if not isMoving or not state.rotInitialized then
+            setElementRotation(ped, 0, 0, heading)
+            state.rotInitialized = true
+        end
+    else
+        setElementRotation(ped, 0, 0, heading)
+    end
 end
 
 local function updateCruise(ped, state, nowMs)
@@ -162,25 +209,57 @@ local function updateCruise(ped, state, nowMs)
     end
 
     local baseKmh = GtasaTrafficData.speedLevelToKmh(targetWp.speed)
-    local steer, targetKmh = GtasaTrafficData.computeSteerAndSpeed(
+    local baseSteer, baseTargetKmh = GtasaTrafficData.computeSteerAndSpeed(
         vx, vy, rz,
         targetWp.x, targetWp.y,
         baseKmh
     )
 
-    if steer > 0 then
-        setAnalogOrBool(ped, "vehicle_left", steer)
-        setAnalogOrBool(ped, "vehicle_right", 0)
-    elseif steer < 0 then
-        setAnalogOrBool(ped, "vehicle_left", 0)
-        setAnalogOrBool(ped, "vehicle_right", -steer)
-    else
-        setAnalogOrBool(ped, "vehicle_left", 0)
-        setAnalogOrBool(ped, "vehicle_right", 0)
+    local centerHit, leftHit, rightHit = detectObstacles3Ray(veh, vx, vy, vz, rz, targetWp)
+
+    local isReversing = (state.reverseUntilMs ~= nil) and (nowMs < state.reverseUntilMs)
+    if not isReversing then
+        state.reverseUntilMs = nil
+        if speedKmh < 3.0 then
+            if state.stuckSinceMs == nil then
+                state.stuckSinceMs = nowMs
+            end
+        else
+            state.stuckSinceMs = nil
+        end
     end
 
-    local obstacleHit = detectObstacleAhead(veh, vx, vy, vz, rz, targetWp)
-    if obstacleHit then
+    local stuckMs = (state.stuckSinceMs ~= nil) and math.max(0, nowMs - state.stuckSinceMs) or 0
+    local decision = GtasaTrafficData.computeObstacleAvoidance(
+        baseSteer,
+        baseTargetKmh,
+        centerHit,
+        leftHit,
+        rightHit,
+        speedKmh,
+        stuckMs,
+        isReversing,
+        state.reverseSteer
+    )
+
+    if decision.startReverse then
+        state.reverseUntilMs = nowMs + UNSTUCK_REVERSE_DURATION_MS
+        state.reverseSteer = decision.reverseSteer
+        state.stuckSinceMs = nil
+    end
+
+    applySteerControls(ped, decision.steer)
+
+    if decision.mode == "reverse" then
+        if type(setPedControlState) == "function" then
+            setPedControlState(ped, "handbrake", false)
+        end
+        setAnalogOrBool(ped, "accelerate", 0)
+        setAnalogOrBool(ped, "brake_reverse", 0.75)
+        return
+    end
+
+    if decision.mode == "brake" then
         setAnalogOrBool(ped, "accelerate", 0)
         if speedKmh > 3 then
             setAnalogOrBool(ped, "brake_reverse", 1.0)
@@ -201,6 +280,7 @@ local function updateCruise(ped, state, nowMs)
         setPedControlState(ped, "handbrake", false)
     end
 
+    local targetKmh = decision.targetKmh
     if speedKmh < (targetKmh - 2.0) then
         local throttle = GtasaTrafficData.clamp((targetKmh - speedKmh) / 25.0, 0.25, 1.0)
         setAnalogOrBool(ped, "accelerate", throttle)
@@ -228,8 +308,8 @@ local function updateFightMelee(ped, state)
     local dx = tx - px
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
-    local heading = GtasaTrafficData.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, heading)
+    local moving = dist > MELEE_STOP_WALK_RANGE
+    applyPedFootHeading(ped, state, dx, dy, moving)
 
     if dist > MELEE_RANGE then
         setPedControlState(ped, "forwards", true)
@@ -238,7 +318,7 @@ local function updateFightMelee(ped, state)
         state.punchPhase = false
     else
         setPedControlState(ped, "sprint", false)
-        setPedControlState(ped, "forwards", dist > MELEE_STOP_WALK_RANGE)
+        setPedControlState(ped, "forwards", moving)
         state.punchPhase = not state.punchPhase
         setPedControlState(ped, "fire", state.punchPhase)
     end
@@ -255,8 +335,7 @@ local function updateFlee(ped, state)
         dx = 0
         dy = -1
     end
-    local fleeHeading = GtasaTrafficData.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, fleeHeading)
+    applyPedFootHeading(ped, state, dx, dy, true)
     setPedControlState(ped, "fire", false)
     setPedControlState(ped, "forwards", true)
     setPedControlState(ped, "sprint", true)

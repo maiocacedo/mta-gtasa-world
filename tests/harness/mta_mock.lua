@@ -243,6 +243,9 @@ local function initState()
         weather = 0,
         weatherNext = 0,
         minuteDuration = 60000,
+        gravity = 0.008,
+        gameSpeed = 1.0,
+        openGarages = {},
         settings = {},
         virtualFiles = {},
         dbFailMode = false,
@@ -327,6 +330,9 @@ function api.createPed(modelId, x, y, z, rot, _synced)
     ped.armor = 0
     ped.weapons = {}
     ped.weaponSlot = 0
+    ped.cameraRotation = 0
+    ped.clothes = {}
+    ped.jetpack = false
     ped.occupiedVehicle = nil
     ped.occupiedVehicleSeat = nil
     return ped
@@ -340,6 +346,7 @@ function api.createVehicle(modelId, x, y, z, rx, ry, rz, numberplate)
     veh.health = 1000
     veh.occupants = {}
     veh.colors = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    veh.upgrades = {}
     veh.damageProof = false
     veh.plate = numberplate or "GTASA"
     return veh
@@ -750,6 +757,174 @@ function api.setVehicleDamageProof(veh, proof)
     end
     veh.damageProof = (proof == true)
     return true
+end
+
+function api.isVehicleDamageProof(veh)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    return veh.damageProof == true
+end
+
+function api.addVehicleUpgrade(veh, upgradeId)
+    if not isValidElement(veh) or veh._type ~= "vehicle" then
+        return false
+    end
+    local id = tonumber(upgradeId)
+    if not id then
+        return false
+    end
+    veh.upgrades = veh.upgrades or {}
+    veh.upgrades[math.floor(id)] = true
+    return true
+end
+
+function api.setPedCameraRotation(ped, rot)
+    if not isValidElement(ped) then
+        return false
+    end
+    ped.cameraRotation = tonumber(rot) or 0
+    return true
+end
+
+function api.getPedCameraRotation(ped)
+    if not isValidElement(ped) then
+        return false
+    end
+    return ped.cameraRotation or 0
+end
+
+function api.setGarageOpen(garageId, open)
+    local id = tonumber(garageId)
+    if not id then
+        return false
+    end
+    state.openGarages[math.floor(id)] = (open == true)
+    return true
+end
+
+function api.isGarageOpen(garageId)
+    local id = tonumber(garageId)
+    if not id then
+        return false
+    end
+    return state.openGarages[math.floor(id)] == true
+end
+
+function api.getClothesByTypeIndex(clothesType, index)
+    local cType = tonumber(clothesType)
+    local idx = tonumber(index)
+    if not cType or not idx then
+        return false, false
+    end
+    cType = math.floor(cType)
+    idx = math.floor(idx)
+    if cType < 0 or cType > 17 or idx < 0 or idx > 67 then
+        return false, false
+    end
+    return string.format("tex_%d_%d", cType, idx), string.format("mod_%d_%d", cType, idx)
+end
+
+function api.addPedClothes(ped, tex, mod, clothesType)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local cType = tonumber(clothesType)
+    if not cType or type(tex) ~= "string" or type(mod) ~= "string" then
+        return false
+    end
+    ped.clothes = ped.clothes or {}
+    ped.clothes[math.floor(cType)] = { tex = tex, mod = mod }
+    return true
+end
+
+function api.removePedClothes(ped, clothesType)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    local cType = tonumber(clothesType)
+    if not cType then
+        return false
+    end
+    ped.clothes = ped.clothes or {}
+    local existed = ped.clothes[math.floor(cType)] ~= nil
+    ped.clothes[math.floor(cType)] = nil
+    return existed
+end
+
+function api.getPedClothes(ped, clothesType)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false, false
+    end
+    local cType = tonumber(clothesType)
+    if not cType or not ped.clothes then
+        return false, false
+    end
+    local entry = ped.clothes[math.floor(cType)]
+    if not entry then
+        return false, false
+    end
+    return entry.tex, entry.mod
+end
+
+function api.givePedJetPack(ped)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    ped.jetpack = true
+    return true
+end
+
+function api.removePedJetPack(ped)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    ped.jetpack = false
+    return true
+end
+
+function api.doesPedHaveJetPack(ped)
+    if not isValidElement(ped) or (ped._type ~= "ped" and ped._type ~= "player") then
+        return false
+    end
+    return ped.jetpack == true
+end
+
+function api.setPedWearingJetpack(ped, stateVal)
+    if stateVal then
+        return api.givePedJetPack(ped)
+    end
+    return api.removePedJetPack(ped)
+end
+
+function api.isPedWearingJetpack(ped)
+    return api.doesPedHaveJetPack(ped)
+end
+
+function api.setGravity(val)
+    local num = tonumber(val)
+    if not num then
+        return false
+    end
+    state.gravity = num
+    return true
+end
+
+function api.getGravity()
+    return state.gravity
+end
+
+function api.setGameSpeed(val)
+    local num = tonumber(val)
+    if not num then
+        return false
+    end
+    state.gameSpeed = num
+    return true
+end
+
+function api.getGameSpeed()
+    return state.gameSpeed
 end
 
 -- Players, Money, Wanted, Weapons
@@ -1632,6 +1807,38 @@ local function executeSql(sql, params, paramCount)
         return true, {}, 0, 0
     end
 
+    -- PRAGMA table_info(<name>)
+    local pragmaPat = "^[Pp][Rr][Aa][Gg][Mm][Aa]%s+[Tt][Aa][Bb][Ll][Ee]_[Ii][Nn][Ff][Oo]%s*%(([%w_]+)%)%s*;?$"
+    local pragmaTbl = string.match(norm, pragmaPat)
+    if pragmaTbl then
+        local tbl = state.dbTables[string.lower(pragmaTbl)]
+        if not tbl then
+            return true, {}, 0, 0
+        end
+        local infoRows = {}
+        for i = 1, #tbl.columns do
+            table.insert(infoRows, { cid = i - 1, name = tbl.columns[i] })
+        end
+        return true, infoRows, #infoRows, 0
+    end
+
+    -- ALTER TABLE <name> ADD COLUMN <col> ...
+    local altTbl, altCol = string.match(
+        norm,
+        "^[Aa][Ll][Tt][Ee][Rr]%s+[Tt][Aa][Bb][Ll][Ee]%s+([%w_]+)%s+[Aa][Dd][Dd]%s+[Cc][Oo][Ll][Uu][Mm][Nn]%s+([%w_]+)"
+    )
+    if altTbl and altCol then
+        local tbl = state.dbTables[string.lower(altTbl)]
+        if not tbl then
+            return false, nil, 0, 0
+        end
+        if resolveTableColumn(tbl, altCol) then
+            return false, nil, 0, 0
+        end
+        table.insert(tbl.columns, altCol)
+        return true, {}, 0, 0
+    end
+
     -- INSERT [OR REPLACE] INTO <name> (<cols>) VALUES (<vals>)
     local insReplacePat = "^[Ii][Nn][Ss][Ee][Rr][Tt]%s+[Oo][Rr]%s+[Rr][Ee][Pp][Ll][Aa][Cc][Ee]%s+"
         .. "[Ii][Nn][Tt][Oo]%s+([%w_]+)%s*%(([^%)]+)%)%s+[Vv][Aa][Ll][Uu][Ee][Ss]%s*%(([^%)]+)%)%s*;?$"
@@ -2100,6 +2307,9 @@ function M.createPlayer(name, serial, opts)
     player.dimension = opts.dimension or 0
     player.weapons = {}
     player.weaponSlot = 0
+    player.cameraRotation = 0
+    player.clothes = {}
+    player.jetpack = false
     player.occupiedVehicle = nil
     player.occupiedVehicleSeat = nil
     player.account = registerHandle({ _isGuest = true, name = "guest" })

@@ -16,6 +16,7 @@ M.DEFAULT_PROFILE = {
     armor = 0,
     skin = 0,
     weapons = {},
+    clothes = {},
     deaths = 0,
     arrests = 0,
     crimes = 0,
@@ -39,6 +40,7 @@ M.COLUMNS = {
     "arrests",
     "crimes",
     "updated_at",
+    "clothes_json",
 }
 
 M.CREATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS players ("
@@ -58,12 +60,13 @@ M.CREATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS players ("
     .. "deaths INTEGER, "
     .. "arrests INTEGER, "
     .. "crimes INTEGER, "
-    .. "updated_at INTEGER)"
+    .. "updated_at INTEGER, "
+    .. "clothes_json TEXT DEFAULT '{}')"
 
 M.UPSERT_PLAYER_SQL = "INSERT OR REPLACE INTO players ("
     .. "account_key, last_nick, x, y, z, rot, interior, dimension, "
-    .. "money, health, armor, skin, weapons_json, deaths, arrests, crimes, updated_at"
-    .. ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    .. "money, health, armor, skin, weapons_json, deaths, arrests, crimes, updated_at, clothes_json"
+    .. ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 M.SELECT_PLAYER_SQL = "SELECT * FROM players WHERE account_key = ?"
 
@@ -163,6 +166,50 @@ end
 
 M.deserializeWeapons = M.decodeWeaponsJson
 
+local function isSafeClothesToken(s)
+    return type(s) == "string" and s ~= "" and string.len(s) <= 64 and string.match(s, "^[%w_%-]+$") ~= nil
+end
+
+function M.encodeClothesJson(clothesMap)
+    if type(clothesMap) ~= "table" then
+        return "{}"
+    end
+    local parts = {}
+    for slot = 0, 17 do
+        local entry = clothesMap[slot] or clothesMap[tostring(slot)]
+        if type(entry) == "table" and isSafeClothesToken(entry.tex) and isSafeClothesToken(entry.mod) then
+            table.insert(parts, string.format('"%d":{"tex":"%s","mod":"%s"}', slot, entry.tex, entry.mod))
+        end
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+function M.decodeClothesJson(jsonStr)
+    if type(jsonStr) ~= "string" then
+        return {}
+    end
+    local cleaned = trim(jsonStr)
+    if cleaned == "" or cleaned == "{}" then
+        return {}
+    end
+    if string.sub(cleaned, 1, 1) ~= "{" or string.sub(cleaned, -1) ~= "}" then
+        return {}
+    end
+
+    local clothes = {}
+    for slotStr, body in string.gmatch(cleaned, '"(%d+)"%s*:%s*{([^{}]*)}') do
+        local slot = tonumber(slotStr)
+        if slot and math.floor(slot) == slot and slot >= 0 and slot <= 17 then
+            local tex = string.match(body, '"tex"%s*:%s*"([^"]+)"')
+            local mod = string.match(body, '"mod"%s*:%s*"([^"]+)"')
+            if isSafeClothesToken(tex) and isSafeClothesToken(mod) then
+                clothes[slot] = { tex = tex, mod = mod }
+            end
+        end
+    end
+    return clothes
+end
+
 function M.createDefaultProfile(accountKey, lastNick)
     local d = M.DEFAULT_PROFILE
     return {
@@ -180,6 +227,8 @@ function M.createDefaultProfile(accountKey, lastNick)
         skin = d.skin,
         weapons = {},
         weapons_json = "[]",
+        clothes = {},
+        clothes_json = "{}",
         deaths = d.deaths,
         arrests = d.arrests,
         crimes = d.crimes,
@@ -252,6 +301,15 @@ function M.buildSaveParams(accountKey, lastNick, profile, nowTs)
         weaponsJson = "[]"
     end
 
+    local clothesJson
+    if type(p.clothes) == "table" then
+        clothesJson = M.encodeClothesJson(p.clothes)
+    elseif type(p.clothes_json) == "string" then
+        clothesJson = M.encodeClothesJson(M.decodeClothesJson(p.clothes_json))
+    else
+        clothesJson = "{}"
+    end
+
     local deaths = isFiniteNumber(tonumber(p.deaths)) and math.max(0, math.floor(tonumber(p.deaths))) or d.deaths
     local arrests = isFiniteNumber(tonumber(p.arrests)) and math.max(0, math.floor(tonumber(p.arrests))) or d.arrests
     local crimes = isFiniteNumber(tonumber(p.crimes)) and math.max(0, math.floor(tonumber(p.crimes))) or d.crimes
@@ -276,6 +334,7 @@ function M.buildSaveParams(accountKey, lastNick, profile, nowTs)
         arrests,
         crimes,
         updatedAt,
+        clothesJson,
     }
 end
 
@@ -291,6 +350,15 @@ function M.rowToProfile(row)
         weapons = M.decodeWeaponsJson(M.encodeWeaponsJson(row.weapons))
     else
         weapons = {}
+    end
+
+    local clothes
+    if type(row.clothes_json) == "string" then
+        clothes = M.decodeClothesJson(row.clothes_json)
+    elseif type(row.clothes) == "table" then
+        clothes = M.decodeClothesJson(M.encodeClothesJson(row.clothes))
+    else
+        clothes = {}
     end
 
     return {
@@ -310,6 +378,8 @@ function M.rowToProfile(row)
         skin = isFiniteNumber(tonumber(row.skin)) and math.floor(tonumber(row.skin)) or d.skin,
         weapons = weapons,
         weapons_json = M.encodeWeaponsJson(weapons),
+        clothes = clothes,
+        clothes_json = M.encodeClothesJson(clothes),
         deaths = isFiniteNumber(tonumber(row.deaths)) and math.max(0, math.floor(tonumber(row.deaths))) or d.deaths,
         arrests = isFiniteNumber(tonumber(row.arrests)) and math.max(0, math.floor(tonumber(row.arrests))) or d.arrests,
         crimes = isFiniteNumber(tonumber(row.crimes)) and math.max(0, math.floor(tonumber(row.crimes))) or d.crimes,

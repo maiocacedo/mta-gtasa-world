@@ -1,6 +1,6 @@
 -- luacheck: globals root resourceRoot localPlayer source
 -- luacheck: globals isElement isElementSyncer isPedDead getElementPosition setElementRotation
--- luacheck: globals setPedControlState addEvent addEventHandler removeEventHandler
+-- luacheck: globals setPedControlState setPedCameraRotation addEvent addEventHandler removeEventHandler
 -- luacheck: globals triggerServerEvent getTickCount setTimer killTimer isTimer
 -- luacheck: globals GtasaPedsData
 
@@ -36,6 +36,22 @@ local function requestWaypointsThrottled(ped, nowMs)
     end
 end
 
+local function applyPedMovementHeading(ped, st, dx, dy, isMoving)
+    local heading = Data.computeHeadingMTA(dx, dy)
+    if type(setPedCameraRotation) == "function" then
+        local camRot = Data.computePedCameraRotation(dx, dy)
+        setPedCameraRotation(ped, camRot)
+        -- Only snap body rotation initially or while stationary; while walking/running
+        -- GTA:SA smoothly aligns the ped to camera rotation without jitter/spinning.
+        if not isMoving or not st.rotInitialized then
+            setElementRotation(ped, 0, 0, heading)
+            st.rotInitialized = true
+        end
+    else
+        setElementRotation(ped, 0, 0, heading)
+    end
+end
+
 local function updateWalkPed(ped, st, px, py, nowMs)
     local wps = st.waypoints
     if type(wps) ~= "table" or #wps == 0 then
@@ -68,8 +84,7 @@ local function updateWalkPed(ped, st, px, py, nowMs)
         dy = wp.y - py
     end
 
-    local heading = Data.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, heading)
+    applyPedMovementHeading(ped, st, dx, dy, true)
     setPedControlState(ped, "forwards", true)
     setPedControlState(ped, "walk", true)
     setPedControlState(ped, "sprint", false)
@@ -85,8 +100,7 @@ local function updateFleePed(ped, st, px, py)
         dx = 1
     end
 
-    local heading = Data.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, heading)
+    applyPedMovementHeading(ped, st, dx, dy, true)
     setPedControlState(ped, "forwards", true)
     setPedControlState(ped, "walk", false)
     setPedControlState(ped, "sprint", true)
@@ -104,8 +118,8 @@ local function updateMeleePed(ped, st, px, py)
     local dx = tx - px
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
-    local heading = Data.computeHeadingMTA(dx, dy)
-    setElementRotation(ped, 0, 0, heading)
+    local moving = dist >= MELEE_PUNCH_DIST
+    applyPedMovementHeading(ped, st, dx, dy, moving)
 
     if dist > MELEE_SPRINT_DIST then
         setPedControlState(ped, "forwards", true)
