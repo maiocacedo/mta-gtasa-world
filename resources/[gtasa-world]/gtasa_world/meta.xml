@@ -12,9 +12,14 @@
     <script src="server/s_main.lua" type="server" />
     <script src="client/c_world_ui.lua" type="client" cache="false" />
 
+    <map src="maps/verdant_megaramp.map" dimension="0" />
+    <map src="maps/santa_maria_stunt.map" dimension="0" />
+    <map src="maps/chiliad_skyramp.map" dimension="0" />
+
     <export function="getNearestHospital" type="server" http="false" />
     <export function="getNearestPoliceStation" type="server" http="false" />
     <export function="triggerBustedRespawn" type="server" http="false" />
     <export function="isEmergencyVehicle" type="server" http="false" />
     <export function="getStoreRobberyState" type="server" http="false" />
+    <export function="getWorldMapPOIs" type="shared" http="false" />
 </meta>

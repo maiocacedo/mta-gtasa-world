@@ -1,0 +1,45 @@
+<map version="1.0">
+    <!-- 1. Ponte de Acesso Sul (80m x 12m, Z_sup = 6.830m) + 3 Pads de Spawn (3095, +0.02m anti z-fighting) -->
+    <object id="sm_access_bridge" model="18450" posX="369.500" posY="-2129.500" posZ="6.490" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_spawn_pad_c" model="3095" posX="369.500" posY="-2174.000" posZ="6.290" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_spawn_pad_w" model="3095" posX="360.500" posY="-2174.000" posZ="6.290" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_spawn_pad_e" model="3095" posX="378.500" posY="-2174.000" posZ="6.290" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 2. Deck Flutuante Principal sobre o Mar (12 x 8661 gnhtelgrnd_lvs = 80m x 120m em Z = 6.830m) -->
+    <object id="sm_deck_w1" model="8661" posX="349.500" posY="-2179.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e1" model="8661" posX="389.500" posY="-2179.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_w2" model="8661" posX="349.500" posY="-2199.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e2" model="8661" posX="389.500" posY="-2199.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_w3" model="8661" posX="349.500" posY="-2219.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e3" model="8661" posX="389.500" posY="-2219.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_w4" model="8661" posX="349.500" posY="-2239.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e4" model="8661" posX="389.500" posY="-2239.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_w5" model="8661" posX="349.500" posY="-2259.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e5" model="8661" posX="389.500" posY="-2259.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_w6" model="8661" posX="349.500" posY="-2279.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_deck_e6" model="8661" posX="389.500" posY="-2279.500" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 3. Loops Gemeos Gigantes 360 (2 x 13592 loopbig, posZ = 16.610m) + Loop Compacto (13666, posZ = 11.810m) -->
+    <object id="sm_loop_big_w" model="13592" posX="345.000" posY="-2229.500" posZ="16.610" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_loop_big_e" model="13592" posX="394.000" posY="-2229.500" posZ="16.610" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_loop_wee_c" model="13666" posX="369.500" posY="-2229.500" posZ="11.810" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 4. Rampas Frente-a-Frente e Salto sobre o Mar (posZ = 6.83 + 1.09 = 7.920m) -->
+    <object id="sm_ramp_duel_s1" model="1655" posX="357.000" posY="-2202.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_ramp_duel_n1" model="1655" posX="357.000" posY="-2257.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_ramp_duel_s2" model="1655" posX="382.000" posY="-2202.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_ramp_duel_n2" model="1655" posX="382.000" posY="-2257.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_ramp_sea_sw" model="1634" posX="345.000" posY="-2284.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_ramp_sea_se" model="1634" posX="394.000" posY="-2284.000" posZ="7.920" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 5. Half-Pipe / Bowls (13637), Spine (13639), Tabletop (13646 + 13593/13645) e Multi-Stunt (13638) -->
+    <object id="sm_bowl_w" model="13637" posX="339.000" posY="-2195.000" posZ="8.910" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_bowl_e" model="13637" posX="400.000" posY="-2195.000" posZ="8.910" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_spine_c" model="13639" posX="369.500" posY="-2195.000" posZ="6.830" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_table_pad1" model="13646" posX="369.500" posY="-2262.000" posZ="7.430" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_table_pad2" model="13646" posX="369.500" posY="-2266.820" posZ="7.430" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_table_up" model="13593" posX="369.500" posY="-2257.640" posZ="7.290" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_table_dn" model="13645" posX="369.500" posY="-2271.180" posZ="7.290" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_stunt_multi" model="13638" posX="369.500" posY="-2281.000" posZ="9.410" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="sm_wallride_s" model="13641" posX="336.000" posY="-2262.000" posZ="8.550" rotX="0.000" rotY="0.000" rotZ="180.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+</map>

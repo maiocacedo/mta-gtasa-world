@@ -1,9 +1,11 @@
 -- luacheck: globals root resourceRoot localPlayer source
 -- luacheck: globals isElement getElementType getElementPosition setElementRotation getElementData
+-- luacheck: globals getElementInterior setElementInterior getElementDimension setElementDimension
 -- luacheck: globals isPedDead getPedWeapon isElementSyncer setPedControlState setPedAimTarget
 -- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent
 -- luacheck: globals getTickCount setTimer bindKey
--- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor
+-- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor getScreenFromWorldPosition
+-- luacheck: globals playSFX3D setSoundMaxDistance setSoundVolume engineSetModelLODDistance
 -- luacheck: globals GtasaWorldData
 
 local menuState = {
@@ -40,6 +42,7 @@ local clientConfig = {
 local lastAimTriggerTick = 0
 local lastShotTriggerTick = 0
 local combatClerks = {}
+local clerkScreams = {}
 
 local function isFirearmWeapon(weaponId)
     local id = tonumber(weaponId)
@@ -57,6 +60,7 @@ addEvent("gtasa:world:showOverlay", true)
 addEvent("gtasa:world:notify", true)
 addEvent("gtasa:world:robberyUpdate", true)
 addEvent("gtasa:world:clerkCombat", true)
+addEvent("gtasa:world:clerkScream", true)
 addEvent("gtasa:world:syncConfig", true)
 
 local function buildMenuItems(category)
@@ -166,6 +170,55 @@ addEventHandler("gtasa:world:clerkCombat", resourceRoot, function(ped, targetPla
     end
 end)
 
+addEventHandler("gtasa:world:clerkScream", resourceRoot, function(
+    clerkPed,
+    _storeId,
+    interiorId,
+    dimensionId,
+    clerkSkin,
+    mode
+)
+    local cx, cy, cz = 0, 0, 0
+    if isElement(clerkPed) then
+        cx, cy, cz = getElementPosition(clerkPed)
+    end
+
+    local skinNum = tonumber(clerkSkin) or 0
+    local bankId = (skinNum == 205) and 1 or 2
+    local soundId = (bankId == 1) and math.random(88, 130) or math.random(69, 100)
+    local intId = tonumber(interiorId) or 0
+    local dimId = tonumber(dimensionId) or 0
+
+    if type(playSFX3D) == "function" then
+        local snd = playSFX3D("pain_a", bankId, soundId, cx, cy, cz, false)
+        if isElement(snd) then
+            if type(setElementInterior) == "function" then
+                setElementInterior(snd, intId)
+            end
+            if type(setElementDimension) == "function" then
+                setElementDimension(snd, dimId)
+            end
+            if type(setSoundMaxDistance) == "function" then
+                setSoundMaxDistance(snd, 30)
+            end
+            if type(setSoundVolume) == "function" then
+                setSoundVolume(snd, 1.0)
+            end
+        end
+    end
+
+    if isElement(clerkPed) then
+        local text = (mode == "combat") and "LARGA ISSO, DESGRACADO!" or "SOCORRO! LEVA TUDO!"
+        clerkScreams[clerkPed] = {
+            ped = clerkPed,
+            text = text,
+            interior = intId,
+            dimension = dimId,
+            untilTick = getTickCount() + 2800,
+        }
+    end
+end)
+
 addEventHandler("onClientPlayerDamage", localPlayer, function(attacker)
     if clientConfig.friendly_fire == false
         and isElement(attacker)
@@ -225,6 +278,14 @@ addEventHandler("onClientPedDamage", resourceRoot, function(attacker, weapon)
 end)
 
 addEventHandler("onClientResourceStart", resourceRoot, function()
+    if GtasaWorldData
+        and type(GtasaWorldData.STUNT_LOD_MODELS) == "table"
+        and type(engineSetModelLODDistance) == "function"
+    then
+        for i = 1, #GtasaWorldData.STUNT_LOD_MODELS do
+            engineSetModelLODDistance(GtasaWorldData.STUNT_LOD_MODELS[i], 300)
+        end
+    end
     triggerServerEvent("gtasa:world:clientReady", resourceRoot)
 end)
 
@@ -388,6 +449,38 @@ local function renderWorldHud()
             "center",
             "center"
         )
+    end
+
+    -- 3D clerk scream speech bubbles
+    if type(getScreenFromWorldPosition) == "function" and isElement(localPlayer) then
+        local localInt = type(getElementInterior) == "function" and getElementInterior(localPlayer) or 0
+        local localDim = type(getElementDimension) == "function" and getElementDimension(localPlayer) or 0
+        local lx, ly, lz = getElementPosition(localPlayer)
+        for ped, scream in pairs(clerkScreams) do
+            if not isElement(ped) or now > scream.untilTick then
+                clerkScreams[ped] = nil
+            elseif scream.interior == localInt and scream.dimension == localDim then
+                local px, py, pz = getElementPosition(ped)
+                local dx, dy, dz = px - lx, py - ly, pz - lz
+                if (dx * dx + dy * dy + dz * dz) <= 400.0 then
+                    local sx, sy = getScreenFromWorldPosition(px, py, pz + 1.05)
+                    if sx and sy then
+                        dxDrawText(
+                            scream.text,
+                            sx - 140,
+                            sy - 20,
+                            sx + 140,
+                            sy + 10,
+                            tocolor(255, 225, 80, 255),
+                            1.15,
+                            "default-bold",
+                            "center",
+                            "center"
+                        )
+                    end
+                end
+            end
+        end
     end
 
     -- Shop / Safehouse Menu (supports scrolling when > 12 items)

@@ -82,6 +82,7 @@ local pnsVehicleCooldown = {}
 local pnsColorIndex = 0
 local parkedVehicles = {}
 local parkedRespawnTimers = {}
+local worldBlips = {}
 
 local function isCoreRunning()
     if type(getResourceFromName) ~= "function" then
@@ -782,6 +783,50 @@ local function handleSetSkin(skinId)
     notifyPlayer(player, "Skin alterada para " .. tostring(sidOrErr) .. " e perfil salvo.", 90, 220, 120)
 end
 
+local function emitClerkScream(store, clerkPed, effectiveStoreId, robber, mode)
+    if not store then
+        return
+    end
+    local targetInt = store.interior
+    local targetDim = store.dimension or 0
+    local targetRoomKey = makeRoomKey(store)
+    local recipients = {}
+    local seen = {}
+    local players = getElementsByType("player")
+    for i = 1, #players do
+        local p = players[i]
+        if isElement(p) and getElementInterior(p) == targetInt and getElementDimension(p) == targetDim then
+            local curStoreId = playerCurrentStore[p]
+            local curDef = curStoreId and GtasaWorldData.INTERIORS_BY_ID[curStoreId] or nil
+            if p == robber or not curStoreId or (curDef and makeRoomKey(curDef) == targetRoomKey) then
+                table.insert(recipients, p)
+                seen[p] = true
+            end
+        end
+    end
+    if isElement(robber)
+        and not seen[robber]
+        and getElementInterior(robber) == targetInt
+        and getElementDimension(robber) == targetDim
+    then
+        table.insert(recipients, robber)
+    end
+    local clerkSkin = store.clerk and store.clerk.skin or 0
+    for i = 1, #recipients do
+        triggerClientEvent(
+            recipients[i],
+            "gtasa:world:clerkScream",
+            resourceRoot,
+            clerkPed,
+            effectiveStoreId,
+            targetInt,
+            targetDim,
+            clerkSkin,
+            mode
+        )
+    end
+end
+
 local function resetClerkAfterCombat(ped, stId)
     if isElement(ped) then
         setPedAnimation(ped, false)
@@ -904,7 +949,8 @@ local function attemptStartClerkRobbery(player, requestedStoreId, onlyCategory, 
     )
 
     if res.mode == "surrender" then
-        setPedAnimation(clerkPed, "ROB_BANK", "SHP_HandsUp_Scr")
+        setPedAnimation(clerkPed, "ROB_BANK", "SHP_HandsUp_Scr", -1, false, false, false, true)
+        emitClerkScream(store, clerkPed, effectiveStoreId, player, "surrender")
         triggerClientEvent(player, "gtasa:world:robberyUpdate", resourceRoot, {
             storeId = effectiveStoreId,
             state = "in_progress",
@@ -959,6 +1005,7 @@ local function attemptStartClerkRobbery(player, requestedStoreId, onlyCategory, 
     elseif res.mode == "combat" then
         clerkCombatState[clerkPed] = { storeId = effectiveStoreId, target = player }
         giveWeapon(clerkPed, store.clerk.weapon or 25, 999, true)
+        emitClerkScream(store, clerkPed, effectiveStoreId, player, "combat")
         local syncer = getElementSyncer(clerkPed)
         local targetCli = (syncer and isElement(syncer)) and syncer or root
         triggerClientEvent(targetCli, "gtasa:world:clerkCombat", resourceRoot, clerkPed, player, true)
@@ -1089,6 +1136,7 @@ local function handlePedWasted(_totalAmmo, killer)
     local rKey = clerkRoomKey[ped]
     local storeDef = GtasaWorldData.INTERIORS_BY_ID[primaryId]
 
+    setPedAnimation(ped, false)
     cancelStoreTimer(storeId)
     stopClerkCombat(ped)
     clerkActiveStoreId[ped] = nil
@@ -1480,6 +1528,29 @@ local function initWorld()
         end
     end
 
+    -- Create blips for Stunt Sites
+    if type(GtasaWorldData.STUNT_SITES) == "table" then
+        for i = 1, #GtasaWorldData.STUNT_SITES do
+            local site = GtasaWorldData.STUNT_SITES[i]
+            local blip = createBlip(
+                site.x,
+                site.y,
+                site.z,
+                site.blipIcon or 53,
+                2,
+                255,
+                140,
+                40,
+                255,
+                0,
+                450.0
+            )
+            if blip then
+                table.insert(worldBlips, blip)
+            end
+        end
+    end
+
     -- Spawn curated parked vehicles
     for i = 1, #GtasaWorldData.PARKED_VEHICLES do
         spawnParkedVehicle(GtasaWorldData.PARKED_VEHICLES[i])
@@ -1516,6 +1587,12 @@ local function handleResourceStop()
             killTimer(t)
         end
     end
+    for i = 1, #worldBlips do
+        if isElement(worldBlips[i]) then
+            destroyElement(worldBlips[i])
+        end
+    end
+    worldBlips = {}
 end
 
 local function handleAnyElementDestroy()

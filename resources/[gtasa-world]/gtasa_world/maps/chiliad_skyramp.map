@@ -1,0 +1,28 @@
+<map version="1.0">
+    <!-- 1. Deck de Largada no Plato do Monte Chiliad (Z_sup = 482.70m, pads +0.02m anti z-fighting) -->
+    <object id="mc_summit_deck" model="8661" posX="-2310.000" posY="-1632.500" posZ="482.700" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_spawn_pad_c" model="3095" posX="-2322.000" posY="-1632.500" posZ="482.160" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_spawn_pad_n" model="3095" posX="-2322.000" posY="-1625.000" posZ="482.160" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_spawn_pad_s" model="3095" posX="-2322.000" posY="-1640.000" posZ="482.160" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 2. Espinha da Sky Ramp Projetada sobre o Abismo Leste (4 x 18450 cs_roadbridge04) -->
+    <object id="mc_sky_runway" model="18450" posX="-2250.000" posY="-1632.500" posZ="482.360" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_sky_drop" model="18450" posX="-2171.270" posY="-1632.500" posZ="472.690" rotX="0.000" rotY="14.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_sky_booster" model="18450" posX="-2092.380" posY="-1632.500" posZ="463.010" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_sky_launch" model="18450" posX="-2014.230" posY="-1632.500" posZ="475.380" rotX="0.000" rotY="-18.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 3. Trelicas e Vigas de Sustentacao Sob a Sky Ramp -->
+    <object id="mc_brace_1" model="3458" posX="-2272.000" posY="-1632.500" posZ="462.000" rotX="0.000" rotY="-45.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_brace_2" model="3458" posX="-2244.000" posY="-1632.500" posZ="442.000" rotX="0.000" rotY="-45.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_under_beam1" model="8558" posX="-2132.380" posY="-1632.500" posZ="461.000" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_under_beam2" model="8558" posX="-2052.380" posY="-1632.500" posZ="461.000" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 4. Looping Aereo no Booster + Aneis Alvo no Ceu (collisions=false) + Rampas Laterais no Pico -->
+    <object id="mc_booster_loop" model="13666" posX="-2092.380" posY="-1630.400" posZ="468.330" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_sky_ring1" model="13592" posX="-1935.000" posY="-1632.500" posZ="490.000" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="false" breakable="false" frozen="true" />
+    <object id="mc_sky_ring2" model="13592" posX="-1875.000" posY="-1632.500" posZ="482.000" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="false" breakable="false" frozen="true" />
+    <object id="mc_cliff_kicker_n" model="1655" posX="-2294.000" posY="-1618.000" posZ="483.790" rotX="0.000" rotY="0.000" rotZ="270.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_cliff_kicker_s" model="1655" posX="-2294.000" posY="-1647.000" posZ="483.790" rotX="0.000" rotY="0.000" rotZ="270.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_cliff_highjump" model="1634" posX="-2305.000" posY="-1604.000" posZ="483.790" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="mc_summit_spine" model="13639" posX="-2310.000" posY="-1654.000" posZ="482.700" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+</map>

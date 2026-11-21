@@ -1,0 +1,32 @@
+<map version="1.0">
+    <!-- 1. Plataforma Aerea de Largada Leste (Topo Z_sup = 77.25m, pads elevados +0.02m anti z-fighting) -->
+    <object id="vm_top_deck" model="8661" posX="360.480" posY="2504.000" posZ="77.250" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_top_pad_c" model="3095" posX="368.000" posY="2504.000" posZ="76.710" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_top_pad_n" model="3095" posX="368.000" posY="2511.500" posZ="76.710" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_top_pad_s" model="3095" posX="368.000" posY="2496.500" posZ="76.710" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 2. Espinha Principal da Megarampa (5 x 18450 cs_roadbridge04) -->
+    <object id="vm_spine_desc1" model="18450" posX="303.520" posY="2504.000" posZ="61.950" rotX="0.000" rotY="-22.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_spine_desc2" model="18450" posX="227.950" posY="2504.000" posZ="35.930" rotX="0.000" rotY="-16.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_spine_trans" model="18450" posX="149.740" posY="2504.000" posZ="20.020" rotX="0.000" rotY="-7.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_spine_flat" model="18450" posX="70.000" posY="2504.000" posZ="15.140" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_spine_launch" model="18450" posX="-8.540" posY="2504.000" posZ="26.180" rotX="0.000" rotY="16.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 3. Pilares Visuais de Sustentacao da Megarampa (4 x 3458 verticais sob as juntas) -->
+    <object id="vm_pillar_1a" model="3458" posX="340.480" posY="2504.000" posZ="57.000" rotX="0.000" rotY="90.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_pillar_1b" model="3458" posX="340.480" posY="2504.000" posZ="25.000" rotX="0.000" rotY="90.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_pillar_2" model="3458" posX="266.300" posY="2504.000" posZ="27.000" rotX="0.000" rotY="90.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_pillar_launch" model="3458" posX="-46.900" posY="2504.000" posZ="16.200" rotX="0.000" rotY="90.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+
+    <!-- 4. Anel Alvo Aereo (collisions=false; 21 objetos no mapa, pouso direto na encosta aberta do deserto) -->
+    <object id="vm_air_ring" model="13592" posX="-88.000" posY="2504.000" posZ="42.500" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="false" breakable="false" frozen="true" />
+
+    <!-- 5. Linha Stunt Paralela no Nivel da Pista (Faixa Sul Y = 2486.00, Z_pista = 15.48m) -->
+    <object id="vm_ground_loop1" model="13592" posX="120.000" posY="2486.000" posZ="25.260" rotX="0.000" rotY="0.000" rotZ="0.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_loop2" model="13666" posX="65.000" posY="2486.000" posZ="20.460" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_ramp_w1" model="1655" posX="235.000" posY="2486.000" posZ="16.570" rotX="0.000" rotY="0.000" rotZ="270.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_ramp_e1" model="1655" posX="20.000" posY="2486.000" posZ="16.570" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_spine" model="13639" posX="215.000" posY="2486.000" posZ="15.480" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_kicker_n" model="1634" posX="115.000" posY="2517.000" posZ="16.570" rotX="0.000" rotY="0.000" rotZ="90.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+    <object id="vm_ground_kicker_e" model="1632" posX="155.000" posY="2517.000" posZ="16.570" rotX="0.000" rotY="0.000" rotZ="270.000" interior="0" dimension="0" doublesided="true" scale="1" collisions="true" breakable="false" frozen="true" />
+</map>

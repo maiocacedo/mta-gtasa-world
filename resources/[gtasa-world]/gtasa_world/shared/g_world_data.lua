@@ -1,4 +1,4 @@
--- luacheck: globals GtasaWorldData
+-- luacheck: globals GtasaWorldData getWorldMapPOIs
 GtasaWorldData = GtasaWorldData or {}
 local M = GtasaWorldData
 
@@ -859,5 +859,97 @@ M.WEATHER_BY_REGION = {
     LV = { 10, 11, 17, 18, 19 },
     COUNTRYSIDE = { 0, 1, 4, 7, 8, 12, 16 },
 }
+
+M.STUNT_SITES = {
+    {
+        id = "stunt_verdant_megaramp",
+        name = "Megarampa Deserto (Verdant Meadows)",
+        x = 368.0,
+        y = 2504.0,
+        z = 78.2,
+        blipIcon = 53,
+    },
+    {
+        id = "stunt_santa_maria_park",
+        name = "Parque Stunt Oceanico (Santa Maria)",
+        x = 369.5,
+        y = -2174.0,
+        z = 7.8,
+        blipIcon = 53,
+    },
+    {
+        id = "stunt_chiliad_skyramp",
+        name = "Sky Ramp Monte Chiliad",
+        x = -2322.0,
+        y = -1632.5,
+        z = 483.7,
+        blipIcon = 53,
+    },
+}
+
+M.STUNT_LOD_MODELS = { 18450, 13592, 13666, 13637, 13638, 13639, 13641, 1655, 1632, 1634 }
+
+function getWorldMapPOIs()
+    local list = {}
+    for i = 1, #M.PAY_N_SPRAYS do
+        local p = M.PAY_N_SPRAYS[i]
+        list[#list + 1] = {
+            id = p.id,
+            name = p.name,
+            category = "pay_n_spray",
+            x = p.x,
+            y = p.y,
+            z = p.z,
+        }
+    end
+    for i = 1, #M.INTERIORS do
+        local it = M.INTERIORS[i]
+        local pos = it.enter
+        list[#list + 1] = {
+            id = it.id,
+            name = it.name,
+            category = it.category,
+            x = pos.x,
+            y = pos.y,
+            z = pos.z,
+        }
+    end
+    for i = 1, #M.HOSPITALS do
+        local h = M.HOSPITALS[i]
+        list[#list + 1] = {
+            id = h.id,
+            name = h.name,
+            category = "hospital",
+            x = h.x,
+            y = h.y,
+            z = h.z,
+        }
+    end
+    for i = 1, #M.POLICE_STATIONS do
+        local pd = M.POLICE_STATIONS[i]
+        list[#list + 1] = {
+            id = pd.id,
+            name = pd.name,
+            category = "police_station",
+            x = pd.x,
+            y = pd.y,
+            z = pd.z,
+        }
+    end
+    for i = 1, #M.STUNT_SITES do
+        local st = M.STUNT_SITES[i]
+        list[#list + 1] = {
+            id = st.id,
+            name = st.name,
+            category = "stunt",
+            x = st.x,
+            y = st.y,
+            z = st.z,
+        }
+    end
+    return list
+end
+
+M.getWorldMapPOIs = getWorldMapPOIs
 
 return M

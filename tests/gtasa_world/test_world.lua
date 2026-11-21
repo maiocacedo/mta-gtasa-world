@@ -18,7 +18,10 @@
 -- luacheck: globals setWeather getWeather setMinuteDuration getMinuteDuration
 -- luacheck: globals GtasaWorldData GtasaWorldLogic GtasaRobberyLogic
 -- luacheck: globals getNearestHospital getNearestPoliceStation triggerBustedRespawn
--- luacheck: globals isEmergencyVehicle getStoreRobberyState
+-- luacheck: globals isEmergencyVehicle getStoreRobberyState getWorldMapPOIs
+-- luacheck: globals localPlayer bindKey guiGetScreenSize dxDrawRectangle dxDrawText tocolor
+-- luacheck: globals getScreenFromWorldPosition playSFX3D setSoundMaxDistance setSoundVolume
+-- luacheck: globals getSoundMaxDistance getSoundVolume engineSetModelLODDistance
 
 local runner = require("tests.harness.test_runner")
 local mock = require("tests.harness.mta_mock")
@@ -1347,5 +1350,397 @@ describe("gtasa_world :: s_main integration (MTA mock)", function()
         local tex0, mod0 = getPedClothes(p1, 0)
         assert_eq(tex0, "tex_0_12")
         assert_eq(mod0, "mod_0_12")
+    end)
+
+    it("[Bloco D] freezes hands-up once, resets anim on kill, and emits clerkScream by int+dim", function()
+        loadWorldMain()
+        local burger = GtasaWorldData.INTERIORS_BY_ID.burgershot_ls
+        local ammu = GtasaWorldData.INTERIORS_BY_ID.ammu_ls
+
+        local robber = mock.createPlayer("RobberD", "SER_D1", {
+            pos = { burger.counter.x, burger.counter.y, burger.counter.z },
+            interior = burger.interior,
+            dimension = 0,
+        })
+        local partner = mock.createPlayer("PartnerD", "SER_D2", {
+            pos = { burger.counter.x + 1.0, burger.counter.y, burger.counter.z },
+            interior = burger.interior,
+            dimension = 0,
+        })
+        local otherDim = mock.createPlayer("OtherDim", "SER_D3", {
+            pos = { burger.counter.x, burger.counter.y, burger.counter.z },
+            interior = burger.interior,
+            dimension = 1,
+        })
+        local outside = mock.createPlayer("Outside", "SER_D4", {
+            pos = { burger.enter.x, burger.enter.y, burger.enter.z },
+            interior = 0,
+            dimension = 0,
+        })
+
+        giveWeapon(robber, 22, 50, true)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(robber, "gtasa:world:aimAtClerk", resourceRoot, "burgershot_ls")
+
+        local clerk = findClerkPedForStore("burgershot_ls")
+        assert_not_nil(clerk)
+        assert_not_nil(clerk.animation)
+        assert_eq(clerk.animation.block, "ROB_BANK")
+        assert_eq(clerk.animation.anim, "SHP_HandsUp_Scr")
+        assert_false(clerk.animation.loop, "Hands-up animation must not loop")
+        assert_true(clerk.animation.freezeLastFrame, "Hands-up animation must freeze last frame")
+
+        local screams = {}
+        local cliEvents = mock.getClientEvents()
+        for i = 1, #cliEvents do
+            if cliEvents[i].name == "gtasa:world:clerkScream" then
+                screams[cliEvents[i].target] = cliEvents[i].args
+            end
+        end
+        assert_not_nil(screams[robber], "Robber must receive clerkScream")
+        assert_not_nil(screams[partner], "Same-int/dim partner must receive clerkScream")
+        assert_false(screams[otherDim] ~= nil, "Different dimension must not receive clerkScream")
+        assert_false(screams[outside] ~= nil, "Different interior must not receive clerkScream")
+        assert_eq(screams[robber][1], clerk)
+        assert_eq(screams[robber][2], "burgershot_ls")
+        assert_eq(screams[robber][3], burger.interior)
+        assert_eq(screams[robber][4], 0)
+        assert_eq(screams[robber][5], burger.clerk.skin)
+        assert_eq(screams[robber][6], "surrender")
+
+        -- Killing clerk while frozen clears animation so corpse falls naturally
+        killPed(clerk, robber, 22)
+        assert_false(clerk.animation ~= nil, "handlePedWasted must clear frozen clerk animation")
+
+        -- Ammu-Nation combat also emits clerkScream with mode='combat'
+        local ammuRobber = mock.createPlayer("AmmuRob", "SER_D5", {
+            pos = { ammu.counter.x, ammu.counter.y, ammu.counter.z },
+            interior = ammu.interior,
+            dimension = 0,
+        })
+        giveWeapon(ammuRobber, 25, 20, true)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(ammuRobber, "gtasa:world:aimAtClerk", resourceRoot, "ammu_ls")
+
+        local ammuClerk = findClerkPedForStore("ammu_ls")
+        local ammuScream = nil
+        local ammuEvts = mock.getClientEvents()
+        for i = 1, #ammuEvts do
+            if ammuEvts[i].name == "gtasa:world:clerkScream" and ammuEvts[i].target == ammuRobber then
+                ammuScream = ammuEvts[i].args
+            end
+        end
+        assert_not_nil(ammuScream, "Ammu-Nation combat must emit clerkScream")
+        assert_eq(ammuScream[1], ammuClerk)
+        assert_eq(ammuScream[2], "ammu_ls")
+        assert_eq(ammuScream[5], 179)
+        assert_eq(ammuScream[6], "combat")
+    end)
+
+    it("[Bloco D] broadcasts clerkScream to coop peer entering via aliased store (burgershot_sf)", function()
+        loadWorldMain()
+        local burgerLs = GtasaWorldData.INTERIORS_BY_ID.burgershot_ls
+        local burgerSf = GtasaWorldData.INTERIORS_BY_ID.burgershot_sf
+        assert_not_nil(burgerLs)
+        assert_not_nil(burgerSf)
+
+        local lsEnter = findMarkerNear(burgerLs.enter.x, burgerLs.enter.y, burgerLs.enter.z - 1.0, 0, 0.5)
+        local sfEnter = findMarkerNear(burgerSf.enter.x, burgerSf.enter.y, burgerSf.enter.z - 1.0, 0, 0.5)
+        assert_not_nil(lsEnter)
+        assert_not_nil(sfEnter)
+
+        local playerA = mock.createPlayer("AliasRobber", "SER_DAL1", {
+            pos = { burgerLs.enter.x, burgerLs.enter.y, burgerLs.enter.z },
+            interior = 0,
+            dimension = 0,
+        })
+        local playerB = mock.createPlayer("AliasFriend", "SER_DAL2", {
+            pos = { burgerSf.enter.x, burgerSf.enter.y, burgerSf.enter.z },
+            interior = 0,
+            dimension = 0,
+        })
+        local playerC = mock.createPlayer("OutsideC", "SER_DAL3", {
+            pos = { burgerLs.enter.x + 5.0, burgerLs.enter.y, burgerLs.enter.z },
+            interior = 0,
+            dimension = 0,
+        })
+
+        triggerEvent("onMarkerHit", lsEnter, playerA, true)
+        triggerEvent("onMarkerHit", sfEnter, playerB, true)
+        assert_eq(getElementInterior(playerA), burgerLs.interior)
+        assert_eq(getElementInterior(playerB), burgerSf.interior)
+        assert_eq(getElementDimension(playerA), burgerLs.dimension or 0)
+        assert_eq(getElementDimension(playerB), burgerSf.dimension or 0)
+
+        setElementPosition(playerA, burgerLs.counter.x, burgerLs.counter.y, burgerLs.counter.z)
+        giveWeapon(playerA, 22, 50, true)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(playerA, "gtasa:world:aimAtClerk", resourceRoot, "burgershot_ls")
+
+        local screams = {}
+        local cliEvents = mock.getClientEvents()
+        for i = 1, #cliEvents do
+            if cliEvents[i].name == "gtasa:world:clerkScream" then
+                screams[cliEvents[i].target] = cliEvents[i].args
+            end
+        end
+        assert_not_nil(screams[playerA], "Robber entering via burgershot_ls must receive clerkScream")
+        assert_not_nil(screams[playerB], "Coop peer entering via burgershot_sf must receive clerkScream")
+        assert_false(screams[playerC] ~= nil, "Player C in interior 0 must not receive clerkScream")
+    end)
+
+    it("[Bloco D] clears clerk hands-up animation on surrender cancel (exit, dist > 15m, quit, wasted)", function()
+        loadWorldMain()
+
+        -- 1) Cancel by leaving interior to 0 before timer expires
+        local burger = GtasaWorldData.INTERIORS_BY_ID.burgershot_ls
+        local clerkBurger = findClerkPedForStore("burgershot_ls")
+        assert_not_nil(clerkBurger)
+        local rExit = mock.createPlayer("RobExit", "SER_DC1", {
+            pos = { burger.counter.x, burger.counter.y, burger.counter.z },
+            interior = burger.interior,
+            dimension = 0,
+        })
+        giveWeapon(rExit, 22, 30, true)
+        mock.triggerServerEvent(rExit, "gtasa:world:aimAtClerk", resourceRoot, "burgershot_ls")
+        assert_not_nil(clerkBurger.animation)
+
+        setElementInterior(rExit, 0, burger.enter.x, burger.enter.y, burger.enter.z)
+        mock.advanceTime(GtasaRobberyLogic.RESTAURANT_DURATION_MS + 100)
+        assert_eq(clerkBurger.animation, nil, "Exiting interior must clear clerk hands-up animation")
+
+        -- 2) Cancel by moving > 15m away from counter before timer expires
+        local cluck = GtasaWorldData.INTERIORS_BY_ID.cluckinbell_ls
+        local clerkCluck = findClerkPedForStore("cluckinbell_ls")
+        assert_not_nil(clerkCluck)
+        local rDist = mock.createPlayer("RobDist", "SER_DC2", {
+            pos = { cluck.counter.x, cluck.counter.y, cluck.counter.z },
+            interior = cluck.interior,
+            dimension = 0,
+        })
+        giveWeapon(rDist, 22, 30, true)
+        mock.triggerServerEvent(rDist, "gtasa:world:aimAtClerk", resourceRoot, "cluckinbell_ls")
+        assert_not_nil(clerkCluck.animation)
+
+        setElementPosition(rDist, cluck.counter.x + 20.0, cluck.counter.y, cluck.counter.z)
+        mock.advanceTime(GtasaRobberyLogic.RESTAURANT_DURATION_MS + 100)
+        assert_eq(clerkCluck.animation, nil, "Moving > 15m from counter must clear clerk hands-up animation")
+
+        -- 3) Cancel via onPlayerQuit (cancelPlayerRobberies)
+        local pizza = GtasaWorldData.INTERIORS_BY_ID.pizza_ls
+        local clerkPizza = findClerkPedForStore("pizza_ls")
+        assert_not_nil(clerkPizza)
+        local rQuit = mock.createPlayer("RobQuit", "SER_DC3", {
+            pos = { pizza.counter.x, pizza.counter.y, pizza.counter.z },
+            interior = pizza.interior,
+            dimension = 0,
+        })
+        giveWeapon(rQuit, 22, 30, true)
+        mock.triggerServerEvent(rQuit, "gtasa:world:aimAtClerk", resourceRoot, "pizza_ls")
+        assert_not_nil(clerkPizza.animation)
+
+        triggerEvent("onPlayerQuit", rQuit)
+        assert_eq(clerkPizza.animation, nil, "onPlayerQuit must clear clerk hands-up animation")
+
+        -- 4) Cancel via onPlayerWasted (cancelPlayerRobberies)
+        local rWasted = mock.createPlayer("RobWasted", "SER_DC4", {
+            pos = { burger.counter.x, burger.counter.y, burger.counter.z },
+            interior = burger.interior,
+            dimension = 0,
+        })
+        giveWeapon(rWasted, 22, 30, true)
+        mock.triggerServerEvent(rWasted, "gtasa:world:aimAtClerk", resourceRoot, "burgershot_ls")
+        assert_not_nil(clerkBurger.animation)
+
+        triggerEvent("onPlayerWasted", rWasted)
+        assert_eq(clerkBurger.animation, nil, "onPlayerWasted must clear clerk hands-up animation")
+    end)
+
+    it("[Bloco G] creates and cleans up stunt site blips (icon 53) and exports 52+ POIs", function()
+        loadWorldMain()
+
+        assert_not_nil(GtasaWorldData.STUNT_SITES)
+        assert_eq(#GtasaWorldData.STUNT_SITES, 3)
+        assert_not_nil(GtasaWorldData.STUNT_LOD_MODELS)
+        assert_eq(#GtasaWorldData.STUNT_LOD_MODELS, 10)
+
+        local forbiddenGlobalLod = { [8661] = true, [3458] = true, [8558] = true, [8838] = true }
+        for i = 1, #GtasaWorldData.STUNT_LOD_MODELS do
+            assert_false(
+                forbiddenGlobalLod[GtasaWorldData.STUNT_LOD_MODELS[i]] == true,
+                "Must not boost LOD of LV Strip models"
+            )
+        end
+
+        local blips = getElementsByType("blip")
+        local stuntBlips = {}
+        for i = 1, #blips do
+            if blips[i].icon == 53 then
+                table.insert(stuntBlips, blips[i])
+            end
+        end
+        assert_eq(#stuntBlips, 3, "Expected 3 stunt blips with icon 53")
+
+        triggerEvent("onResourceStop", resourceRoot, resource)
+        for i = 1, #stuntBlips do
+            assert_false(isElement(stuntBlips[i]), "Stunt blips must be destroyed on resource stop")
+        end
+
+        -- Shared export getWorldMapPOIs()
+        assert_eq(type(getWorldMapPOIs), "function")
+        assert_eq(GtasaWorldData.getWorldMapPOIs, getWorldMapPOIs)
+        local pois = getWorldMapPOIs()
+        local expectedTotal = #GtasaWorldData.PAY_N_SPRAYS
+            + #GtasaWorldData.INTERIORS
+            + #GtasaWorldData.HOSPITALS
+            + #GtasaWorldData.POLICE_STATIONS
+            + #GtasaWorldData.STUNT_SITES
+        assert_eq(#pois, expectedTotal)
+        assert_true(#pois >= 52)
+
+        local byCat = {}
+        for i = 1, #pois do
+            local p = pois[i]
+            assert_not_nil(p.id)
+            assert_not_nil(p.name)
+            assert_not_nil(p.category)
+            assert_eq(type(p.x), "number")
+            assert_eq(type(p.y), "number")
+            assert_eq(type(p.z), "number")
+            byCat[p.category] = (byCat[p.category] or 0) + 1
+        end
+        assert_eq(byCat.pay_n_spray, 7)
+        assert_eq(byCat.ammu_nation, 9)
+        assert_true(byCat.clothes >= 14)
+        assert_eq(byCat.restaurant, 5)
+        assert_eq(byCat.safehouse, 3)
+        assert_eq(byCat.hospital, 6)
+        assert_eq(byCat.police_station, 5)
+        assert_eq(byCat.stunt, 3)
+    end)
+end)
+
+describe("gtasa_world :: c_world_ui (MTA mock)", function()
+    local drawnTexts
+    local lodCalls
+    local createdSounds
+
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+        drawnTexts = {}
+        lodCalls = {}
+        createdSounds = {}
+
+        local lp = mock.createPlayer("LocalUI", "SER_LUI", {
+            pos = { 376.5, -67.4, 1001.5 },
+            interior = 10,
+            dimension = 0,
+        })
+        _G.localPlayer = lp
+        _G.bindKey = function()
+            return true
+        end
+        _G.guiGetScreenSize = function()
+            return 1280, 720
+        end
+        _G.dxDrawRectangle = function()
+            return true
+        end
+        _G.dxDrawText = function(text)
+            table.insert(drawnTexts, text)
+            return true
+        end
+        _G.tocolor = function(r, g, b, a)
+            return (a or 255) * 16777216 + (r or 0) * 65536 + (g or 0) * 256 + (b or 0)
+        end
+        _G.getScreenFromWorldPosition = function(x, y, z)
+            return 640 + x * 0.01, 360 + y * 0.01 + z * 0.01
+        end
+
+        local basePlaySFX3D = _G.playSFX3D
+        _G.playSFX3D = function(container, bank, soundId, x, y, z, looped)
+            local snd = basePlaySFX3D(container, bank, soundId, x, y, z, looped)
+            table.insert(createdSounds, {
+                element = snd,
+                container = container,
+                bank = bank,
+                soundId = soundId,
+            })
+            return snd
+        end
+
+        local baseSetLod = _G.engineSetModelLODDistance
+        _G.engineSetModelLODDistance = function(modelId, dist)
+            lodCalls[modelId] = dist
+            return baseSetLod(modelId, dist)
+        end
+    end)
+
+    it("[Bloco D/G] plays 3D scream SFX, draws 3D speech, and applies stunt LOD distances", function()
+        loadWorldPureModules()
+        dofile(WORLD_DIR .. "client/c_world_ui.lua")
+
+        triggerEvent("onClientResourceStart", resourceRoot)
+        for i = 1, #GtasaWorldData.STUNT_LOD_MODELS do
+            local mid = GtasaWorldData.STUNT_LOD_MODELS[i]
+            assert_eq(lodCalls[mid], 300, "Expected LOD 300 for stunt model " .. tostring(mid))
+        end
+        assert_false(lodCalls[8661] ~= nil, "Must not set LOD for 8661")
+        assert_false(lodCalls[3458] ~= nil, "Must not set LOD for 3458")
+
+        -- Female Burger Shot clerk (skin 205 -> bank 1, sound 88..130)
+        local femClerk = createPed(205, 376.5, -65.8, 1001.5)
+        setElementInterior(femClerk, 10)
+        setElementDimension(femClerk, 0)
+        triggerEvent("gtasa:world:clerkScream", resourceRoot, femClerk, "burgershot_ls", 10, 0, 205, "surrender")
+
+        assert_eq(#createdSounds, 1)
+        assert_eq(createdSounds[1].container, "pain_a")
+        assert_eq(createdSounds[1].bank, 1)
+        assert_true(createdSounds[1].soundId >= 88 and createdSounds[1].soundId <= 130)
+        assert_eq(getElementInterior(createdSounds[1].element), 10)
+        assert_eq(getElementDimension(createdSounds[1].element), 0)
+        assert_eq(getSoundMaxDistance(createdSounds[1].element), 30)
+        assert_eq(getSoundVolume(createdSounds[1].element), 1.0)
+
+        drawnTexts = {}
+        triggerEvent("onClientRender", root)
+        local sawSurrenderText = false
+        for i = 1, #drawnTexts do
+            if drawnTexts[i] == "SOCORRO! LEVA TUDO!" then
+                sawSurrenderText = true
+            end
+        end
+        assert_true(sawSurrenderText, "Expected 3D surrender speech bubble on render")
+
+        -- Male Ammu-Nation clerk (skin 179 -> bank 2, sound 69..100, combat text)
+        local maleClerk = createPed(179, 376.5, -65.8, 1001.5)
+        triggerEvent("gtasa:world:clerkScream", resourceRoot, maleClerk, "ammu_ls", 10, 0, 179, "combat")
+        assert_eq(#createdSounds, 2)
+        assert_eq(createdSounds[2].bank, 2)
+        assert_true(createdSounds[2].soundId >= 69 and createdSounds[2].soundId <= 100)
+
+        drawnTexts = {}
+        triggerEvent("onClientRender", root)
+        local sawCombatText = false
+        for i = 1, #drawnTexts do
+            if drawnTexts[i] == "LARGA ISSO, DESGRACADO!" then
+                sawCombatText = true
+            end
+        end
+        assert_true(sawCombatText, "Expected 3D combat speech bubble on render")
+
+        -- Expiry after 2800ms stops rendering speech
+        mock.advanceTime(2900)
+        drawnTexts = {}
+        triggerEvent("onClientRender", root)
+        assert_eq(#drawnTexts, 0)
+
+        -- Headless safety when native functions are missing
+        _G.playSFX3D = nil
+        _G.getScreenFromWorldPosition = nil
+        triggerEvent("gtasa:world:clerkScream", resourceRoot, femClerk, "burgershot_ls", 10, 0, 205, "surrender")
+        triggerEvent("onClientRender", root)
     end)
 end)
