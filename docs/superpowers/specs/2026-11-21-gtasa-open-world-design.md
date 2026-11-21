@@ -16,10 +16,11 @@ Recriar a experiência de mundo aberto do GTA: San Andreas singleplayer dentro d
 1. **Infraestrutura Local & Radmin VPN:** `docker-compose.yml` com servidor MTA 1.6.0 + container de testes Lua 5.1.5 (`lua5.1`, `luac5.1`, `luacheck`), `config/mtaserver.conf`, `config/acl.xml`, scripts de validação e documentação de portas/firewall.
 2. **Núcleo & Persistência (`gtasa_core`):** Gerenciador centralizado de orçamento de pools (140 peds / 110 veículos), clustering espacial de jogadores, utilitários de matemática/zonas e persistência SQLite criada em runtime.
 3. **Navegação & Extrator (`gtasa_nav` + `tools/extract_nodes.py`):** Grafo espacial de ruas e calçadas indexado em grid 24×24, grafo fallback funcional de Los Santos embutido no repositório e extrator Python que lê `nodes0.dat`..`nodes63.dat` diretamente do `models/gta3.img` do GTA:SA (somente leitura).
-4. **Mundo Aberto & Serviços (`gtasa_world`):** Clima/relógio sincronizados, interiores compartilhados na mesma dimensão (Ammu-Nation, restaurantes fast-food, safehouses), Pay 'n' Spray, Wasted (hospitais), Busted (delegacias) e veículos estacionados icônicos.
-5. **Tráfego Civil (`gtasa_traffic`):** Veículos dirigidos por NPCs pelas ruas de San Andreas, controle de densidade por cluster, steering Syncer-aware e desvio de obstáculos/frenagem.
-6. **Pedestres (`gtasa_peds`):** Pedestres caminhando nas calçadas, variação de skins por zona e reações de pânico/fuga a tiros e explosões.
-7. **Polícia 1–6 Estrelas (`gtasa_police`):** Detecção autoritativa de crimes, escalada fiel (LSPD/SFPD/LVPD/Ranger → SWAT → FBI → Exército), perseguição a pé e motorizada, mecânica de **Cúmplice** em veículos, **Busted**, fuga por cooldown e limpeza via **Pay 'n' Spray**.
+4. **Mundo Aberto & Serviços (`gtasa_world`):** Clima/relógio sincronizados, interiores compartilhados na mesma dimensão (Ammu-Nation, restaurantes fast-food, safehouses), **assalto a lojas** (com atendente rendido nos restaurantes e atendente armado que revida na Ammu-Nation), Pay 'n' Spray, Wasted (hospitais), Busted (delegacias) e veículos estacionados icônicos.
+5. **Tráfego Civil (`gtasa_traffic`):** Veículos dirigidos por NPCs pelas ruas de San Andreas, controle de densidade por cluster, steering Syncer-aware, desvio de obstáculos/frenagem e chance de motoristas ficarem bravos e revidarem socos ao sofrerem carjacking.
+6. **Pedestres (`gtasa_peds`):** Pedestres caminhando nas calçadas, variação de skins por zona, reações de pânico/fuga a tiros/explosões e **pedestres bravos que revidam socos** ao serem agredidos.
+7. **Polícia 1–6 Estrelas (`gtasa_police`):** Detecção autoritativa de crimes (incluindo assalto a lojas), escalada fiel (LSPD/SFPD/LVPD/Ranger → SWAT → FBI → Exército), perseguição a pé e motorizada, mecânica de **Cúmplice** em veículos, **Busted**, fuga por cooldown e limpeza via **Pay 'n' Spray**.
+8. **Glossário de Comandos & Controle em Tempo Real (`docs/COMMANDS.md` + `/gtasa`):** Referência consolidada de comandos nativos do MTA:SA, comandos de jogador e comandos administrativos `/gtasa` para inspecionar pools e ajustar parâmetros dos scripts ao vivo.
 
 ### Fora de escopo nesta entrega (YAGNI)
 - Missões da campanha/história do singleplayer, namoradas, academias, barbearias, cassinos, guerras de gangues, Mod Garages/tuning completo e missões secundárias (táxi, paramédico, vigilante).
@@ -45,6 +46,9 @@ Recriar a experiência de mundo aberto do GTA: San Andreas singleplayer dentro d
 MTAresources/
 ├── docker-compose.yml
 ├── README.md
+├── docs/
+│   ├── COMMANDS.md                 # Glossário de comandos MTA + comandos /gtasa de runtime
+│   └── superpowers/specs/
 ├── config/
 │   ├── mtaserver.conf
 │   └── acl.xml
@@ -85,6 +89,8 @@ Responsabilidade: configuração, utilitários espaciais/zonas, gerenciamento ce
 
 **Exports Server:**
 - `getConfig(key, defaultValue)` → valor tipado de `<settings>` ou `defaultValue`.
+- `setConfig(key, value)` → `boolean ok, string err` (valida chave em whitelist de parâmetros configuráveis, tipo e faixa numérica, atualizando em runtime e emitindo `gtasa:onConfigChanged(key, newValue)`).
+- `getAllConfig()` → tabela de todos os parâmetros ativos e seus limites.
 - `getSpatialClusters(players, radius)` → lista de clusters `{ id, cx, cy, cz, players }`.
 - `reserveSlot(category, entityType, clusterId, entityId, priority)` → `boolean granted, table evictedList`.
   - `category`: `"traffic" | "peds" | "police"`.
@@ -101,6 +107,18 @@ Responsabilidade: configuração, utilitários espaciais/zonas, gerenciamento ce
 **Eventos Server emitidos:**
 - `gtasa:onPoolEvictRequest(category, entityIds)`
 - `gtasa:onPlayerProfileLoaded(player, profile)`
+- `gtasa:onConfigChanged(key, newValue)`
+
+**Parâmetros Configuráveis em Runtime (`gtasa_core` + comando `/gtasa set`):**
+- `traffic_density` (`0.0`–`1.0`, padrão `1.0`)
+- `ped_density` (`0.0`–`1.0`, padrão `1.0`)
+- `angry_ped_chance` (`0.0`–`1.0`, padrão `0.35`)
+- `angry_driver_chance` (`0.0`–`1.0`, padrão `0.30`)
+- `keep_weapons_on_wasted` (`true`/`false`, padrão `false`)
+- `friendly_fire` (`true`/`false`, padrão `true`)
+- `enable_army_rhino` (`true`/`false`, padrão `true`)
+- `minute_duration_ms` (`1000`–`60000`, padrão `60000`)
+- `robbery_cooldown_sec` (`30`–`1800`, padrão `300`)
 
 **Schema SQLite (`databases/gtasa_world.db`):**
 - Tabela `players`: `account_key TEXT PRIMARY KEY`, `last_nick TEXT`, `x REAL`, `y REAL`, `z REAL`, `rot REAL`, `interior INTEGER`, `dimension INTEGER`, `money INTEGER`, `health REAL`, `armor REAL`, `skin INTEGER`, `weapons_json TEXT`, `deaths INTEGER`, `arrests INTEGER`, `crimes INTEGER`, `updated_at INTEGER`.
@@ -167,6 +185,11 @@ Responsabilidade: ambiente vivo, interiores compartilhados, lojas, Pay 'n' Spray
   - **Ammu-Nation (LS, SF, LV):** catálogo fixo no servidor (Pistola 9mm, Desert Eagle, Shotgun, MP5, AK-47, M4, Sniper, Colete); servidor valida proximidade, ID do item e saldo via `adjustPlayerMoney`.
   - **Fast-Food (Burger Shot, Cluckin' Bell, Well Stacked Pizza):** combos com preços fixos no servidor que restauram vida até `100`.
   - **Safehouses (Grove Street, SF, LV):** entrar/sair, salvar perfil manualmente (`savePlayerProfile`) e trocar skin entre lista pré-validada.
+- **Assalto a Lojas (Restaurantes e Ammu-Nation):**
+  - Cada loja possui um **atendente NPC** no balcão (dentro da reserva livre de peds) e cooldown individual configurável (`robbery_cooldown_sec`, padrão `300s`).
+  - O assalto inicia quando o jogador entra na loja e aponta arma para o atendente (detectado via `onClientPlayerTarget` + validação estrita no servidor de proximidade, interior, arma equipada e cooldown).
+  - **Restaurantes (assalto padrão):** atendente levanta as mãos (`ROB_Bank` / `SHP_HandsUp_Scr`), preenche o saque em `6s` (`$250`–`$800` creditados via `adjustPlayerMoney`) e dispara `gtasa:onStoreRobberyStarted(player, storeId, "restaurant", x, y, z)` (`2★` no `gtasa_police`). Se o jogador sair da loja antes do fim, o saque é cancelado; se matar o atendente antes de concluir, libera saque reduzido (`$100`–`$250`) no caixa.
+  - **Ammu-Nation (assalto de alto risco — fiel ao GTA:SA):** ao apontar arma ou atirar na Ammu-Nation, o atendente armado **revida com shotgun/pistola** (via Syncer em estado `combat`) e dispara `gtasa:onStoreRobberyStarted(player, storeId, "ammu_nation", x, y, z)` (`3★` no `gtasa_police`); neutralizar o atendente e interagir com o caixa em até `20s` rende `$600`–`$1500` antes de entrar em cooldown.
 - **Pay 'n' Spray (LS, SF, LV e interior):**
   - Valida veículo presente, exclui veículos de emergência (`isEmergencyVehicle`), cobra `$100` via `adjustPlayerMoney`, repara veículo (`1000`), troca cor, aplica fade curto e dispara `gtasa:onPayNSprayUsed(vehicle, driver, occupants)`.
 - **Wasted (Hospitais):**
@@ -174,8 +197,8 @@ Responsabilidade: ambiente vivo, interiores compartilhados, lojas, Pay 'n' Spray
 - **Busted Respawn:** expõe `triggerBustedRespawn(player, bailAmount)` para `gtasa_police`: exibe fade/texto "Busted", cobra fiança via `chargeFee`, remove armas e respawna na delegacia mais próxima.
 - **Veículos Estacionados:** conjunto curado em pontos icônicos (Grove Street, delegacias, aeroportos) com respawn automático quando destruídos ou abandonados longe de jogadores.
 
-**Exports Server:** `getNearestHospital(x, y, z)`, `getNearestPoliceStation(x, y, z)`, `triggerBustedRespawn(player, bailAmount)`, `isEmergencyVehicle(modelId)`.
-**Eventos Server emitidos:** `gtasa:onPayNSprayUsed(vehicle, driver, occupants)`, `gtasa:onPlayerWastedHandled(player)`.
+**Exports Server:** `getNearestHospital(x, y, z)`, `getNearestPoliceStation(x, y, z)`, `triggerBustedRespawn(player, bailAmount)`, `isEmergencyVehicle(modelId)`, `getStoreRobberyState(storeId)`.
+**Eventos Server emitidos:** `gtasa:onPayNSprayUsed(vehicle, driver, occupants)`, `gtasa:onPlayerWastedHandled(player)`, `gtasa:onStoreRobberyStarted(player, storeId, storeType, x, y, z)`.
 
 ---
 
@@ -184,7 +207,7 @@ Responsabilidade: tráfego de veículos civis com motoristas NPC.
 
 - Tick periódico no servidor (1000ms) calcula clusters via `gtasa_core:getSpatialClusters`, despawna veículos > 190m de todos os jogadores e spawna novos em nós de veículo (`gtasa_nav:getNodesInRing`) respeitando a cota da categoria `"traffic"`.
 - Seleção de modelos de veículos por região (LS, SF, LV, Countryside) com velocidades compatíveis com o atributo `speed` do nó.
-- Quando um jogador rouba um carro do tráfego (`onVehicleEnter` como motorista), o veículo é promovido a veículo comum (liberado do slot `"traffic"` após um período, evitando despawn enquanto o jogador dirige) e o motorista NPC passa ao estado de fuga/reação.
+- Quando um jogador rouba um carro do tráfego (`onVehicleEnter` como motorista), o veículo é promovido a veículo comum (liberado do slot `"traffic"` após um período, evitando despawn enquanto o jogador dirige); o ex-motorista NPC tem chance configurável (`angry_driver_chance`, padrão `30%`) de ficar **bravo e revidar com socos** (`fight_melee` via Syncer por até `30s` ou até o alvo afastar `> 45m`), enquanto os demais entram em fuga (`flee`).
 - Responde a `gtasa:onPoolEvictRequest("traffic", entityIds)` despawnando os veículos/motoristas indicados.
 
 **Exports Server:** `getActiveTrafficCount()`, `isTrafficVehicle(vehicle)`, `isTrafficPed(ped)`, `despawnTrafficEntity(entity)`.
@@ -196,7 +219,8 @@ Responsabilidade: pedestres nas calçadas e reações ambientais.
 
 - Tick periódico no servidor (1200ms) gerencia spawn/despawn de pedestres em nós `"ped"` no anel 80m–160m respeitando a cota `"peds"`.
 - Skins variados por região (LS, SF, LV, Countryside).
-- **Reação de pânico (`triggerPanicAt(x, y, z, radius)`):** `gtasa_peds` detecta disparos e explosões de forma independente (sem depender de `gtasa_police`) e também expõe `triggerPanicAt` para chamadas externas; pedestres no raio recebem estado `flee` afastando-se da origem por 15–25s.
+- **Temperamento e revide corpo a corpo (`fight_melee`):** cada pedestre nasce com temperamento `"calm"` ou `"angry"` (probabilidade configurável via `angry_ped_chance`, padrão `35%`). Ao sofrer agressão corpo a corpo ou atropelamento leve sem morrer (`onPedDamage`), pedestres `"angry"` entram no estado `fight_melee` (perseguem o agressor a pé e desferem socos via Syncer com `setPedControlState("fire")` + aproximação, encerrando se o agressor morrer, fugir `> 45m` ou após timeout de `30s`), enquanto `"calm"` fogem (`flee`).
+- **Reação de pânico (`triggerPanicAt(x, y, z, radius)`):** `gtasa_peds` detecta disparos e explosões de forma independente (sem depender de `gtasa_police`) e também expõe `triggerPanicAt` para chamadas externas; pedestres no raio recebem estado `flee` afastando-se da origem por 15–25s (exceto pedestres `"angry"` que já estejam em combate corpo a corpo colado ao agressor).
 - Responde a `gtasa:onPoolEvictRequest("peds", entityIds)`.
 
 **Exports Server:** `getActivePedCount()`, `isCivilianPed(ped)`, `triggerPanicAt(x, y, z, radius)`.
@@ -211,6 +235,8 @@ Responsabilidade: sistema completo de procurado (1–6 estrelas), cúmplices em 
 | --- | --- | --- |
 | Tiro em público perto de NPC/polícia | Mínimo `1★` | 8s |
 | Roubo de veículo com motorista NPC / agressão a ped | Mínimo `1★` | 5s |
+| Assalto a restaurante (`gtasa:onStoreRobberyStarted`, `"restaurant"`) | Mínimo `2★` | 5s |
+| Assalto à Ammu-Nation (`gtasa:onStoreRobberyStarted`, `"ammu_nation"`) | Mínimo `3★` | 5s |
 | Matar pedestre civil | Sobe para `2★` (ou acumula pontos para `3★`) | 2s |
 | Matar policial / destruir viatura | Mínimo `3★` (+1★ a cada 3 policiais abatidos até `6★`) | 1s |
 | Explosão grave em via pública | Mínimo `2★` (+1★ se já >= `2★` com cooldown) | 6s |
@@ -244,7 +270,21 @@ Responsabilidade: sistema completo de procurado (1–6 estrelas), cúmplices em 
 - **Desconexão no meio de perseguição/Busted:** `onPlayerQuit` cancela timers de Busted/fuga, libera slots de unidades policiais que não tenham outro alvo ativo e salva o perfil sem vazar elementos órfãos.
 - **Troca de Syncer (`onElementStartSync`):** quando o Syncer de um NPC desconecta ou se afasta, o servidor reenvia o estado/waypoints atuais ao novo Syncer sem teleportar a entidade.
 - **Falha no SQLite:** erros de I/O/query são registrados no log sem abortar o spawn do jogador, mantendo perfil em memória até a próxima tentativa de salvamento.
-- **Validação de entrada cliente → servidor:** compras na Ammu-Nation, fast-food, Pay 'n' Spray e troca de skin na safehouse validam no servidor: existência do `itemId`/`skinId` em whitelist fixa, distância real ao marker/interior e saldo suficiente (nunca confiar em preço ou coordenadas enviados pelo cliente).
+- **Validação de entrada cliente → servidor:** compras na Ammu-Nation, fast-food, assalto a lojas, Pay 'n' Spray e troca de skin na safehouse validam no servidor: existência do `itemId`/`skinId`/`storeId` em whitelist fixa, distância real ao marker/interior/atendente, arma equipada (no caso de assalto), cooldown ativo e saldo suficiente (nunca confiar em preço, saque ou coordenadas enviados pelo cliente).
+
+---
+
+### 4.9 Comandos Administrativos/Coop (`/gtasa`) e Glossário (`docs/COMMANDS.md`)
+- **`docs/COMMANDS.md`** (linkado no `README.md`) consolida três seções prontas para consulta rápida:
+  1. **Comandos nativos do MTA:SA (Servidor & Cliente):** `refresh`, `refreshall`, `start`/`stop`/`restart <resource>`, `debugscript 0..3`, `addaccount`, `/login`, `aclrequest list|allow|deny`, `start performancebrowser` / `ipb`, `openports`, `sinfo`, `status`, `shutdown`, `whois`, `kick`/`ban`.
+  2. **Comandos de administração e tuning em tempo real (`/gtasa ...`):** protegidos por verificação de permissão Admin/ACL (`hasObjectPermissionTo` / `general.adminpanel` ou grupo `Admin`):
+     - `/gtasa status` — exibe uso atual dos pools (veículos/peds por categoria), clusters ativos, origem do grafo (`file`/`fallback`) e unidades policiais ativas.
+     - `/gtasa get [param]` e `/gtasa set <param> <valor>` — consulta e altera parâmetros em tempo real (`traffic_density`, `ped_density`, `angry_ped_chance`, `angry_driver_chance`, `keep_weapons_on_wasted`, `friendly_fire`, `enable_army_rhino`, `minute_duration_ms`, `robbery_cooldown_sec`).
+     - `/gtasa wanted <jogador> <0-6>` — ajusta estrelas manualmente (chama `gtasa_police:setWantedLevel`).
+     - `/gtasa weather <id>` e `/gtasa time <hora> <minuto>` — ajusta clima/horário do mundo imediatamente.
+     - `/gtasa givemoney <jogador> <valor>` — ajusta saldo de jogador para testes/admin.
+     - `/gtasa saveall` — força salvamento SQLite imediato de todos os jogadores conectados.
+  3. **Comandos de jogador (coop):** `/salvar` (salva o perfil em safehouse), `/ajuda` (mostra atalhos de lojas, assalto, Pay 'n' Spray e mecânica de cúmplice).
 
 ---
 
@@ -274,4 +314,4 @@ Responsabilidade: sistema completo de procurado (1–6 estrelas), cúmplices em 
   - **Onda 0 (Sequencial):** Infra Docker + `config/` + `tests/harness/` + `tools/validate_meta.py`.
   - **Onda 1 (Paralela — 2 workers):** `gtasa_core` **‖** `gtasa_nav` + `tools/extract_nodes.py`.
   - **Onda 2 (Paralela — 3 workers):** `gtasa_world` **‖** `gtasa_traffic` **‖** `gtasa_peds`.
-  - **Onda 3 (Integração & Verificação Final):** `gtasa_police` → suíte de integração cross-resource (`tests/integration/`) → execução de `tools/extract_nodes.py` no `gta3.img` do disco `D:` → smoke test do container `mta-server` + `README.md`.
+  - **Onda 3 (Integração & Verificação Final):** `gtasa_police` → suíte de integração cross-resource (`tests/integration/`) → execução de `tools/extract_nodes.py` no `gta3.img` do disco `D:` → smoke test do container `mta-server` + `README.md` + `docs/COMMANDS.md`.
