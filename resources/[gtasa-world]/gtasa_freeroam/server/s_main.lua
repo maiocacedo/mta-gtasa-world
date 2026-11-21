@@ -8,7 +8,7 @@
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupants
 -- luacheck: globals getPlayerName getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons addPedClothes removePedClothes getClothesByTypeIndex
--- luacheck: globals setPedWearingJetpack isPedWearingJetpack givePedJetPack removePedJetPack doesPedHaveJetPack
+-- luacheck: globals setPedWearingJetpack isPedWearingJetpack
 -- luacheck: globals setWeather setTime setGravity getGravity setGameSpeed getGameSpeed
 -- luacheck: globals addEvent addEventHandler triggerClientEvent getTickCount
 -- luacheck: globals outputChatBox outputDebugString getResourceFromName getResourceState
@@ -91,8 +91,6 @@ end
 local function hasJetpack(player)
     if type(isPedWearingJetpack) == "function" then
         return isPedWearingJetpack(player) == true
-    elseif type(doesPedHaveJetPack) == "function" then
-        return doesPedHaveJetPack(player) == true
     end
     return false
 end
@@ -100,10 +98,6 @@ end
 local function setJetpack(player, enabled)
     if type(setPedWearingJetpack) == "function" then
         return setPedWearingJetpack(player, enabled == true)
-    elseif enabled and type(givePedJetPack) == "function" then
-        return givePedJetPack(player)
-    elseif (not enabled) and type(removePedJetPack) == "function" then
-        return removePedJetPack(player)
     end
     return false
 end
