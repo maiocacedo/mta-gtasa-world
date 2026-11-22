@@ -5,9 +5,13 @@
 -- luacheck: globals getElementModel setElementModel getElementData setElementData removeElementData
 -- luacheck: globals setElementVelocity setElementAngularVelocity setElementFrozen
 -- luacheck: globals setCameraInterior setCameraTarget setPedGravity
--- luacheck: globals createVehicle destroyElement fixVehicle setVehicleColor setVehicleDamageProof
--- luacheck: globals isVehicleDamageProof addVehicleUpgrade warpPedIntoVehicle removePedFromVehicle
--- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupants
+-- luacheck: globals createVehicle destroyElement fixVehicle setVehicleColor getVehicleColor
+-- luacheck: globals setVehicleDamageProof isVehicleDamageProof setVehicleHeadLightColor
+-- luacheck: globals addVehicleUpgrade removeVehicleUpgrade getVehicleUpgrades getVehicleCompatibleUpgrades
+-- luacheck: globals setVehiclePaintjob setVehiclePlateText getVehicleOverrideLights setVehicleOverrideLights
+-- luacheck: globals getVehicleEngineState setVehicleEngineState isVehicleLocked setVehicleLocked
+-- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getPedOccupiedVehicleSeat
+-- luacheck: globals getVehicleOccupants getPedStat setPedStat
 -- luacheck: globals getPlayerName getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons addPedClothes removePedClothes getClothesByTypeIndex
 -- luacheck: globals setPedWearingJetpack isPedWearingJetpack
@@ -41,6 +45,8 @@ local REMOTE_EVENTS = {
     "gtasa:fr:setConfig",
     "gtasa:fr:setChaos",
     "gtasa:fr:requestStatus",
+    "gtasa:fr:setStat",
+    "gtasa:fr:applyStatPreset",
 }
 
 for i = 1, #REMOTE_EVENTS do
@@ -299,6 +305,15 @@ local function buildStatusSnapshot(player)
         vehProof = isVehicleDamageProof(veh) == true
     end
 
+    local playerStats = {}
+    if type(GtasaFreeroamData.PLAYER_STATS) == "table" then
+        for i = 1, #GtasaFreeroamData.PLAYER_STATS do
+            local st = GtasaFreeroamData.PLAYER_STATS[i]
+            local curVal = (type(getPedStat) == "function" and getPedStat(player, st.id)) or st.default or 0
+            playerStats[st.id] = math.floor(tonumber(curVal) or st.default or 0)
+        end
+    end
+
     return {
         config = allCfg,
         pool = poolUsage,
@@ -310,6 +325,7 @@ local function buildStatusSnapshot(player)
         godmode = getElementData(player, "gtasa:godmode") == true,
         vehProof = vehProof,
         skin = getElementModel(player) or 0,
+        stats = playerStats,
     }
 end
 
@@ -365,7 +381,61 @@ local function handleSpawnVehicle(modelId)
     notify(player, "Veiculo #" .. tostring(validModel) .. " spawnado!")
 end
 
-local function handleVehicleAction(action, arg1, arg2, arg3)
+local function getDriverVehicle(player)
+    local veh = getPedOccupiedVehicle(player)
+    if not isElement(veh) then
+        notify(player, "Entre em um veiculo primeiro!", 230, 170, 70)
+        return nil
+    end
+    if getPedOccupiedVehicleSeat(player) ~= 0 then
+        notify(player, "Apenas o motorista pode modificar este veiculo!", 230, 170, 70)
+        return nil
+    end
+    if isResourceRunning("gtasa_police") and exports and exports.gtasa_police then
+        local okPol, isPol = pcall(function()
+            return exports.gtasa_police:isPoliceVehicle(veh)
+        end)
+        if okPol and isPol == true then
+            notify(player, "Nao e possivel modificar uma viatura policial ativa!", 230, 80, 80)
+            return nil
+        end
+    end
+    if isResourceRunning("gtasa_traffic") and exports and exports.gtasa_traffic then
+        local okTraf, isTraf = pcall(function()
+            return exports.gtasa_traffic:isTrafficVehicle(veh)
+        end)
+        if okTraf and isTraf == true then
+            notify(player, "Nao e possivel modificar um veiculo de trafego NPC!", 230, 80, 80)
+            return nil
+        end
+    end
+    return veh
+end
+
+local function isUpgradeCompatible(veh, upgradeId)
+    if type(getVehicleCompatibleUpgrades) == "function" then
+        local compat = getVehicleCompatibleUpgrades(veh)
+        if type(compat) == "table" and #compat > 0 then
+            for i = 1, #compat do
+                if compat[i] == upgradeId then
+                    return true
+                end
+            end
+            return false
+        end
+    end
+    if GtasaFreeroamData.UNIVERSAL_WHEELS_BY_ID and GtasaFreeroamData.UNIVERSAL_WHEELS_BY_ID[upgradeId] then
+        return true
+    end
+    return false
+end
+
+local function getPlayerMaxHealth(player)
+    local stat24 = (type(getPedStat) == "function" and getPedStat(player, 24)) or 569
+    return GtasaFreeroamLogic.computeMaxHealthForStat(stat24)
+end
+
+local function handleVehicleAction(action, arg1, arg2, arg3, arg4)
     local player = validateRemote("vehicleAction")
     if not player then
         return
@@ -384,9 +454,8 @@ local function handleVehicleAction(action, arg1, arg2, arg3)
         return
     end
 
-    local veh = getPedOccupiedVehicle(player)
-    if not isElement(veh) then
-        notify(player, "Entre em um veiculo primeiro!", 230, 170, 70)
+    local veh = getDriverVehicle(player)
+    if not veh then
         return
     end
 
@@ -406,11 +475,152 @@ local function handleVehicleAction(action, arg1, arg2, arg3)
         setVehicleColor(veh, r, g, b, r, g, b)
         notify(player, "Nova pintura aplicada!")
     elseif action == "paint_rgb" then
-        local r = math.max(0, math.min(255, math.floor(tonumber(arg1) or 255)))
-        local g = math.max(0, math.min(255, math.floor(tonumber(arg2) or 255)))
-        local b = math.max(0, math.min(255, math.floor(tonumber(arg3) or 255)))
-        setVehicleColor(veh, r, g, b, r, g, b)
-        notify(player, "Cor personalizada aplicada!")
+        if arg4 ~= nil then
+            local slot = tonumber(arg1)
+            if slot ~= 1 and slot ~= 2 then
+                notify(player, "Slot de cor invalido (1 ou 2).", 230, 80, 80)
+                return
+            end
+            local okRgb, r, g, b = GtasaFreeroamLogic.validateVehicleColorRGB(arg2, arg3, arg4)
+            if not okRgb then
+                notify(player, "Cor RGB invalida.", 230, 80, 80)
+                return
+            end
+            local r1, g1, b1, r2, g2, b2 = 255, 255, 255, 255, 255, 255
+            if type(getVehicleColor) == "function" then
+                local cr1, cg1, cb1, cr2, cg2, cb2 = getVehicleColor(veh, true)
+                r1 = cr1 or r1
+                g1 = cg1 or g1
+                b1 = cb1 or b1
+                r2 = cr2 or r2
+                g2 = cg2 or g2
+                b2 = cb2 or b2
+            end
+            if slot == 1 then
+                r1, g1, b1 = r, g, b
+            else
+                r2, g2, b2 = r, g, b
+            end
+            setVehicleColor(veh, r1, g1, b1, r2, g2, b2)
+            notify(player, string.format("Cor %d aplicada (RGB %d, %d, %d)!", slot, r, g, b))
+        else
+            local okRgb, r, g, b = GtasaFreeroamLogic.validateVehicleColorRGB(arg1, arg2, arg3)
+            if not okRgb then
+                notify(player, "Cor RGB invalida.", 230, 80, 80)
+                return
+            end
+            setVehicleColor(veh, r, g, b, r, g, b)
+            notify(player, "Cor personalizada aplicada!")
+        end
+    elseif action == "headlight_rgb" then
+        local okRgb, r, g, b = GtasaFreeroamLogic.validateVehicleColorRGB(arg1, arg2, arg3)
+        if not okRgb then
+            notify(player, "Cor de farol invalida.", 230, 80, 80)
+            return
+        end
+        if type(setVehicleHeadLightColor) == "function" then
+            setVehicleHeadLightColor(veh, r, g, b)
+            notify(player, string.format("Cor do farol definida (RGB %d, %d, %d)!", r, g, b))
+        end
+    elseif action == "add_upgrade" then
+        local okUpg, upgId = GtasaFreeroamLogic.validateVehicleUpgrade(arg1)
+        if not okUpg then
+            notify(player, "Peca de upgrade invalida.", 230, 80, 80)
+            return
+        end
+        if not isUpgradeCompatible(veh, upgId) then
+            notify(player, "Esta peca nao e compativel com este veiculo.", 230, 170, 70)
+            return
+        end
+        if type(addVehicleUpgrade) == "function" then
+            addVehicleUpgrade(veh, upgId)
+            notify(player, "Peca #" .. tostring(upgId) .. " instalada!")
+        end
+    elseif action == "remove_upgrade" then
+        local okUpg, upgId = GtasaFreeroamLogic.validateVehicleUpgrade(arg1)
+        if not okUpg then
+            notify(player, "Peca de upgrade invalida.", 230, 80, 80)
+            return
+        end
+        if type(removeVehicleUpgrade) == "function" then
+            removeVehicleUpgrade(veh, upgId)
+            notify(player, "Peca #" .. tostring(upgId) .. " removida.")
+        end
+    elseif action == "clear_upgrades" then
+        if type(getVehicleUpgrades) == "function" and type(removeVehicleUpgrade) == "function" then
+            local upgs = getVehicleUpgrades(veh)
+            if type(upgs) == "table" then
+                for i = 1, #upgs do
+                    removeVehicleUpgrade(veh, upgs[i])
+                end
+            end
+        end
+        if type(setVehiclePaintjob) == "function" then
+            setVehiclePaintjob(veh, 3)
+        end
+        notify(player, "Todos os upgrades e paintjob removidos!")
+    elseif action == "paintjob" then
+        local okPj, pj = GtasaFreeroamLogic.validatePaintjob(arg1)
+        if not okPj then
+            notify(player, "Paintjob invalido (0-3).", 230, 80, 80)
+            return
+        end
+        if type(setVehiclePaintjob) == "function" then
+            setVehiclePaintjob(veh, pj)
+        end
+        if pj <= 2 then
+            local r2, g2, b2 = 255, 255, 255
+            if type(getVehicleColor) == "function" then
+                local _, _, _, cr2, cg2, cb2 = getVehicleColor(veh, true)
+                r2 = cr2 or r2
+                g2 = cg2 or g2
+                b2 = cb2 or b2
+            end
+            setVehicleColor(veh, 255, 255, 255, r2, g2, b2)
+            notify(player, string.format("Paintjob %d aplicado!", pj))
+        else
+            notify(player, "Paintjob removido (pintura lisa).")
+        end
+    elseif action == "plate" then
+        local okPlate, cleanText = GtasaFreeroamLogic.validatePlateText(arg1)
+        if not okPlate then
+            notify(player, "Placa invalida (1-8 chars: A-Z, 0-9, espaco ou hifen).", 230, 80, 80)
+            return
+        end
+        if type(setVehiclePlateText) == "function" then
+            setVehiclePlateText(veh, cleanText)
+            notify(player, "Placa alterada para: " .. cleanText)
+        end
+    elseif action == "toggle_lights" then
+        if type(setVehicleOverrideLights) == "function" then
+            local cur = 0
+            if type(getVehicleOverrideLights) == "function" then
+                cur = getVehicleOverrideLights(veh) or 0
+            end
+            local nextState = (cur == 2) and 1 or 2
+            setVehicleOverrideLights(veh, nextState)
+            notify(player, nextState == 2 and "Farois LIGADOS!" or "Farois DESLIGADOS.")
+        end
+    elseif action == "toggle_engine" then
+        if type(setVehicleEngineState) == "function" then
+            local cur = true
+            if type(getVehicleEngineState) == "function" then
+                cur = getVehicleEngineState(veh) ~= false
+            end
+            local nextState = not cur
+            setVehicleEngineState(veh, nextState)
+            notify(player, nextState and "Motor LIGADO!" or "Motor DESLIGADO.")
+        end
+    elseif action == "toggle_lock" then
+        if type(setVehicleLocked) == "function" then
+            local cur = false
+            if type(isVehicleLocked) == "function" then
+                cur = isVehicleLocked(veh) == true
+            end
+            local nextState = not cur
+            setVehicleLocked(veh, nextState)
+            notify(player, nextState and "Portas TRANCADAS!" or "Portas DESTRANCADAS.")
+        end
     elseif action == "nitro" then
         if type(addVehicleUpgrade) == "function" then
             addVehicleUpgrade(veh, 1010)
@@ -496,9 +706,10 @@ local function handlePlayerAction(action, value)
     end
 
     if action == "heal" then
-        setElementHealth(player, 100)
+        local maxHp = getPlayerMaxHealth(player)
+        setElementHealth(player, maxHp)
         setPedArmor(player, 100)
-        notify(player, "Vida e colete restaurados para 100%!")
+        notify(player, string.format("Vida (%d HP) e colete restaurados!", maxHp))
     elseif action == "jetpack" then
         local nextState = not hasJetpack(player)
         setJetpack(player, nextState)
@@ -762,11 +973,60 @@ local function handleSetChaos(kind, value)
         local enabled = (value == true)
         setElementData(player, "gtasa:godmode", enabled)
         if enabled then
-            setElementHealth(player, 100)
+            setElementHealth(player, getPlayerMaxHealth(player))
         end
         notify(player, enabled and "Modo Imortal (Godmode) ATIVADO!" or "Modo Imortal DESATIVADO.")
     end
 
+    pushStatusToPlayer(player)
+end
+
+local function handleSetStat(statId, value)
+    local player = validateRemote("setStat")
+    if not player then
+        return
+    end
+    local ok, validId, clampedVal = GtasaFreeroamLogic.validatePedStat(statId, value)
+    if not ok then
+        notify(player, "Stat ou valor invalido.", 230, 80, 80)
+        return
+    end
+    if type(setPedStat) == "function" then
+        setPedStat(player, validId, clampedVal)
+    end
+    if validId == 24 then
+        setElementHealth(player, GtasaFreeroamLogic.computeMaxHealthForStat(clampedVal))
+    end
+    coreSaveProfile(player)
+    local statDef = GtasaFreeroamData.PLAYER_STATS_BY_ID and GtasaFreeroamData.PLAYER_STATS_BY_ID[validId]
+    local statName = statDef and statDef.name or ("Stat #" .. tostring(validId))
+    notify(player, string.format("%s ajustado para %d!", statName, clampedVal))
+    pushStatusToPlayer(player)
+end
+
+local function handleApplyStatPreset(presetId)
+    local player = validateRemote("applyStatPreset")
+    if not player then
+        return
+    end
+    local ok, preset = GtasaFreeroamLogic.validateStatPreset(presetId)
+    if not ok then
+        notify(player, "Preset de stats invalido.", 230, 80, 80)
+        return
+    end
+    if type(preset.stats) == "table" and type(setPedStat) == "function" then
+        for sid, sval in pairs(preset.stats) do
+            local okStat, validId, clampedVal = GtasaFreeroamLogic.validatePedStat(sid, sval)
+            if okStat then
+                setPedStat(player, validId, clampedVal)
+            end
+        end
+    end
+    if preset.heal == true or (type(preset.stats) == "table" and preset.stats[24] ~= nil) then
+        setElementHealth(player, getPlayerMaxHealth(player))
+    end
+    coreSaveProfile(player)
+    notify(player, "Preset aplicado: " .. tostring(preset.name) .. "!")
     pushStatusToPlayer(player)
 end
 
@@ -872,6 +1132,8 @@ addEventHandler("gtasa:fr:setTime", root, handleSetTime)
 addEventHandler("gtasa:fr:setConfig", root, handleSetConfig)
 addEventHandler("gtasa:fr:setChaos", root, handleSetChaos)
 addEventHandler("gtasa:fr:requestStatus", root, handleRequestStatus)
+addEventHandler("gtasa:fr:setStat", root, handleSetStat)
+addEventHandler("gtasa:fr:applyStatPreset", root, handleApplyStatPreset)
 
 addEventHandler("onPlayerJoin", root, handlePlayerJoin)
 addEventHandler("onPlayerResourceStart", root, handlePlayerResourceStart)

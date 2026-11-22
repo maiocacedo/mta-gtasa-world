@@ -5,9 +5,11 @@
 -- luacheck: globals getElementVelocity setElementVelocity getElementAngularVelocity setElementAngularVelocity
 -- luacheck: globals getElementInterior getElementDimension isElementFrozen getPedGravity
 -- luacheck: globals getElementHealth getPedArmor getElementData setElementData
--- luacheck: globals getPedOccupiedVehicle createVehicle warpPedIntoVehicle
--- luacheck: globals getPlayerMoney getPlayerWantedLevel getPedWeapon getPedClothes
+-- luacheck: globals getPlayerMoney getPlayerWantedLevel getPedWeapon getPedClothes getPedStat setPedStat
 -- luacheck: globals isVehicleDamageProof getGravity getGameSpeed getWeather getTime isPedWearingJetpack
+-- luacheck: globals getVehicleColor setVehicleColor getVehicleHeadLightColor getVehicleUpgrades
+-- luacheck: globals getVehiclePaintjob getVehiclePlateText getVehicleOverrideLights getVehicleEngineState
+-- luacheck: globals isVehicleLocked getPedOccupiedVehicle warpPedIntoVehicle createVehicle
 -- luacheck: globals GtasaFreeroamData GtasaFreeroamLogic GtasaFreeroamClient exports os
 
 local runner = require("tests.harness.test_runner")
@@ -169,6 +171,154 @@ describe("gtasa_freeroam :: pure validators and FIFO vehicle tracker", function(
         local evicted = tracker.track("p1", "v4")
         assert_eq(evicted, "v1")
         assert_eq(tracker.getCount("p1"), 3)
+    end)
+
+    it("exposes all 311 valid MTA 1.6 skins categorized and validates skin IDs", function()
+        assert_not_nil(Data.SKIN_CATEGORIES)
+        assert_eq(#Data.SKIN_CATEGORIES, 8)
+        assert_eq(Data.SKIN_CATEGORIES[1], "Todas")
+        assert_eq(#Data.SKINS, 311)
+        assert_not_nil(Data.SKINS_BY_ID)
+
+        local validCats = {}
+        for i = 2, #Data.SKIN_CATEGORIES do
+            validCats[Data.SKIN_CATEGORIES[i]] = true
+        end
+
+        for id = 0, 312 do
+            if id == 74 or id == 208 then
+                assert_nil(Data.SKINS_BY_ID[id])
+                assert_false(Logic.validateSkinId(id))
+            else
+                local entry = Data.SKINS_BY_ID[id]
+                assert_not_nil(entry, "Missing valid skin ID " .. tostring(id))
+                assert_eq(entry.id, id)
+                assert_true(type(entry.name) == "string" and #entry.name > 0)
+                assert_true(validCats[entry.cat] == true, "Invalid category for skin " .. tostring(id))
+                local ok, validId = Logic.validateSkinId(id)
+                assert_true(ok)
+                assert_eq(validId, id)
+            end
+        end
+
+        assert_true(Logic.validateSkinId(0))
+        assert_true(Logic.validateSkinId(5))
+        assert_true(Logic.validateSkinId(270))
+        assert_true(Logic.validateSkinId(312))
+        assert_false(Logic.validateSkinId(74))
+        assert_false(Logic.validateSkinId(208))
+        assert_false(Logic.validateSkinId(-1))
+        assert_false(Logic.validateSkinId(313))
+    end)
+
+    it("validates vehicle RGB colors, upgrades, paintjobs, license plates, and catalogs", function()
+        assert_not_nil(Data.VEHICLE_COLORS)
+        assert_eq(#Data.VEHICLE_COLORS, 12)
+        assert_not_nil(Data.UNIVERSAL_WHEELS)
+        assert_eq(#Data.UNIVERSAL_WHEELS, 17)
+        assert_not_nil(Data.UNIVERSAL_WHEELS_BY_ID)
+        assert_not_nil(Data.UNIVERSAL_WHEELS_BY_ID[1079])
+        assert_not_nil(Data.NITRO_UPGRADES)
+        assert_eq(#Data.NITRO_UPGRADES, 3)
+        assert_not_nil(Data.UTILITY_UPGRADES)
+        assert_eq(#Data.UTILITY_UPGRADES, 2)
+
+        local okRgb, r, g, b = Logic.validateVehicleColorRGB(255, 0, 128)
+        assert_true(okRgb)
+        assert_eq(r, 255)
+        assert_eq(g, 0)
+        assert_eq(b, 128)
+
+        local okClamp, cr, cg, cb = Logic.validateVehicleColorRGB(-10, 300, 12.9)
+        assert_true(okClamp)
+        assert_eq(cr, 0)
+        assert_eq(cg, 255)
+        assert_eq(cb, 12)
+
+        assert_false(Logic.validateVehicleColorRGB("abc", 0, 0))
+        assert_false(Logic.validateVehicleColorRGB(0 / 0, 10, 20))
+
+        local okUpg, upgId = Logic.validateVehicleUpgrade(1079)
+        assert_true(okUpg)
+        assert_eq(upgId, 1079)
+        assert_true(Logic.validateVehicleUpgrade(1000))
+        assert_true(Logic.validateVehicleUpgrade(1193))
+        assert_false(Logic.validateVehicleUpgrade(999))
+        assert_false(Logic.validateVehicleUpgrade(1194))
+        assert_false(Logic.validateVehicleUpgrade(1010.5))
+
+        for pj = 0, 3 do
+            local okPj, valPj = Logic.validatePaintjob(pj)
+            assert_true(okPj)
+            assert_eq(valPj, pj)
+        end
+        assert_false(Logic.validatePaintjob(-1))
+        assert_false(Logic.validatePaintjob(4))
+
+        local okPlate, plateTxt = Logic.validatePlateText("  grove 4l ")
+        assert_true(okPlate)
+        assert_eq(plateTxt, "GROVE 4L")
+
+        local okPlate2, plateTxt2 = Logic.validatePlateText("cj-1992")
+        assert_true(okPlate2)
+        assert_eq(plateTxt2, "CJ-1992")
+
+        assert_false(Logic.validatePlateText(""))
+        assert_false(Logic.validatePlateText("   "))
+        assert_false(Logic.validatePlateText("123456789"))
+        assert_false(Logic.validatePlateText("CJ@1992"))
+    end)
+
+    it("validates 20 player stats with stat 24 clamped to [569, 1000], 4 presets, and max health formula", function()
+        assert_not_nil(Data.PLAYER_STATS)
+        assert_eq(#Data.PLAYER_STATS, 20)
+        assert_not_nil(Data.PLAYER_STATS_BY_ID)
+        assert_not_nil(Data.PLAYER_STATS_BY_ID[24])
+        assert_eq(Data.PLAYER_STATS_BY_ID[24].min, 569)
+        assert_eq(Data.PLAYER_STATS_BY_ID[24].max, 1000)
+        assert_eq(Data.PLAYER_STATS_BY_ID[24].default, 569)
+
+        assert_not_nil(Data.STAT_PRESETS)
+        assert_eq(#Data.STAT_PRESETS, 4)
+        assert_not_nil(Data.STAT_PRESETS_BY_ID)
+        assert_not_nil(Data.STAT_PRESETS_BY_ID["cj_muscular"])
+        assert_not_nil(Data.STAT_PRESETS_BY_ID["cj_fat"])
+        assert_not_nil(Data.STAT_PRESETS_BY_ID["cj_skinny"])
+        assert_not_nil(Data.STAT_PRESETS_BY_ID["all_hitman"])
+
+        local okS1, id1, val1 = Logic.validatePedStat(23, 1000)
+        assert_true(okS1)
+        assert_eq(id1, 23)
+        assert_eq(val1, 1000)
+
+        local okS2, id2, val2 = Logic.validatePedStat(21, -50)
+        assert_true(okS2)
+        assert_eq(id2, 21)
+        assert_eq(val2, 0)
+
+        -- Lente 1 [I12]: stat 24 (MAX_HEALTH) must clamp to [569, 1000]
+        local okS24Low, id24Low, val24Low = Logic.validatePedStat(24, 0)
+        assert_true(okS24Low)
+        assert_eq(id24Low, 24)
+        assert_eq(val24Low, 569)
+
+        local okS24High, id24High, val24High = Logic.validatePedStat(24, 1500)
+        assert_true(okS24High)
+        assert_eq(id24High, 24)
+        assert_eq(val24High, 1000)
+
+        assert_false(Logic.validatePedStat(999, 500))
+        assert_false(Logic.validatePedStat(23, "not_a_num"))
+
+        assert_eq(Logic.computeMaxHealthForStat(0), 100)
+        assert_eq(Logic.computeMaxHealthForStat(569), 100)
+        assert_eq(Logic.computeMaxHealthForStat(1000), 200)
+
+        local okPre, pre = Logic.validateStatPreset("cj_muscular")
+        assert_true(okPre)
+        assert_eq(pre.id, "cj_muscular")
+        assert_true(pre.heal)
+        assert_false(Logic.validateStatPreset("unknown_preset"))
     end)
 end)
 
@@ -462,6 +612,207 @@ describe("gtasa_freeroam :: server s_main integration (MTA mock)", function()
         _G.triggerEvent = origTriggerEvent
         assert_near(getElementData(resourceRoot, "gtasa:gravity"), 0.002, 1e-5)
     end)
+
+    it("rejects passengers, active police vehicles, and unpromoted traffic vehicles in handleVehicleAction", function()
+        loadFreeroamServer()
+        local driver = mock.createPlayer("Driver", "SER_DRV", { pos = { 10, 10, 10 } })
+        local passenger = mock.createPlayer("Passenger", "SER_PAS", { pos = { 12, 10, 10 } })
+        local veh = createVehicle(411, 10, 10, 10)
+        setVehicleColor(veh, 10, 20, 30, 40, 50, 60)
+        warpPedIntoVehicle(driver, veh, 0)
+        warpPedIntoVehicle(passenger, veh, 1)
+
+        -- Passenger (seat == 1) must be rejected
+        mock.triggerServerEvent(passenger, "gtasa:fr:vehicleAction", resourceRoot, "paint_rgb", 1, 255, 0, 0)
+        local r1 = getVehicleColor(veh, true)
+        assert_eq(r1, 10, "Passenger must not be able to modify vehicle color")
+
+        mock.advanceTime(300)
+        mock.triggerServerEvent(passenger, "gtasa:fr:vehicleAction", resourceRoot, "toggle_lock")
+        assert_false(isVehicleLocked(veh), "Passenger must not be able to lock vehicle")
+
+        -- Active police vehicle must be rejected even for driver (seat == 0)
+        local policeVeh = createVehicle(596, 20, 20, 10)
+        setVehicleColor(policeVeh, 0, 0, 0, 255, 255, 255)
+        mock.registerExport("gtasa_police", "isPoliceVehicle", function(v)
+            return v == policeVeh
+        end)
+        warpPedIntoVehicle(driver, policeVeh, 0)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(driver, "gtasa:fr:vehicleAction", resourceRoot, "paint_rgb", 1, 255, 0, 255)
+        local pr1 = getVehicleColor(policeVeh, true)
+        assert_eq(pr1, 0, "Active police vehicle must be rejected by getDriverVehicle")
+
+        -- Active traffic vehicle must be rejected even for driver (seat == 0)
+        local trafficVeh = createVehicle(405, 30, 30, 10)
+        setVehicleColor(trafficVeh, 50, 60, 70, 80, 90, 100)
+        mock.registerExport("gtasa_traffic", "isTrafficVehicle", function(v)
+            return v == trafficVeh
+        end)
+        warpPedIntoVehicle(driver, trafficVeh, 0)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(driver, "gtasa:fr:vehicleAction", resourceRoot, "plate", "HACKED")
+        assert_eq(getVehiclePlateText(trafficVeh), "GTASA", "Active traffic vehicle must be rejected")
+    end)
+
+    it("applies workshop actions: RGB colors, headlights, compatible upgrades, paintjobs, plates, utilities", function()
+        loadFreeroamServer()
+        local p1 = mock.createPlayer("Mechanic", "SER_MEC", { pos = { 100, 200, 10 } })
+        local veh = createVehicle(560, 100, 200, 10) -- Sultan
+        setVehicleColor(veh, 10, 20, 30, 40, 50, 60)
+        warpPedIntoVehicle(p1, veh, 0)
+
+        -- Paint primary RGB (slot 1) preserving secondary
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "paint_rgb", 1, 200, 10, 20)
+        local r1, g1, b1, r2, g2, b2 = getVehicleColor(veh, true)
+        assert_eq(r1, 200)
+        assert_eq(g1, 10)
+        assert_eq(b1, 20)
+        assert_eq(r2, 40)
+        assert_eq(g2, 50)
+        assert_eq(b2, 60)
+
+        -- Paint secondary RGB (slot 2) preserving primary
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "paint_rgb", 2, 15, 225, 95)
+        r1, g1, b1, r2, g2, b2 = getVehicleColor(veh, true)
+        assert_eq(r1, 200)
+        assert_eq(g1, 10)
+        assert_eq(b1, 20)
+        assert_eq(r2, 15)
+        assert_eq(g2, 225)
+        assert_eq(b2, 95)
+
+        -- Headlight RGB
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "headlight_rgb", 80, 160, 255)
+        local hr, hg, hb = getVehicleHeadLightColor(veh)
+        assert_eq(hr, 80)
+        assert_eq(hg, 160)
+        assert_eq(hb, 255)
+
+        -- Add compatible upgrade & universal wheel, reject incompatible upgrade
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "add_upgrade", 1079)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "add_upgrade", 1010)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "add_upgrade", 1140) -- not in compatible
+        local upgs = getVehicleUpgrades(veh)
+        assert_eq(#upgs, 2)
+        assert_eq(upgs[1], 1010)
+        assert_eq(upgs[2], 1079)
+
+        -- Remove single upgrade
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "remove_upgrade", 1010)
+        upgs = getVehicleUpgrades(veh)
+        assert_eq(#upgs, 1)
+        assert_eq(upgs[1], 1079)
+
+        -- Paintjob 0..2 sets primary color to white (255,255,255) preserving secondary
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "paintjob", 1)
+        assert_eq(getVehiclePaintjob(veh), 1)
+        r1, g1, b1, r2, g2, b2 = getVehicleColor(veh, true)
+        assert_eq(r1, 255)
+        assert_eq(g1, 255)
+        assert_eq(b1, 255)
+        assert_eq(r2, 15)
+        assert_eq(g2, 225)
+        assert_eq(b2, 95)
+
+        -- Clear upgrades removes all upgrades and resets paintjob to 3
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "clear_upgrades")
+        assert_eq(#getVehicleUpgrades(veh), 0)
+        assert_eq(getVehiclePaintjob(veh), 3)
+
+        -- Custom plate
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "plate", "grove 4l")
+        assert_eq(getVehiclePlateText(veh), "GROVE 4L")
+
+        -- Toggles: lights (2 -> 1 -> 2), engine (true -> false -> true), lock (false -> true -> false)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_lights")
+        assert_eq(getVehicleOverrideLights(veh), 2)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_lights")
+        assert_eq(getVehicleOverrideLights(veh), 1)
+
+        assert_true(getVehicleEngineState(veh))
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_engine")
+        assert_false(getVehicleEngineState(veh))
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_engine")
+        assert_true(getVehicleEngineState(veh))
+
+        assert_false(isVehicleLocked(veh))
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_lock")
+        assert_true(isVehicleLocked(veh))
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:vehicleAction", resourceRoot, "toggle_lock")
+        assert_false(isVehicleLocked(veh))
+    end)
+
+    it("handles setStat, applyStatPreset (cj_muscular -> 200 HP, all_hitman) and 200 HP heal", function()
+        loadFreeroamServer()
+        local p1 = mock.createPlayer("StatPlayer", "SER_STP", { pos = { 0, 0, 10 } })
+
+        -- Individual stat update + stat 24 clamp [569, 1000]
+        mock.triggerServerEvent(p1, "gtasa:fr:setStat", resourceRoot, 23, 750)
+        assert_eq(getPedStat(p1, 23), 750)
+
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setStat", resourceRoot, 24, 100)
+        assert_eq(getPedStat(p1, 24), 569)
+        assert_eq(getElementHealth(p1), 100)
+
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setStat", resourceRoot, 24, 1000)
+        assert_eq(getPedStat(p1, 24), 1000)
+        assert_eq(getElementHealth(p1), 200)
+
+        -- Heal action respects stat 24 == 1000 (restores up to 200 HP)
+        _G.setElementHealth(p1, 45)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:playerAction", resourceRoot, "heal")
+        assert_eq(getElementHealth(p1), 200)
+        assert_eq(getPedArmor(p1), 100)
+
+        -- Preset: cj_fat
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:applyStatPreset", resourceRoot, "cj_fat")
+        assert_eq(getPedStat(p1, 21), 1000)
+        assert_eq(getPedStat(p1, 23), 0)
+
+        -- Preset: cj_muscular -> 200 HP
+        _G.setPedStat(p1, 24, 569)
+        _G.setElementHealth(p1, 80)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:applyStatPreset", resourceRoot, "cj_muscular")
+        assert_eq(getPedStat(p1, 23), 1000)
+        assert_eq(getPedStat(p1, 21), 0)
+        assert_eq(getPedStat(p1, 22), 1000)
+        assert_eq(getPedStat(p1, 24), 1000)
+        assert_eq(getElementHealth(p1), 200)
+
+        -- Preset: all_hitman -> weapon skills 69..79 == 1000 and driving/flying/bike/cycling == 1000
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:applyStatPreset", resourceRoot, "all_hitman")
+        for skillId = 69, 79 do
+            assert_eq(getPedStat(p1, skillId), 1000)
+        end
+        assert_eq(getPedStat(p1, 160), 1000)
+        assert_eq(getPedStat(p1, 223), 1000)
+        assert_eq(getPedStat(p1, 225), 1000)
+        assert_eq(getPedStat(p1, 229), 1000)
+        assert_eq(getPedStat(p1, 230), 1000)
+        assert_eq(getElementHealth(p1), 200)
+    end)
 end)
 
 describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
@@ -743,6 +1094,30 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         end
         triggerEvent("onClientClick", root, "left", "down", 400, 300)
         assert_eq(exportCalls, 1, "onClientRender and click/hover must never call exports.gtasa_world:getWorldMapPOIs")
+    end)
+
+    it("exposes dedicated Oficina and Stats tabs in gamepad menu and builds F1 workshop & stats sub-tabs", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        local tabNames = GtasaFreeroamClient.getPadTabNames()
+        assert_not_nil(tabNames)
+        assert_eq(#tabNames, 7)
+        assert_eq(tabNames[2], "Oficina")
+        assert_eq(tabNames[4], "Stats")
+
+        -- Open F1 window and verify no errors when building 4 vehicle sub-tabs, 311 skins, and stats grid
+        env.boundKeys["F1:down"]()
+        assert_true(GtasaFreeroamClient.isMenuOpen())
+
+        -- Open F2 pad menu and cycle through all 7 tabs cleanly
+        env.boundKeys["F2:down"]()
+        assert_true(GtasaFreeroamClient.isPadMenuOpen())
+        for _ = 1, 7 do
+            env.boundKeys["arrow_r:down"]()
+        end
+        env.boundKeys["F2:down"]()
+        assert_false(GtasaFreeroamClient.isPadMenuOpen())
     end)
 end)
 

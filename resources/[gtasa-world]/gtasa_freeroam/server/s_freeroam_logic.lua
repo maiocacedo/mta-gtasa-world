@@ -161,6 +161,98 @@ function M.validateConfigKey(key)
     return false, "invalid_key"
 end
 
+function M.validateVehicleColorRGB(r, g, b)
+    local nr = tonumber(r)
+    local ng = tonumber(g)
+    local nb = tonumber(b)
+    if not isFinite(nr) or not isFinite(ng) or not isFinite(nb) then
+        return false, "invalid_color"
+    end
+    local cr = math.max(0, math.min(255, math.floor(nr)))
+    local cg = math.max(0, math.min(255, math.floor(ng)))
+    local cb = math.max(0, math.min(255, math.floor(nb)))
+    return true, cr, cg, cb
+end
+
+function M.validateVehicleUpgrade(upgradeId)
+    local id = tonumber(upgradeId)
+    if not isFinite(id) or math.floor(id) ~= id then
+        return false, "invalid_upgrade"
+    end
+    if id < 1000 or id > 1193 then
+        return false, "invalid_upgrade"
+    end
+    return true, id
+end
+
+function M.validatePaintjob(pj)
+    local id = tonumber(pj)
+    if not isFinite(id) or math.floor(id) ~= id then
+        return false, "invalid_paintjob"
+    end
+    if id < 0 or id > 3 then
+        return false, "invalid_paintjob"
+    end
+    return true, id
+end
+
+function M.validatePlateText(text)
+    if type(text) ~= "string" then
+        return false, "invalid_plate"
+    end
+    local trimmed = string.gsub(text, "^%s*(.-)%s*$", "%1")
+    local upper = string.upper(trimmed)
+    if #upper < 1 or #upper > 8 then
+        return false, "invalid_plate"
+    end
+    if not string.match(upper, "^[A-Z0-9 %-]+$") then
+        return false, "invalid_plate"
+    end
+    return true, upper
+end
+
+function M.validatePedStat(statId, value)
+    local id = tonumber(statId)
+    local val = tonumber(value)
+    if not isFinite(id) or math.floor(id) ~= id or not isFinite(val) then
+        return false, "invalid_stat"
+    end
+    local statDef = GtasaFreeroamData
+        and GtasaFreeroamData.PLAYER_STATS_BY_ID
+        and GtasaFreeroamData.PLAYER_STATS_BY_ID[id]
+    if not statDef then
+        return false, "invalid_stat"
+    end
+    local lo = statDef.min or 0
+    if id == 24 and lo < 569 then
+        lo = 569
+    end
+    local hi = statDef.max or 1000
+    local clamped = math.max(lo, math.min(hi, math.floor(val)))
+    return true, id, clamped
+end
+
+function M.validateStatPreset(presetId)
+    if type(presetId) ~= "string" then
+        return false, "invalid_preset"
+    end
+    local preset = GtasaFreeroamData
+        and GtasaFreeroamData.STAT_PRESETS_BY_ID
+        and GtasaFreeroamData.STAT_PRESETS_BY_ID[presetId]
+    if not preset then
+        return false, "invalid_preset"
+    end
+    return true, preset
+end
+
+function M.computeMaxHealthForStat(stat24)
+    local val = math.max(0, math.min(1000, tonumber(stat24) or 569))
+    if val <= 569 then
+        return 100
+    end
+    return math.floor(100 + ((val - 569) / 431) * 100 + 0.5)
+end
+
 function M.createVehicleTracker(maxPerPlayer)
     local cap = math.max(1, math.floor(tonumber(maxPerPlayer) or 3))
     local byPlayer = {}
