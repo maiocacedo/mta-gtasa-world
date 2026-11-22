@@ -3,13 +3,14 @@
 -- luacheck: globals isElement isElementSyncer isElementOnScreen isPedDead getPedOccupiedVehicle
 -- luacheck: globals getVehicleController getVehicleOccupant getElementType
 -- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity getElementMatrix
+-- luacheck: globals getElementHealth
 -- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation
 -- luacheck: globals processLineOfSight getTrafficLightState getTickCount
 -- Client Syncer controller for gtasa_traffic (strict Lua 5.1.5, cache="false", <oop>false</oop>)
 
 addEvent("gtasa:npcSyncState", true)
 
-local SYNC_TICK_MS = 100
+local SYNC_TICK_MS = 150
 local WAYPOINT_REACH_DIST = 12.0
 local WAYPOINT_REQUEST_COOLDOWN_MS = 800
 local OBSTACLE_START_DIST = 2.8
@@ -487,11 +488,19 @@ local function updateCruise(ped, state, nowMs, refreshRays)
     end
 end
 
-local function updateFightMelee(ped, state)
+local function updateFightMelee(ped, state, nowMs)
     clearVehicleControls(ped)
     local target = state.target
     if not isElement(target) or isPedDead(target) then
         clearFootControls(ped)
+        return
+    end
+
+    if nowMs < (state.staggerUntilMs or 0) then
+        state.punchActive = false
+        setPedControlState(ped, "fire", false)
+        setPedControlState(ped, "forwards", false)
+        setPedControlState(ped, "sprint", false)
         return
     end
 
@@ -501,18 +510,25 @@ local function updateFightMelee(ped, state)
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
     local moving = dist > MELEE_STOP_WALK_RANGE
-    applyPedFootHeading(ped, state, dx, dy, moving)
+    applyPedFootHeading(ped, state, dx, dy, true)
 
     if dist > MELEE_RANGE then
+        state.punchActive = false
         setPedControlState(ped, "forwards", true)
         setPedControlState(ped, "sprint", dist > SPRINT_CHASE_DIST)
         setPedControlState(ped, "fire", false)
-        state.punchPhase = false
     else
         setPedControlState(ped, "sprint", false)
         setPedControlState(ped, "forwards", moving)
-        state.punchPhase = not state.punchPhase
-        setPedControlState(ped, "fire", state.punchPhase)
+        local cooldownMs = (GtasaTrafficData and GtasaTrafficData.MELEE_PUNCH_COOLDOWN_MS) or 700
+        if not state.punchActive and nowMs >= (state.nextPunchAtMs or 0) then
+            state.punchActive = true
+            state.nextPunchAtMs = nowMs + cooldownMs
+            setPedControlState(ped, "fire", true)
+        else
+            state.punchActive = false
+            setPedControlState(ped, "fire", false)
+        end
     end
 end
 
@@ -552,12 +568,20 @@ local function syncTick()
         if not isElement(ped) or isPedDead(ped) then
             stale[#stale + 1] = ped
         elseif isElementSyncer(ped) then
+            local curHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
+            if type(curHp) == "number" then
+                if state.mode == "fight_melee" and type(state.lastHealth) == "number" and curHp < state.lastHealth then
+                    local staggerMs = (GtasaTrafficData and GtasaTrafficData.MELEE_STAGGER_MS) or 750
+                    state.staggerUntilMs = nowMs + staggerMs
+                end
+                state.lastHealth = curHp
+            end
             if state.mode == "cruise" then
                 cruiseIdx = cruiseIdx + 1
                 local refreshRays = (not useRoundRobin) or (((cruiseIdx - 1) % 3) == raycastTickPhase)
                 updateCruise(ped, state, nowMs, refreshRays)
             elseif state.mode == "fight_melee" then
-                updateFightMelee(ped, state)
+                updateFightMelee(ped, state, nowMs)
             elseif state.mode == "flee" then
                 updateFlee(ped, state)
             else
@@ -593,6 +617,8 @@ local function handleNpcSyncState(payload)
     local prev = syncedPeds[ped]
     local nextMode = payload.mode or "cruise"
     local keepCruise = (prev ~= nil) and (prev.mode == "cruise") and (nextMode == "cruise")
+    local keepMelee = (prev ~= nil) and (prev.mode == "fight_melee") and (nextMode == "fight_melee")
+    local initialHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
     syncedPeds[ped] = {
         ped = ped,
         vehicle = payload.vehicle,
@@ -602,7 +628,10 @@ local function handleNpcSyncState(payload)
         target = payload.target,
         threatX = payload.threatX,
         threatY = payload.threatY,
-        punchPhase = false,
+        punchActive = keepMelee and (prev.punchActive == true) or false,
+        nextPunchAtMs = keepMelee and prev.nextPunchAtMs or 0,
+        staggerUntilMs = keepMelee and prev.staggerUntilMs or nil,
+        lastHealth = (keepMelee and prev.lastHealth ~= nil) and prev.lastHealth or initialHp,
         requestedRefreshForId = nil,
         lastRequestTick = prev and prev.lastRequestTick or nil,
         anchorX = keepCruise and prev.anchorX or nil,
@@ -622,6 +651,30 @@ local function handleNpcSyncState(payload)
         cachedCenterKind = keepCruise and prev.cachedCenterKind or nil,
         hasRayCache = keepCruise and prev.hasRayCache or false,
     }
+end
+
+local function handleClientPedDamage(_attacker, _weapon, _bodypart, loss)
+    local ped = source
+    local state = syncedPeds[ped]
+    if not state or state.mode ~= "fight_melee" then
+        return
+    end
+    if not isElement(ped) or isPedDead(ped) then
+        return
+    end
+    local numLoss = tonumber(loss) or 0
+    if numLoss <= 0 then
+        return
+    end
+    local nowMs = getTickCount()
+    local staggerMs = (GtasaTrafficData and GtasaTrafficData.MELEE_STAGGER_MS) or 750
+    state.staggerUntilMs = nowMs + staggerMs
+    if type(getElementHealth) == "function" then
+        local curHp = getElementHealth(ped)
+        if type(curHp) == "number" then
+            state.lastHealth = math.max(0, curHp - numLoss)
+        end
+    end
 end
 
 local function handleClientElementDestroy()
@@ -655,6 +708,7 @@ local function stopClientSync()
 end
 
 addEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)
+addEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
 addEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
 addEventHandler("onClientResourceStart", resourceRoot, startClientSync)
 addEventHandler("onClientResourceStop", resourceRoot, stopClientSync)

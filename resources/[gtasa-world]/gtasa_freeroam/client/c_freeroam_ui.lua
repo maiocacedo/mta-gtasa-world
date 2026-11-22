@@ -421,6 +421,8 @@ local function refreshOnlinePlayersGrid(playersData)
     end
 end
 
+local rebuildPadTabItems
+
 local function applyStatusToUI(data)
     if type(data) ~= "table" then
         return
@@ -449,6 +451,12 @@ local function applyStatusToUI(data)
     end
     if isElement(uiRefs.rhinoCheck) and cfg.enable_army_rhino ~= nil then
         guiCheckBoxSetSelected(uiRefs.rhinoCheck, cfg.enable_army_rhino == true)
+    end
+    if isElement(uiRefs.ragdollKnockbackCheck) and cfg.ragdoll_knockback ~= nil then
+        guiCheckBoxSetSelected(uiRefs.ragdollKnockbackCheck, cfg.ragdoll_knockback == true)
+    end
+    if padMenuOpen and type(rebuildPadTabItems) == "function" then
+        rebuildPadTabItems()
     end
 
     if isElement(uiRefs.statusLabel) then
@@ -519,7 +527,7 @@ local function toggleInteractiveMap(forceState)
     end
 end
 
-local function rebuildPadTabItems()
+rebuildPadTabItems = function()
     local items = {}
     if padTabIdx == 1 then
         table.insert(items, { label = "[ACAO] Reparar Veiculo", run = function()
@@ -793,6 +801,25 @@ local function rebuildPadTabItems()
                 GtasaFreeroamClient.toggleFirstPerson()
             end
         end })
+        local curCfg = type(lastStatus.config) == "table" and lastStatus.config or {}
+        local kbCur = (curCfg.ragdoll_knockback ~= false)
+        table.insert(items, {
+            label = "[TOGGLE] Fisica Knockback: " .. (kbCur and "ON" or "OFF"),
+            run = function()
+                local latestCfg = type(lastStatus.config) == "table" and lastStatus.config or {}
+                local cur = (latestCfg.ragdoll_knockback ~= false)
+                local nextVal = not cur
+                if type(lastStatus.config) ~= "table" then
+                    lastStatus.config = {}
+                end
+                lastStatus.config.ragdoll_knockback = nextVal
+                if isElement(uiRefs.ragdollKnockbackCheck) then
+                    guiCheckBoxSetSelected(uiRefs.ragdollKnockbackCheck, nextVal)
+                end
+                triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "ragdoll_knockback", nextVal)
+                rebuildPadTabItems()
+            end,
+        })
         for i = 1, #GtasaFreeroamData.GRAVITY_PRESETS do
             local gp = GtasaFreeroamData.GRAVITY_PRESETS[i]
             table.insert(items, {
@@ -1525,12 +1552,34 @@ local function buildChaosTab(tab)
         false,
         tab
     )
+    local initKb = true
+    if type(lastStatus.config) == "table" and lastStatus.config.ragdoll_knockback ~= nil then
+        initKb = (lastStatus.config.ragdoll_knockback == true)
+    end
+    uiRefs.ragdollKnockbackCheck = guiCreateCheckBox(
+        12,
+        266,
+        320,
+        24,
+        "Fisica Knockback / Impacto (NPCs)",
+        initKb,
+        false,
+        tab
+    )
 
     addEventHandler("onClientGUIClick", uiRefs.godCheck, function()
         triggerServerEvent("gtasa:fr:setChaos", resourceRoot, "godmode", guiCheckBoxGetSelected(uiRefs.godCheck))
     end, false)
     addEventHandler("onClientGUIClick", uiRefs.vehProofCheck, function()
         triggerServerEvent("gtasa:fr:vehicleAction", resourceRoot, "toggle_proof")
+    end, false)
+    addEventHandler("onClientGUIClick", uiRefs.ragdollKnockbackCheck, function()
+        triggerServerEvent(
+            "gtasa:fr:setConfig",
+            resourceRoot,
+            "ragdoll_knockback",
+            guiCheckBoxGetSelected(uiRefs.ragdollKnockbackCheck)
+        )
     end, false)
 
     guiCreateLabel(348, 174, 300, 20, "Voo Superman & Camera 1a Pessoa:", false, tab)
@@ -1831,21 +1880,29 @@ local function handleAwaitGround(token, x, y, deckZ)
         local hit, _, _, hz = processLineOfSight(
             tx,
             ty,
-            targetDeckZ + 3.0,
+            targetDeckZ + 10.0,
             tx,
             ty,
-            targetDeckZ - 3.0,
+            targetDeckZ - 30.0,
             true,
             false,
             false,
-            true
+            true,
+            false,
+            false,
+            false,
+            false,
+            localPlayer
         )
         local elapsed = getTickCount() - startTick
-        if (hit and type(hz) == "number" and math.abs(hz - targetDeckZ) <= 1.2) or elapsed >= 4000 then
+        if hit and type(hz) == "number" then
+            stopAwaitGroundTimer()
+            triggerServerEvent("gtasa:fr:groundReady", resourceRoot, token, hz)
+        elseif elapsed >= 2500 then
             stopAwaitGroundTimer()
             triggerServerEvent("gtasa:fr:groundReady", resourceRoot, token)
         end
-    end, 50, 80)
+    end, 50, 55)
 end
 
 addEventHandler("gtasa:fr:statusData", resourceRoot, applyStatusToUI)

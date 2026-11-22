@@ -12,6 +12,7 @@
 -- luacheck: globals isVehicleLocked getPedOccupiedVehicle warpPedIntoVehicle createVehicle destroyElement
 -- luacheck: globals removePedFromVehicle setElementInterior setPedWearingJetpack wasEventCancelled
 -- luacheck: globals isPedDoingGangDriveby getPedWeaponSlot getPedCameraRotation setPedControlState killPed
+-- luacheck: globals getBlurLevel setBlurLevel setPedAnimation getPedAnimation
 -- luacheck: globals GtasaFreeroamData GtasaFreeroamLogic GtasaFreeroamClient exports os
 
 local runner = require("tests.harness.test_runner")
@@ -133,8 +134,10 @@ describe("gtasa_freeroam :: pure validators and FIFO vehicle tracker", function(
         assert_true(okC2)
     end)
 
-    it("allows armed_ped_chance in ALLOWED_CONFIG_KEYS and exposes 3 stunt presets + 8 map POI categories", function()
+    it("allows armed_ped_chance and ragdoll_knockback in ALLOWED_CONFIG_KEYS and exposes 3 stunt presets", function()
         assert_true(Logic.validateConfigKey("armed_ped_chance"))
+        assert_true(Logic.validateConfigKey("ragdoll_knockback"))
+        assert_true(Data.ALLOWED_CONFIG_KEYS.ragdoll_knockback)
 
         local vm = Data.TELEPORTS_BY_ID["stunt_verdant_megaramp"]
         local sm = Data.TELEPORTS_BY_ID["stunt_santa_maria_park"]
@@ -384,6 +387,27 @@ describe("gtasa_freeroam :: pure validators and FIFO vehicle tracker", function(
         assert_near(Data.computeFirstPersonVehiclePitch(10, 355), 5, 1e-6)
         assert_near(Data.computeFirstPersonVehiclePitch(40, 40), 65, 1e-6)
         assert_near(Data.computeFirstPersonVehiclePitch(-40, 340), -55, 1e-6)
+
+        -- First-person dynamic FOV & motion blur helpers
+        assert_near(Data.FP_BASE_FOV, 72.0, 1e-6)
+        assert_near(Data.FP_AIM_FOV, 54.0, 1e-6)
+        assert_near(Data.FP_MAX_SPEED_FOV, 100.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(0, false, false), 72.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(120, false, false), 72.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(0, false, true), 54.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(200, true, true), 54.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(40, true, false), 72.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(130, true, false), 86.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(220, true, false), 100.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(300, true, false), 100.0, 1e-6)
+
+        assert_nil(Data.computeFirstPersonBlur(0, false))
+        assert_nil(Data.computeFirstPersonBlur(200, false))
+        assert_eq(Data.computeFirstPersonBlur(0, true), 0)
+        assert_eq(Data.computeFirstPersonBlur(70, true), 0)
+        assert_eq(Data.computeFirstPersonBlur(145, true), 36)
+        assert_eq(Data.computeFirstPersonBlur(220, true), 72)
+        assert_eq(Data.computeFirstPersonBlur(320, true), 72)
     end)
 end)
 
@@ -489,6 +513,10 @@ describe("gtasa_freeroam :: server s_main integration (MTA mock)", function()
         mock.advanceTime(300)
         mock.triggerServerEvent(p1, "gtasa:fr:setConfig", resourceRoot, "armed_ped_chance", 0.35)
         assert_near(env.configs.armed_ped_chance, 0.35, 1e-4)
+
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setConfig", resourceRoot, "ragdoll_knockback", false)
+        assert_false(env.configs.ragdoll_knockback)
 
         mock.advanceTime(300)
         mock.triggerServerEvent(p1, "gtasa:fr:setChaos", resourceRoot, "gravity", 0.002)
@@ -1036,6 +1064,79 @@ describe("gtasa_freeroam :: server s_main integration (MTA mock)", function()
         assert_false(isElement(v2), "Empty orphaned vehicle far from all players must be cleaned up")
         assert_false(isElement(v5), "Empty orphaned vehicle far from all players must be cleaned up")
     end)
+
+    it("teleports on-foot without freezing, adds +1.0m Z clearance, and lands safely on groundReady(groundZ)",
+        function()
+            loadFreeroamServer()
+            local p1 = mock.createPlayer("Walker", "SER_TP1", { pos = { 2495, -1686, 13.8 } })
+            setPedAnimation(p1, "ped", "run_player")
+
+            -- Common long-distance teleport on foot (> 250m, awaitGround == false)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:fr:teleportPreset", resourceRoot, "sf_airport")
+            local px, py, pz = getElementPosition(p1)
+            assert_near(px, -1545.0, 1e-3)
+            assert_near(py, -441.5, 1e-3)
+            assert_near(pz, 7.2, 1e-3, "On-foot exterior teleport must add +1.0m Z clearance (6.2 + 1.0)")
+            assert_false(isElementFrozen(p1), "Common on-foot teleport must NOT freeze the player")
+            assert_nil(p1.animation, "On-foot teleport must clear residual ped animation")
+            local evts = mock.getClientEvents()
+            for i = 1, #evts do
+                assert_false(
+                    evts[i].name == "gtasa:fr:awaitGround",
+                    "Common on-foot teleport must NOT trigger awaitGround"
+                )
+            end
+
+            -- Stunt teleport on foot (awaitGround == true): freezes and lands at resolved groundZ + 1.05
+            mock.advanceTime(300)
+            mock.clearClientEvents()
+            setPedAnimation(p1, "ped", "run_player")
+            mock.triggerServerEvent(p1, "gtasa:fr:teleportPreset", resourceRoot, "stunt_verdant_megaramp")
+            assert_true(isElementFrozen(p1), "Stunt teleport on foot must freeze awaiting custom deck collision")
+            local awaitEvt = nil
+            evts = mock.getClientEvents()
+            for i = 1, #evts do
+                if evts[i].name == "gtasa:fr:awaitGround" and evts[i].target == p1 then
+                    awaitEvt = evts[i]
+                    break
+                end
+            end
+            assert_not_nil(awaitEvt)
+            local tok = awaitEvt.args[1]
+
+            mock.triggerServerEvent(p1, "gtasa:fr:groundReady", resourceRoot, tok, 77.27)
+            assert_false(isElementFrozen(p1))
+            local lx, ly, lz = getElementPosition(p1)
+            assert_near(lx, 368.0, 1e-3)
+            assert_near(ly, 2504.0, 1e-3)
+            assert_near(lz, 78.32, 1e-3, "On-foot groundReady must land at groundZ + 1.05")
+            local _, _, vz = getElementVelocity(p1)
+            assert_near(vz, 0.02, 1e-4)
+            assert_nil(p1.animation)
+
+            -- Long-distance vehicle teleport (> 250m, awaitGround == false) STILL freezes and lands at groundZ + 1.1
+            local veh = createVehicle(411, 368.0, 2504.0, 78.5)
+            warpPedIntoVehicle(p1, veh, 0)
+            mock.advanceTime(300)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:fr:teleportPreset", resourceRoot, "ls_airport")
+            assert_true(isElementFrozen(veh), "Long-distance vehicle teleport must freeze awaiting ground")
+            local vehAwait = nil
+            evts = mock.getClientEvents()
+            for i = 1, #evts do
+                if evts[i].name == "gtasa:fr:awaitGround" and evts[i].target == p1 then
+                    vehAwait = evts[i]
+                    break
+                end
+            end
+            assert_not_nil(vehAwait)
+            mock.triggerServerEvent(p1, "gtasa:fr:groundReady", resourceRoot, vehAwait.args[1], 13.55)
+            assert_false(isElementFrozen(veh))
+            local _, _, vlz = getElementPosition(veh)
+            assert_near(vlz, 14.65, 1e-3, "Vehicle groundReady must land at groundZ + 1.1")
+        end
+    )
 end)
 
 describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
@@ -1054,7 +1155,8 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         "bindKey", "toggleControl", "setPlayerHudComponentVisible",
         "getKeyState", "getAnalogControlState", "getCursorPosition", "isCursorShowing",
         "fileExists", "isPedInVehicle", "getCameraMatrix", "setCameraMatrix", "setCameraTarget",
-        "setGravity", "getVehicleName",
+        "getCameraViewMode", "setCameraViewMode", "isPlayerHudComponentVisible",
+        "setGravity", "setBlurLevel", "getVehicleName",
         "getPedSimplestTask", "getPedAnimation", "getElementDistanceFromCentreOfMassToBaseOfModel",
         "isElementStreamedIn", "getSlotFromWeapon",
         "GtasaFreeroamData", "GtasaFreeroamClient",
@@ -1075,6 +1177,11 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         local keyStates = {}
         local analogStates = {}
         local cameraMatrices = {}
+        local cameraViewMode = { vehicle = 2, ped = 3 }
+        local cameraViewCalls = {}
+        local hudVisible = { crosshair = true }
+        local dxRectCalls = {}
+        local blurCalls = {}
         local gravityCalls = 0
         local cursorState = { visible = false, toggleControls = false }
 
@@ -1083,6 +1190,11 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         _G.setGravity = function(g)
             gravityCalls = gravityCalls + 1
             return origSetGravity(g)
+        end
+        local origSetBlurLevel = _G.setBlurLevel
+        _G.setBlurLevel = function(lvl)
+            table.insert(blurCalls, lvl)
+            return origSetBlurLevel(lvl)
         end
         _G.showCursor = function(visible, toggleControls)
             cursorState.visible = (visible == true)
@@ -1219,7 +1331,9 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
             return el._items[idx + 1] or ""
         end
         _G.guiSetFont = function() end
-        _G.dxDrawRectangle = function() end
+        _G.dxDrawRectangle = function(x, y, w, h, col)
+            table.insert(dxRectCalls, { x = x, y = y, w = w, h = h, col = col })
+        end
         _G.dxDrawImage = function() end
         _G.dxDrawText = function() end
         _G.dxDrawLine = function() end
@@ -1243,7 +1357,11 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         end
         _G.setPlayerHudComponentVisible = function(comp, vis)
             hudCalls[comp] = vis
+            hudVisible[comp] = (vis == true)
             return true
+        end
+        _G.isPlayerHudComponentVisible = function(comp)
+            return hudVisible[comp] ~= false
         end
         _G.getKeyState = function(k)
             return keyStates[k] == true
@@ -1260,12 +1378,32 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         _G.getCameraMatrix = function()
             return 0, 0, 20, 0, 10, 20, 0, 70
         end
-        _G.setCameraMatrix = function(x, y, z, lx, ly, lz)
-            table.insert(cameraMatrices, { x = x, y = y, z = z, lx = lx, ly = ly, lz = lz })
+        _G.setCameraMatrix = function(x, y, z, lx, ly, lz, roll, fov)
+            table.insert(cameraMatrices, {
+                x = x,
+                y = y,
+                z = z,
+                lx = lx,
+                ly = ly,
+                lz = lz,
+                roll = roll,
+                fov = fov,
+            })
             return true
         end
         _G.setCameraTarget = function(target)
             _G.localPlayer.cameraTarget = target
+            return true
+        end
+        _G.getCameraViewMode = function()
+            return cameraViewMode.vehicle, cameraViewMode.ped
+        end
+        _G.setCameraViewMode = function(vehicleMode, pedMode)
+            cameraViewMode.vehicle = vehicleMode
+            if pedMode ~= nil then
+                cameraViewMode.ped = pedMode
+            end
+            table.insert(cameraViewCalls, { vehicle = vehicleMode, ped = pedMode })
             return true
         end
         _G.getVehicleName = function(veh)
@@ -1314,6 +1452,11 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
             keyStates = keyStates,
             analogStates = analogStates,
             cameraMatrices = cameraMatrices,
+            cameraViewMode = cameraViewMode,
+            cameraViewCalls = cameraViewCalls,
+            hudVisible = hudVisible,
+            dxRectCalls = dxRectCalls,
+            blurCalls = blurCalls,
             getGravityCalls = function()
                 return gravityCalls
             end,
@@ -1768,6 +1911,225 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         assert_true(env.controlToggles["vehicle_look_left"], "Watchdog must release vehicle_look_left lock")
         assert_true(env.controlToggles["vehicle_look_right"], "Watchdog must release vehicle_look_right lock")
         assert_true(env.controlToggles["vehicle_secondary_fire"], "Watchdog must release vehicle_secondary_fire lock")
+    end)
+
+    it("keeps first-person on foot during aim/fire and preserves driving FOV and blur", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        setBlurLevel(36)
+        -- Custom fixed camera is usable when not aiming, with the native crosshair hidden.
+        _G.giveWeapon(_G.localPlayer, 31, 200, true)
+        env.boundKeys["F3:down"]()
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(#env.cameraMatrices, 1)
+        assert_false(env.hudVisible.crosshair, "custom fixed camera must hide the unaligned native crosshair")
+
+        -- On-foot aim/fire keeps the custom camera active instead of dropping to third person.
+        setPedControlState(_G.localPlayer, "aim_weapon", true)
+        local matricesBeforeAim = #env.cameraMatrices
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(#env.cameraMatrices, matricesBeforeAim + 1, "aiming must stay in first-person")
+        assert_false(env.hudVisible.crosshair, "custom camera must keep its native crosshair hidden")
+        assert_nil(_G.localPlayer.aimTarget, "local aim must not rely on unsupported setPedAimTarget")
+        local rectsBefore = #env.dxRectCalls
+        triggerEvent("onClientRender", root)
+        assert_true(#env.dxRectCalls - rectsBefore < 10, "aim overlay must not draw a synthetic center reticle")
+
+        setPedControlState(_G.localPlayer, "aim_weapon", false)
+        setPedControlState(_G.localPlayer, "fire", true)
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(#env.cameraMatrices, matricesBeforeAim + 2, "firing without aim must stay in first-person")
+        setPedControlState(_G.localPlayer, "fire", false)
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(#env.cameraMatrices, matricesBeforeAim + 3)
+        assert_false(env.hudVisible.crosshair)
+
+        -- Scoped Sniper (34) on foot MUST still suspend 1st person
+        _G.giveWeapon(_G.localPlayer, 34, 50, true)
+        local countBeforeSniper = #env.cameraMatrices
+        triggerEvent("onClientPreRender", root, 16)
+        assert_eq(#env.cameraMatrices, countBeforeSniper, "Sniper (34) must suspend first-person")
+
+        -- Enter car at high speed (220 km/h -> vx = 220/180): dynamic FOV -> 100 and blur -> 72 (throttled)
+        local car = createVehicle(411, 2495, -1686, 13.8)
+        warpPedIntoVehicle(_G.localPlayer, car, 0)
+        _G.giveWeapon(_G.localPlayer, 28, 200, false)
+        setElementVelocity(car, 220.0 / 180.0, 0, 0)
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+
+        local blurCallsBefore = #env.blurCalls
+        for _ = 1, 25 do
+            triggerEvent("onClientPreRender", root, 50)
+        end
+        local fastCam = env.cameraMatrices[#env.cameraMatrices]
+        assert_near(fastCam.fov, 100.0, 1.0, "High speed in vehicle must smoothly widen FOV to 100")
+        assert_eq(getBlurLevel(), 72, "High speed (>=220 km/h) must set blur level to 72")
+        assert_eq(#env.blurCalls - blurCallsBefore, 1, "setBlurLevel must only fire when integer level changes")
+
+        -- Drive-By uses MTA's native bumper view, then restores the user's saved view mode.
+        env.boundKeys["x:down"]()
+        assert_true(isPedDoingGangDriveby(_G.localPlayer))
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "driveby")
+        local camBeforeDb = #env.cameraMatrices
+        local viewCallsBeforeDb = #env.cameraViewCalls
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(#env.cameraMatrices, camBeforeDb, "Drive-By must not use the detached fixed camera")
+        assert_eq(env.cameraViewMode.vehicle, 0, "Drive-By must switch to native bumper view mode 0")
+        assert_eq(env.cameraViewMode.ped, 3, "native bumper override must preserve pedestrian view mode")
+        assert_true(#env.cameraViewCalls > viewCallsBeforeDb)
+        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+        assert_true(env.hudVisible.crosshair, "native Drive-By must use the native reticle")
+        assert_eq(getBlurLevel(), 36, "Drive-By must restore native blur level")
+
+        -- Ending Drive-By returns to the custom camera and prior vehicle view mode.
+        env.boundKeys["x:down"]()
+        triggerEvent("onClientPreRender", root, 50)
+        assert_eq(env.cameraViewMode.vehicle, 2)
+        assert_eq(env.cameraViewMode.ped, 3)
+        assert_eq(#env.cameraMatrices, camBeforeDb + 1)
+        assert_false(env.hudVisible.crosshair)
+        assert_eq(getBlurLevel(), 72)
+
+        -- Disable F3 restores native HUD, blur, and camera.
+        env.boundKeys["F3:down"]()
+        assert_false(GtasaFreeroamClient.isFirstPersonEnabled())
+        assert_eq(getBlurLevel(), 36, "Turning off F3 must restore saved blur level")
+        assert_true(env.hudVisible.crosshair, "Turning off F3 must restore crosshair visibility")
+        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+    end)
+
+    it("resolves handleAwaitGround immediately for any solid hit (even 5m below deckZ) and sends hz", function()
+        installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        -- Allow remote groundReady event in mock so triggerServerEvent records it
+        _G.addEvent("gtasa:fr:groundReady", true)
+
+        local capturedLos = nil
+        mock.setProcessLineOfSightHandler(function(...)
+            capturedLos = { argc = select("#", ...), args = { ... } }
+            return true, 368.0, 2504.0, 72.27 -- 5.0m below deckZ (77.27), outside old +-1.2m tolerance
+        end)
+
+        mock.clearServerEvents()
+        triggerEvent("gtasa:fr:awaitGround", resourceRoot, 7, 368.0, 2504.0, 77.27)
+        mock.advanceTime(50)
+
+        assert_not_nil(capturedLos)
+        assert_eq(capturedLos.argc, 15, "handleAwaitGround must pass 8 booleans + localPlayer at slot 15")
+        assert_near(capturedLos.args[3], 87.27, 1e-3, "Raycast must start at targetDeckZ + 10.0")
+        assert_near(capturedLos.args[6], 47.27, 1e-3, "Raycast must reach down to targetDeckZ - 30.0")
+        assert_eq(capturedLos.args[15], _G.localPlayer)
+
+        local sEvents = mock.getServerEvents()
+        local found = nil
+        for i = 1, #sEvents do
+            if sEvents[i].name == "gtasa:fr:groundReady" then
+                found = sEvents[i]
+                break
+            end
+        end
+        assert_not_nil(found, "handleAwaitGround must send groundReady immediately on solid hit")
+        assert_eq(found.args[1], 7)
+        assert_near(found.args[2], 72.27, 1e-3, "handleAwaitGround must forward resolved groundZ (hz) to server")
+
+        -- Timeout path when no ground hit: sends groundReady at 2500ms without hz
+        mock.setProcessLineOfSightHandler(function()
+            return false
+        end)
+        mock.clearServerEvents()
+        triggerEvent("gtasa:fr:awaitGround", resourceRoot, 8, 100.0, 200.0, 50.0)
+        mock.advanceTime(2400)
+        assert_eq(#mock.getServerEvents(), 0, "Must not time out before 2500ms")
+        mock.advanceTime(150)
+        sEvents = mock.getServerEvents()
+        assert_eq(#sEvents, 1, "Must time out and send groundReady at 2500ms")
+        assert_eq(sEvents[1].name, "gtasa:fr:groundReady")
+        assert_eq(sEvents[1].args[1], 8)
+        assert_nil(sEvents[1].args[2])
+    end)
+
+    it("exposes ragdoll_knockback toggle in F1 Chaos tab checkbox and F2 pad Chaos tab", function()
+        local env = installClientMocks()
+        local createdCheckboxes = {}
+        local origCreateCheckBox = _G.guiCreateCheckBox
+        _G.guiCreateCheckBox = function(x, y, w, h, text, sel, rel, parent)
+            local cb = origCreateCheckBox(x, y, w, h, text, sel, rel, parent)
+            createdCheckboxes[text] = cb
+            return cb
+        end
+        local drawnTexts = {}
+        _G.dxDrawText = function(txt)
+            table.insert(drawnTexts, tostring(txt or ""))
+        end
+
+        triggerEvent("onClientResourceStart", resourceRoot)
+        _G.addEvent("gtasa:fr:setConfig", true)
+        _G.addEvent("gtasa:fr:requestStatus", true)
+
+        -- Open F1 menu and check Chaos tab checkbox
+        env.boundKeys["F1:down"]()
+        local kbCheck = createdCheckboxes["Fisica Knockback / Impacto (NPCs)"]
+        assert_not_nil(kbCheck, "F1 Chaos tab must create ragdoll_knockback checkbox")
+        assert_true(_G.guiCheckBoxGetSelected(kbCheck), "ragdoll_knockback checkbox must default to true")
+
+        -- Status update from server syncs checkbox state
+        triggerEvent("gtasa:fr:statusData", resourceRoot, { config = { ragdoll_knockback = false } })
+        assert_false(_G.guiCheckBoxGetSelected(kbCheck))
+
+        -- Clicking checkbox sends gtasa:fr:setConfig("ragdoll_knockback", selected)
+        mock.clearServerEvents()
+        _G.guiCheckBoxSetSelected(kbCheck, true)
+        triggerEvent("onClientGUIClick", kbCheck)
+        local sEvents = mock.getServerEvents()
+        assert_eq(#sEvents, 1)
+        assert_eq(sEvents[1].name, "gtasa:fr:setConfig")
+        assert_eq(sEvents[1].args[1], "ragdoll_knockback")
+        assert_eq(sEvents[1].args[2], true)
+
+        -- Open F2 pad menu, navigate to Tab 7 (Caos / Extras), find and trigger Knockback toggle
+        env.boundKeys["F2:down"]()
+        for _ = 1, 6 do
+            env.boundKeys["arrow_r:down"]()
+        end
+        drawnTexts = {}
+        triggerEvent("onClientRender", root)
+        local kbIndex = nil
+        local rowIdx = 0
+        for i = 1, #drawnTexts do
+            local t = drawnTexts[i]
+            if string.sub(t, 1, 1) == "[" and not string.find(t, "D-Pad/Stick", 1, true) then
+                rowIdx = rowIdx + 1
+                if string.find(t, "[TOGGLE] Fisica Knockback:", 1, true) then
+                    kbIndex = rowIdx
+                    assert_eq(t, "[TOGGLE] Fisica Knockback: OFF")
+                    break
+                end
+            end
+        end
+        assert_not_nil(kbIndex, "F2 Chaos tab must render [TOGGLE] Fisica Knockback: ON/OFF item")
+
+        -- Move selection to kbIndex and press enter -> toggles OFF -> ON (true)
+        for _ = 1, kbIndex - 1 do
+            env.boundKeys["arrow_d:down"]()
+        end
+        mock.clearServerEvents()
+        env.boundKeys["enter:down"]()
+        sEvents = mock.getServerEvents()
+        assert_eq(#sEvents, 1)
+        assert_eq(sEvents[1].name, "gtasa:fr:setConfig")
+        assert_eq(sEvents[1].args[1], "ragdoll_knockback")
+        assert_eq(sEvents[1].args[2], true)
+
+        -- Pressing enter again toggles ON -> OFF (false)
+        mock.clearServerEvents()
+        env.boundKeys["enter:down"]()
+        sEvents = mock.getServerEvents()
+        assert_eq(#sEvents, 1)
+        assert_eq(sEvents[1].name, "gtasa:fr:setConfig")
+        assert_eq(sEvents[1].args[1], "ragdoll_knockback")
+        assert_eq(sEvents[1].args[2], false)
     end)
 end)
 

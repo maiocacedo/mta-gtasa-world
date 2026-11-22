@@ -2,7 +2,9 @@
 -- luacheck: globals isElement getElementPosition getElementRotation getElementVelocity getElementModel
 -- luacheck: globals getPedOccupiedVehicle getPedBonePosition setPedCameraRotation
 -- luacheck: globals getPedControlState getPedWeapon isPedDead isPedDoingGangDriveby
--- luacheck: globals setCameraMatrix setCameraTarget isCursorShowing getAnalogControlState
+-- luacheck: globals setCameraMatrix setCameraTarget getCameraViewMode setCameraViewMode
+-- luacheck: globals isPlayerHudComponentVisible setPlayerHudComponentVisible isCursorShowing
+-- luacheck: globals getAnalogControlState getBlurLevel setBlurLevel
 -- luacheck: globals bindKey addCommandHandler addEventHandler removeEventHandler getTickCount
 
 GtasaFreeroamClient = GtasaFreeroamClient or {}
@@ -14,7 +16,7 @@ local STICK_PITCH_DEG_PER_SEC = 110.0
 local AUTO_CENTER_DELAY_MS = 1500
 local AUTO_CENTER_MIN_KMH = 12
 
--- Sniper, RPG, Heat-Seeking RPG, Camera
+-- Sniper, RPG, Heat-Seeking RPG, Camera (weapons with built-in scope/viewfinder)
 local AIM_EXEMPT_WEAPONS = {
     [34] = true,
     [35] = true,
@@ -29,6 +31,12 @@ local fpPitch = 0.0
 local fpRelYaw = 0.0
 local lastLookMoveMs = 0
 local wasInVehicle = false
+local currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_BASE_FOV) or 72.0
+local savedBlurLevel = nil
+local appliedBlurLevel = nil
+local savedCrosshairVisible = nil
+local savedCameraViewMode = nil
+local nativeCameraOverride = nil
 
 local onPreRenderFirstPerson
 local onCursorMoveFirstPerson
@@ -45,37 +53,84 @@ end
 local function shouldSuspendFirstPerson(veh)
     if type(GtasaFreeroamClient.getCameraOwner) == "function" then
         local owner = GtasaFreeroamClient.getCameraOwner()
-        if owner == "map" or owner == "superman" or owner == "driveby" or owner == "aim" then
-            return true
+        if owner == "map" or owner == "superman" then
+            return owner
         end
     end
     if type(isPedDead) == "function" and isPedDead(localPlayer) then
-        return true
+        return "dead"
     end
     if isElement(veh) then
         local model = getElementModel(veh)
         if GtasaFreeroamData.FP_BLOCKED_VEHICLES and GtasaFreeroamData.FP_BLOCKED_VEHICLES[model] then
-            return true
+            return "blocked_vehicle"
         end
-        if type(isPedDoingGangDriveby) == "function" and isPedDoingGangDriveby(localPlayer) then
-            return true
+        if type(isPedDoingGangDriveby) == "function" and isPedDoingGangDriveby(localPlayer) == true then
+            return "driveby"
         end
     else
-        if type(getPedControlState) == "function" and getPedControlState(localPlayer, "aim_weapon") then
-            return true
-        end
         local curWeapon = (type(getPedWeapon) == "function" and getPedWeapon(localPlayer)) or 0
         if AIM_EXEMPT_WEAPONS[curWeapon] then
-            return true
+            return "scoped_weapon"
         end
     end
-    return false
+    return nil
+end
+
+local function restoreBlurLevel()
+    if appliedBlurLevel ~= nil and type(setBlurLevel) == "function" then
+        setBlurLevel(savedBlurLevel ~= nil and savedBlurLevel or 36)
+    end
+    appliedBlurLevel = nil
 end
 
 local function restoreNativeCamera()
     if type(setCameraTarget) == "function" and isElement(localPlayer) then
         setCameraTarget(localPlayer)
     end
+end
+
+local function setCustomCrosshairVisible(visible)
+    if type(setPlayerHudComponentVisible) ~= "function" then
+        return
+    end
+    if visible then
+        local restore = savedCrosshairVisible
+        if restore == nil then
+            restore = true
+        end
+        setPlayerHudComponentVisible("crosshair", restore)
+    else
+        setPlayerHudComponentVisible("crosshair", false)
+    end
+end
+
+local function restoreCameraViewMode()
+    if savedCameraViewMode and type(setCameraViewMode) == "function" then
+        setCameraViewMode(savedCameraViewMode.vehicle, savedCameraViewMode.ped)
+    end
+    savedCameraViewMode = nil
+    nativeCameraOverride = nil
+end
+
+local function applyNativeCameraOverride(reason)
+    if reason == "driveby" then
+        if type(getCameraViewMode) == "function" and not savedCameraViewMode then
+            local vehicleMode, pedMode = getCameraViewMode()
+            if type(vehicleMode) == "number" and type(pedMode) == "number" then
+                savedCameraViewMode = { vehicle = vehicleMode, ped = pedMode }
+            end
+        end
+        if type(setCameraViewMode) == "function" then
+            setCameraViewMode(0)
+        end
+    else
+        restoreCameraViewMode()
+    end
+
+    restoreNativeCamera()
+    setCustomCrosshairVisible(true)
+    nativeCameraOverride = reason
 end
 
 function GtasaFreeroamClient.isFirstPersonEnabled()
@@ -103,11 +158,25 @@ function GtasaFreeroamClient.toggleFirstPerson(forceState)
         fpYaw = rz or 0.0
         fpPitch = 0.0
         fpRelYaw = 0.0
+        currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_BASE_FOV) or 72.0
+        if type(getBlurLevel) == "function" then
+            local lvl = getBlurLevel()
+            savedBlurLevel = (type(lvl) == "number") and lvl or 36
+        else
+            savedBlurLevel = 36
+        end
+        if type(isPlayerHudComponentVisible) == "function" then
+            savedCrosshairVisible = isPlayerHudComponentVisible("crosshair") == true
+        else
+            savedCrosshairVisible = true
+        end
+        setCustomCrosshairVisible(false)
+        appliedBlurLevel = nil
         lastLookMoveMs = getTickCount()
         if type(GtasaFreeroamClient.setCameraOwner) == "function" then
             GtasaFreeroamClient.setCameraOwner("firstperson", true)
         end
-        addEventHandler("onClientPreRender", root, onPreRenderFirstPerson)
+        addEventHandler("onClientPreRender", root, onPreRenderFirstPerson, true, "low-100")
         addEventHandler("onClientCursorMove", root, onCursorMoveFirstPerson)
     else
         removeEventHandler("onClientPreRender", root, onPreRenderFirstPerson)
@@ -115,6 +184,12 @@ function GtasaFreeroamClient.toggleFirstPerson(forceState)
         if type(GtasaFreeroamClient.setCameraOwner) == "function" then
             GtasaFreeroamClient.setCameraOwner("firstperson", false)
         end
+        restoreBlurLevel()
+        restoreCameraViewMode()
+        setCustomCrosshairVisible(true)
+        savedCrosshairVisible = nil
+        savedBlurLevel = nil
+        currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_BASE_FOV) or 72.0
         restoreNativeCamera()
     end
     return fpEnabled
@@ -150,14 +225,18 @@ onPreRenderFirstPerson = function(dtMs)
     local veh = getPedOccupiedVehicle(localPlayer)
     local inVeh = isElement(veh)
 
-    if shouldSuspendFirstPerson(veh) then
-        if not fpSuspended then
+    local suspensionReason = shouldSuspendFirstPerson(veh)
+    if suspensionReason then
+        if not fpSuspended or suspensionReason ~= nativeCameraOverride then
             fpSuspended = true
-            restoreNativeCamera()
+            restoreBlurLevel()
+            applyNativeCameraOverride(suspensionReason)
         end
         return
     elseif fpSuspended then
         fpSuspended = false
+        restoreCameraViewMode()
+        setCustomCrosshairVisible(false)
         lastLookMoveMs = getTickCount()
         if inVeh then
             fpRelYaw = 0.0
@@ -174,10 +253,15 @@ onPreRenderFirstPerson = function(dtMs)
     elseif not inVeh and wasInVehicle then
         local _, _, prz = getElementRotation(localPlayer)
         fpYaw = prz or fpYaw
+        restoreBlurLevel()
     end
     wasInVehicle = inVeh
 
     local dt = clamp((tonumber(dtMs) or 16.0) / 1000.0, 0.001, 0.1)
+    local isDriveby = inVeh
+        and (type(isPedDoingGangDriveby) == "function" and isPedDoingGangDriveby(localPlayer) == true)
+    local isAiming = (type(getPedControlState) == "function")
+        and (getPedControlState(localPlayer, "aim_weapon") == true)
 
     -- Gamepad right stick via MTA 1.6 special_control_* analog controls
     if type(getAnalogControlState) == "function" then
@@ -207,11 +291,13 @@ onPreRenderFirstPerson = function(dtMs)
 
     local worldYaw
     local worldPitch
+    local speedKmh = 0.0
     if inVeh then
         local vrx, _, vrz = getElementRotation(veh)
         local vx, vy, vz = getElementVelocity(veh)
-        local speedKmh = GtasaFreeroamData.computeSpeedKmh(vx, vy, vz)
-        if speedKmh > AUTO_CENTER_MIN_KMH and (getTickCount() - lastLookMoveMs) > AUTO_CENTER_DELAY_MS then
+        speedKmh = GtasaFreeroamData.computeSpeedKmh(vx, vy, vz)
+        if not isDriveby and speedKmh > AUTO_CENTER_MIN_KMH
+            and (getTickCount() - lastLookMoveMs) > AUTO_CENTER_DELAY_MS then
             fpRelYaw = fpRelYaw * math.max(0.0, 1.0 - dt * 4.5)
             if math.abs(fpRelYaw) < 0.25 then
                 fpRelYaw = 0.0
@@ -240,18 +326,39 @@ onPreRenderFirstPerson = function(dtMs)
     local pitchRad = math.rad(worldPitch)
     local fwdX = -math.sin(yawRad)
     local fwdY = math.cos(yawRad)
-    local antiClipOffset = inVeh and 0.10 or 0.14
+    local cosP = math.cos(pitchRad)
+    local dirX = fwdX * cosP
+    local dirY = fwdY * cosP
+    local dirZ = math.sin(pitchRad)
 
+    local antiClipOffset = inVeh and (isDriveby and 0.16 or 0.10) or 0.14
     local camX = bx + fwdX * antiClipOffset
     local camY = by + fwdY * antiClipOffset
-    local camZ = bz + 0.05
+    local camZ = bz + (isDriveby and 0.08 or 0.05)
 
-    local cosP = math.cos(pitchRad)
-    local lookX = camX + fwdX * cosP * 20.0
-    local lookY = camY + fwdY * cosP * 20.0
-    local lookZ = camZ + math.sin(pitchRad) * 20.0
+    local lookX = camX + dirX * 20.0
+    local lookY = camY + dirY * 20.0
+    local lookZ = camZ + dirZ * 20.0
 
-    setCameraMatrix(camX, camY, camZ, lookX, lookY, lookZ)
+    -- Dynamic FOV (aim zoom + vehicle speed sensation)
+    local targetFov = GtasaFreeroamData.computeFirstPersonFov(speedKmh, inVeh, isAiming)
+    local fovAlpha = math.min(1.0, dt * 8.0)
+    currentFov = currentFov + (targetFov - currentFov) * fovAlpha
+
+    setCameraMatrix(camX, camY, camZ, lookX, lookY, lookZ, 0.0, currentFov)
+
+    -- Dynamic speed motion blur (inside vehicle, not during Drive-By)
+    if inVeh and not isDriveby then
+        local targetBlur = GtasaFreeroamData.computeFirstPersonBlur(speedKmh, true)
+        if targetBlur ~= nil and targetBlur ~= appliedBlurLevel then
+            if type(setBlurLevel) == "function" then
+                setBlurLevel(targetBlur)
+            end
+            appliedBlurLevel = targetBlur
+        end
+    else
+        restoreBlurLevel()
+    end
 end
 
 addEventHandler("onClientResourceStart", resourceRoot, function()
@@ -272,6 +379,7 @@ addEventHandler("onClientResourceStop", resourceRoot, function()
     if fpEnabled then
         GtasaFreeroamClient.toggleFirstPerson(false)
     else
+        restoreBlurLevel()
         restoreNativeCamera()
     end
 end)

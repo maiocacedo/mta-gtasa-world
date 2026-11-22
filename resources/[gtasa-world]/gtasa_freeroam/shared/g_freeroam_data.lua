@@ -772,6 +772,7 @@ M.ALLOWED_CONFIG_KEYS = {
     angry_driver_chance = true,
     robbery_cooldown_sec = true,
     armed_ped_chance = true,
+    ragdoll_knockback = true,
 }
 
 
@@ -976,6 +977,15 @@ M.FP_BLOCKED_VEHICLES = {
     [476] = true,
 }
 
+M.FP_BASE_FOV = 72.0
+M.FP_AIM_FOV = 54.0
+M.FP_MAX_SPEED_FOV = 100.0
+M.FP_SPEED_FOV_MIN_KMH = 40.0
+M.FP_SPEED_FOV_MAX_KMH = 220.0
+M.FP_BLUR_MIN_KMH = 70.0
+M.FP_BLUR_MAX_KMH = 220.0
+M.FP_MAX_BLUR_LEVEL = 72
+
 function M.isWeaponAllowedForDriveby(weaponId, seat)
     local wid = tonumber(weaponId)
     if not wid or wid ~= math.floor(wid) then
@@ -1027,6 +1037,51 @@ function M.computeFirstPersonVehiclePitch(fpPitch, vehRotX)
         return 65.0
     end
     return p
+end
+
+function M.computeFirstPersonFov(speedKmh, inVeh, isAiming)
+    if isAiming == true then
+        return M.FP_AIM_FOV
+    end
+    if inVeh == true then
+        local spd = tonumber(speedKmh) or 0.0
+        if spd <= M.FP_SPEED_FOV_MIN_KMH then
+            return M.FP_BASE_FOV
+        elseif spd >= M.FP_SPEED_FOV_MAX_KMH then
+            return M.FP_MAX_SPEED_FOV
+        end
+        local span = M.FP_SPEED_FOV_MAX_KMH - M.FP_SPEED_FOV_MIN_KMH
+        local t = (spd - M.FP_SPEED_FOV_MIN_KMH) / span
+        local fov = M.FP_BASE_FOV + (M.FP_MAX_SPEED_FOV - M.FP_BASE_FOV) * t
+        if fov < M.FP_BASE_FOV then
+            return M.FP_BASE_FOV
+        elseif fov > M.FP_MAX_SPEED_FOV then
+            return M.FP_MAX_SPEED_FOV
+        end
+        return fov
+    end
+    return M.FP_BASE_FOV
+end
+
+function M.computeFirstPersonBlur(speedKmh, inVeh)
+    if not inVeh then
+        return nil
+    end
+    local spd = tonumber(speedKmh) or 0.0
+    if spd <= M.FP_BLUR_MIN_KMH then
+        return 0
+    elseif spd >= M.FP_BLUR_MAX_KMH then
+        return M.FP_MAX_BLUR_LEVEL
+    end
+    local span = M.FP_BLUR_MAX_KMH - M.FP_BLUR_MIN_KMH
+    local t = (spd - M.FP_BLUR_MIN_KMH) / span
+    local blur = math.floor(t * M.FP_MAX_BLUR_LEVEL + 0.5)
+    if blur < 0 then
+        return 0
+    elseif blur > M.FP_MAX_BLUR_LEVEL then
+        return M.FP_MAX_BLUR_LEVEL
+    end
+    return blur
 end
 
 return M

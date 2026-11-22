@@ -275,6 +275,10 @@ describe("gtasa_peds :: g_peds_data", function()
         assert_eq(Data.COMBAT_TIMEOUT_MS, 30000)
         assert_eq(Data.ARMED_DRAW_DELAY_MS, 900)
         assert_eq(Data.MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET, 2)
+        assert_eq(Data.CIVILIAN_SPAWN_HEALTH, 65)
+        assert_eq(Data.ARMED_SPAWN_HEALTH, 80)
+        assert_eq(Data.MELEE_STAGGER_MS, 750)
+        assert_eq(Data.MELEE_PUNCH_COOLDOWN_MS, 700)
 
         local regions = { "LS", "SF", "LV", "COUNTRYSIDE" }
         for i = 1, #regions do
@@ -1261,6 +1265,40 @@ describe("gtasa_peds :: server/s_main integration", function()
         killPed(peds[2], syncer2, 24)
         assert_false(isCivilianPed(peds[2]))
     end)
+
+    it("spawns civilian peds with 65 HP and armed peds with 80 HP", function()
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        setupCoreAndNavMocks({
+            ped_density = 1.0,
+            armed_ped_chance = 0.0,
+            pedNodes = makePedNodesRing(2495, -1688, 2, 120),
+        })
+        loadPedsMain()
+        mock.advanceTime(1200)
+
+        local civPeds = getElementsByType("ped")
+        assert_eq(#civPeds, 2)
+        for i = 1, #civPeds do
+            assert_eq(getElementHealth(civPeds[i]), 65)
+        end
+
+        mock.reset()
+        mock.installGlobals()
+        mock.createPlayer("CJ2", "SER_CJ2", { pos = { 2495, -1688, 13.5 } })
+        setupCoreAndNavMocks({
+            ped_density = 1.0,
+            armed_ped_chance = 1.0,
+            pedNodes = makePedNodesRing(2495, -1688, 2, 120),
+        })
+        loadPedsMain()
+        mock.advanceTime(1200)
+
+        local armedPeds = getElementsByType("ped")
+        assert_eq(#armedPeds, 2)
+        for i = 1, #armedPeds do
+            assert_eq(getElementHealth(armedPeds[i]), 80)
+        end
+    end)
 end)
 
 describe("gtasa_peds :: client/c_peds_sync", function()
@@ -1640,5 +1678,80 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         triggerEvent("gtasa:pedSyncState", resourceRoot, { ped = ped, mode = "despawn" })
         assert_false(controlHistory[ped].aim_weapon)
         assert_false(controlHistory[ped].fire)
+    end)
+
+    it("staggers fight_melee ped for 750ms on hit and enforces 700ms punch cooldown without rotation snap", function()
+        loadPedsDataAndLogic()
+        dofile(PEDS_DIR .. "client/c_peds_sync.lua")
+
+        local ped = createPed(10, 0, 0, 0)
+        setElementHealth(ped, 65)
+        local target = mock.createPlayer("Target", "SER_TGT", { pos = { 0, 1.5, 0 } })
+        syncerMap[ped] = true
+
+        local setElemRotCalls = 0
+        local origSetElemRot = _G.setElementRotation
+        _G.setElementRotation = function(el, rx, ry, rz)
+            if el == ped then
+                setElemRotCalls = setElemRotCalls + 1
+            end
+            return origSetElemRot(el, rx, ry, rz)
+        end
+
+        triggerEvent("gtasa:pedSyncState", resourceRoot, {
+            ped = ped,
+            mode = "fight_melee",
+            target = target,
+        })
+
+        -- Tick 1 (t=120): immediate first punch + single initial body rotation
+        mock.advanceTime(120)
+        assert_true(controlHistory[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Ticks 2..6 (t=240..720): fire released and waits for 700ms cooldown (nextPunchAtMs = 820), no rot snap
+        for _ = 1, 5 do
+            mock.advanceTime(120)
+            assert_false(controlHistory[ped].fire)
+            assert_eq(setElemRotCalls, 1)
+        end
+
+        -- Tick 7 (t=840 >= 820): second punch fires without snapping setElementRotation
+        mock.advanceTime(120)
+        assert_true(controlHistory[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Hit at t=840 triggers 750ms stagger (until t=1590); target steps back to verify forwards/sprint stay false
+        setElementPosition(target, 0, 5.0, 0)
+        triggerEvent("onClientPedDamage", ped, _G.localPlayer, 0, 3, 12)
+
+        -- Ticks at t=960, 1080, 1200, 1320, 1440, 1560 (all < 1590): staggered
+        for _ = 1, 6 do
+            mock.advanceTime(120)
+            assert_false(controlHistory[ped].fire)
+            assert_false(controlHistory[ped].forwards)
+            assert_false(controlHistory[ped].sprint)
+            assert_eq(setElemRotCalls, 1)
+        end
+
+        -- At t=1680 (>= 1590 and >= 840+700): stagger over, target in punch range -> resumes punching
+        setElementPosition(target, 0, 1.5, 0)
+        mock.advanceTime(120)
+        assert_true(controlHistory[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Fallback health drop without onClientPedDamage also triggers 750ms stagger (at t=1800 -> until t=2550)
+        setElementPosition(target, 0, 5.0, 0)
+        setElementHealth(ped, 40)
+        for _ = 1, 6 do
+            mock.advanceTime(120) -- t=1800..2400 (< 2550)
+            assert_false(controlHistory[ped].fire)
+            assert_false(controlHistory[ped].forwards)
+        end
+
+        -- At t=2640 (>= 2550): resumes combat
+        setElementPosition(target, 0, 1.5, 0)
+        mock.advanceTime(240)
+        assert_true(controlHistory[ped].fire)
     end)
 end)

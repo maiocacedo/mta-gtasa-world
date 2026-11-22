@@ -1,6 +1,6 @@
 -- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals createPed destroyElement isElement getElementType getElementsByType
--- luacheck: globals getElementPosition getElementHealth getElementSyncer getVehicleOccupant
+-- luacheck: globals getElementPosition getElementHealth setElementHealth getElementSyncer getVehicleOccupant
 -- luacheck: globals getElementInterior getElementDimension getElementData setElementData
 -- luacheck: globals getPedOccupiedVehicle giveWeapon setPedWeaponSlot getSlotFromWeapon
 -- luacheck: globals isPedDead addEvent addEventHandler removeEventHandler triggerClientEvent
@@ -430,6 +430,10 @@ local function spawnPedAtNode(node, clusterId)
     if not ped then
         return nil, false
     end
+    setElementHealth(
+        ped,
+        (subtype == "armed") and GtasaPedsData.ARMED_SPAWN_HEALTH or GtasaPedsData.CIVILIAN_SPAWN_HEALTH
+    )
 
     local granted = true
     if isResourceAvailable("gtasa_core") then

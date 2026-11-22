@@ -394,14 +394,15 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             evictEvents[#evictEvents + 1] = { category = cat, entityIds = ids }
         end)
 
-        -- Anchor player fills Ganton cluster (2310, -1688, 13.5) with traffic (4 veh, 4 ped) + peds (4 ped)
+        -- Anchor player fills Ganton cluster (2310, -1688, 13.5) with 2 organic 0* patrols + 2 traffic + 2 civ peds
         local anchor = mock.createPlayer("Anchor", "SER_ANC", { pos = { 2310, -1688, 13.5 } })
         triggerEvent("onPlayerJoin", anchor)
         setElementPosition(anchor, 2310, -1688, 13.5)
 
         mock.advanceTime(2500)
-        assert_eq(exports.gtasa_traffic:getActiveTrafficCount(), 4)
-        assert_eq(exports.gtasa_peds:getActivePedCount(), 4)
+        assert_eq(exports.gtasa_police:getActivePoliceCount(), 2)
+        assert_eq(exports.gtasa_traffic:getActiveTrafficCount(), 2)
+        assert_eq(exports.gtasa_peds:getActivePedCount(), 2)
         local preUsage = exports.gtasa_core:getPoolUsage("cluster_1")
         assert_eq(preUsage.vehicles.total, 4)
         assert_eq(preUsage.peds.total, 8)
@@ -463,7 +464,7 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
         assert_true(postUsage.vehicles.total <= 4, "vehicles total must not exceed maxVehicles")
         assert_true(postUsage.peds.total <= 8, "peds total must not exceed maxPeds")
         assert_true(
-            exports.gtasa_traffic:getActiveTrafficCount() < 4 or exports.gtasa_peds:getActivePedCount() < 4,
+            exports.gtasa_traffic:getActiveTrafficCount() < 2 or exports.gtasa_peds:getActivePedCount() < 2,
             "evicted civilian units must actually despawn"
         )
     end)
@@ -706,12 +707,13 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             mock.executeCommand(guest, "gtasa", "set", "traffic_density", "0.1")
             assert_near(exports.gtasa_core:getConfig("traffic_density"), 1.0, 1e-6)
 
-            -- Default density (1.0) spawns all 16 traffic vehicles around cluster_1 (2495, -1688)
+            -- Default density (1.0) fills all 16 ring nodes around cluster_1: 2 organic 0* patrols + 14 traffic
             setElementPosition(guest, 2495, -1688, 13.5)
             setElementPosition(admin, 2495, -1688, 13.5)
             mock.advanceTime(2500)
             local initialTraffic = exports.gtasa_traffic:getActiveTrafficCount()
-            assert_eq(initialTraffic, 16)
+            assert_eq(initialTraffic, 14)
+            assert_eq(exports.gtasa_police:getActivePoliceCount(), 2)
 
             -- Negative control: /gtasa set angry_ped_chance 0.0 -> fresh peds never enter fight_melee
             mock.executeCommand(admin, "gtasa", "set", "angry_ped_chance", "0.0")
@@ -770,7 +772,7 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             end
             assert_not_nil(statusMsg, "/gtasa status must emit telemetry message")
             assert_match(statusMsg, "Clusters: 1")
-            assert_match(statusMsg, "Vehicles: 9/70")
+            assert_match(statusMsg, "Vehicles: 11/70")
             assert_match(statusMsg, "Nav: file")
         end
     )

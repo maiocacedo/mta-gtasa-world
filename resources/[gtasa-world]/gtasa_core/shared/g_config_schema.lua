@@ -13,6 +13,7 @@ M.KEYS = {
     "minute_duration_ms",
     "robbery_cooldown_sec",
     "armed_ped_chance",
+    "ragdoll_knockback",
 }
 
 M.SCHEMA = {
@@ -69,6 +70,10 @@ M.SCHEMA = {
         min = 0.0,
         max = 1.0,
         default = 0.12,
+    },
+    ragdoll_knockback = {
+        type = "boolean",
+        default = true,
     },
 }
 

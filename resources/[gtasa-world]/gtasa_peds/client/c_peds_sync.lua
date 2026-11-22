@@ -1,5 +1,5 @@
 -- luacheck: globals root resourceRoot localPlayer source
--- luacheck: globals isElement isElementSyncer isPedDead getElementType getElementPosition
+-- luacheck: globals isElement isElementSyncer isPedDead getElementType getElementPosition getElementHealth
 -- luacheck: globals getElementVelocity getVehicleOccupant getPedOccupiedVehicle setElementRotation
 -- luacheck: globals setPedControlState setPedCameraRotation setPedAimTarget processLineOfSight
 -- luacheck: globals addEvent addEventHandler removeEventHandler
@@ -115,10 +115,20 @@ local function updateFleePed(ped, st, px, py)
     setPedControlState(ped, "fire", false)
 end
 
-local function updateMeleePed(ped, st, px, py)
+local function updateMeleePed(ped, st, px, py, nowMs)
     local target = st.target
     if not isElement(target) or isPedDead(target) then
         clearPedControls(ped)
+        return
+    end
+
+    if nowMs < (st.staggerUntilMs or 0) then
+        st.punchActive = false
+        setPedControlState(ped, "fire", false)
+        setPedControlState(ped, "forwards", false)
+        setPedControlState(ped, "sprint", false)
+        setPedControlState(ped, "walk", false)
+        setPedControlState(ped, "aim_weapon", false)
         return
     end
 
@@ -126,26 +136,34 @@ local function updateMeleePed(ped, st, px, py)
     local dx = tx - px
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
-    local moving = dist >= MELEE_PUNCH_DIST
-    applyPedMovementHeading(ped, st, dx, dy, moving)
+    applyPedMovementHeading(ped, st, dx, dy, true)
     setPedControlState(ped, "aim_weapon", false)
 
     if dist > MELEE_SPRINT_DIST then
+        st.punchActive = false
         setPedControlState(ped, "forwards", true)
         setPedControlState(ped, "walk", false)
         setPedControlState(ped, "sprint", true)
         setPedControlState(ped, "fire", false)
     elseif dist >= MELEE_PUNCH_DIST then
+        st.punchActive = false
         setPedControlState(ped, "forwards", true)
         setPedControlState(ped, "walk", false)
         setPedControlState(ped, "sprint", false)
         setPedControlState(ped, "fire", false)
     else
-        st.punchPhase = not st.punchPhase
         setPedControlState(ped, "forwards", false)
         setPedControlState(ped, "walk", false)
         setPedControlState(ped, "sprint", false)
-        setPedControlState(ped, "fire", st.punchPhase)
+        local cooldownMs = Data.MELEE_PUNCH_COOLDOWN_MS or 700
+        if not st.punchActive and nowMs >= (st.nextPunchAtMs or 0) then
+            st.punchActive = true
+            st.nextPunchAtMs = nowMs + cooldownMs
+            setPedControlState(ped, "fire", true)
+        else
+            st.punchActive = false
+            setPedControlState(ped, "fire", false)
+        end
     end
 end
 
@@ -245,13 +263,20 @@ local function runClientSyncTick()
             end
             table.insert(toRemove, ped)
         elseif isElementSyncer(ped) then
+            local curHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
+            if type(curHp) == "number" then
+                if type(st.lastHealth) == "number" and curHp < st.lastHealth then
+                    st.staggerUntilMs = nowMs + (Data.MELEE_STAGGER_MS or 750)
+                end
+                st.lastHealth = curHp
+            end
             local px, py, pz = getElementPosition(ped)
             if st.mode == "walk" then
                 updateWalkPed(ped, st, px, py, nowMs)
             elseif st.mode == "flee" then
                 updateFleePed(ped, st, px, py)
             elseif st.mode == "fight_melee" then
-                updateMeleePed(ped, st, px, py)
+                updateMeleePed(ped, st, px, py, nowMs)
             elseif st.mode == "fight_gun" then
                 updateGunPed(ped, st, px, py, pz, nowMs)
             else
@@ -382,6 +407,9 @@ local function handlePedSyncState(packet)
         end
     end
 
+    local keepMelee = (prev ~= nil) and (prev.mode == "fight_melee") and (mode == "fight_melee")
+    local initialHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
+
     syncedPeds[ped] = {
         ped = ped,
         mode = mode,
@@ -396,7 +424,10 @@ local function handlePedSyncState(packet)
         burstTick = burstTick,
         aimSeed = (prev and prev.aimSeed) or ((math.floor(nowMs) % 997) + 1),
         seq = packet.seq or 1,
-        punchPhase = false,
+        punchActive = keepMelee and (prev.punchActive == true) or false,
+        nextPunchAtMs = keepMelee and prev.nextPunchAtMs or 0,
+        staggerUntilMs = prev and prev.staggerUntilMs or nil,
+        lastHealth = (prev and prev.lastHealth ~= nil) and prev.lastHealth or initialHp,
     }
 end
 
@@ -405,11 +436,24 @@ local function handleClientPedDamage(attacker, weapon, _bodypart, loss)
     if not isElement(ped) or getElementType(ped) ~= "ped" or isPedDead(ped) then
         return
     end
-    if not isElement(localPlayer) or isPedDead(localPlayer) then
-        return
-    end
     local numLoss = tonumber(loss) or 0
     if numLoss <= 0 then
+        return
+    end
+
+    local nowMs = getTickCount()
+    local st = syncedPeds[ped]
+    if st then
+        st.staggerUntilMs = nowMs + (Data.MELEE_STAGGER_MS or 750)
+        if type(getElementHealth) == "function" then
+            local curHp = getElementHealth(ped)
+            if type(curHp) == "number" then
+                st.lastHealth = math.max(0, curHp - numLoss)
+            end
+        end
+    end
+
+    if not isElement(localPlayer) or isPedDead(localPlayer) then
         return
     end
 
@@ -441,7 +485,6 @@ local function handleClientPedDamage(attacker, weapon, _bodypart, loss)
         return
     end
 
-    local nowMs = getTickCount()
     local lastSent = lastDamageReportByPed[ped]
     if lastSent ~= nil and (nowMs - lastSent) < DAMAGE_REPORT_COOLDOWN_MS then
         return

@@ -1,6 +1,6 @@
 -- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals isElement getElementType getElementsByType getElementPosition getElementRotation
--- luacheck: globals getElementSyncer isPedDead createVehicle createPed destroyElement
+-- luacheck: globals getElementSyncer isPedDead createVehicle createPed destroyElement setElementHealth
 -- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getVehicleOccupants
 -- luacheck: globals addEvent addEventHandler triggerClientEvent getTickCount setTimer killTimer isTimer
 -- luacheck: globals getResourceFromName getResourceState outputDebugString
@@ -621,6 +621,7 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
         destroyElement(veh)
         return nil
     end
+    setElementHealth(ped, GtasaTrafficData.DRIVER_SPAWN_HEALTH)
 
     local vehGranted = safeReserveSlot("traffic", "vehicle", cluster.id, veh, 1)
     if not vehGranted then

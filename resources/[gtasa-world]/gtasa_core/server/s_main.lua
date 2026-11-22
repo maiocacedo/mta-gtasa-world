@@ -1,16 +1,19 @@
 -- luacheck: globals root resourceRoot exports source sourceResource os
 -- luacheck: globals isElement getElementType getElementsByType getElementPosition getElementRotation
+-- luacheck: globals getElementVelocity setElementVelocity
 -- luacheck: globals getElementInterior getElementDimension getElementHealth setElementHealth getPedArmor setPedArmor
+-- luacheck: globals getElementData setElementData getElementSyncer isPedDead killPed setPedAnimation
+-- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat
 -- luacheck: globals getElementModel getPlayerName getPlayerSerial getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons getPedWeapon getPedTotalAmmo spawnPlayer fadeCamera setCameraTarget
 -- luacheck: globals addPedClothes removePedClothes getPedClothes getPedStat setPedStat
 -- luacheck: globals getPlayerAccount getAccountName isGuestAccount aclGetGroup isObjectInACLGroup
--- luacheck: globals hasObjectPermissionTo addEvent addEventHandler removeEventHandler triggerEvent
+-- luacheck: globals hasObjectPermissionTo addEvent addEventHandler removeEventHandler triggerEvent triggerClientEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
 -- luacheck: globals addCommandHandler removeCommandHandler outputChatBox outputDebugString
 -- luacheck: globals setTime setWeather setMinuteDuration
 -- luacheck: globals get set dbConnect dbExec dbQuery dbPoll getResourceFromName getResourceState
--- luacheck: globals GtasaMath GtasaConfigSchema GtasaPoolLogic GtasaProfileLogic GtasaCommandsLogic
+-- luacheck: globals GtasaMath GtasaConfigSchema GtasaCombatLogic GtasaPoolLogic GtasaProfileLogic GtasaCommandsLogic
 -- luacheck: globals getConfig setConfig getAllConfig getSpatialClusters reserveSlot releaseSlot getPoolUsage
 -- luacheck: globals getPlayerProfile savePlayerProfile adjustPlayerMoney chargeFee getRegionAt
 
@@ -20,6 +23,9 @@ if not GtasaMath then
 end
 if not GtasaConfigSchema then
     dofile(CORE_BASE .. "shared/g_config_schema.lua")
+end
+if not GtasaCombatLogic then
+    dofile(CORE_BASE .. "shared/g_combat_logic.lua")
 end
 if not GtasaPoolLogic then
     dofile(CORE_BASE .. "server/s_pool_logic.lua")
@@ -31,10 +37,13 @@ if not GtasaCommandsLogic then
     dofile(CORE_BASE .. "server/s_commands_logic.lua")
 end
 
--- Register server custom events (allowRemote = false)
+-- Register server custom events
 addEvent("gtasa:onPoolEvictRequest", false)
 addEvent("gtasa:onPlayerProfileLoaded", false)
 addEvent("gtasa:onConfigChanged", false)
+-- Custom NPC headshot reports stay disabled: server damage events omit attacker,
+-- weapon and bodypart, while onPlayerWeaponFire cannot reliably identify peds.
+addEvent("gtasa:core:reportKnockback", true)
 
 local configStore = GtasaConfigSchema.getDefaults()
 local poolManager = GtasaPoolLogic.createManager()
@@ -42,6 +51,12 @@ local activeProfiles = {}
 local memoryProfilesByKey = {}
 local dbConn = nil
 local dbTableReady = false
+
+local function syncRagdollKnockbackElementData()
+    if type(setElementData) == "function" and isElement(resourceRoot) then
+        setElementData(resourceRoot, "gtasa:ragdollKnockback", configStore.ragdoll_knockback == true)
+    end
+end
 
 local function initSettings()
     local keys = GtasaConfigSchema.KEYS
@@ -58,6 +73,7 @@ local function initSettings()
             end
         end
     end
+    syncRagdollKnockbackElementData()
 end
 
 local MIGRATION_COLUMNS = {
@@ -539,6 +555,8 @@ function setConfig(key, value)
     set(key, tostring(parsed))
     if key == "minute_duration_ms" and type(setMinuteDuration) == "function" then
         setMinuteDuration(parsed)
+    elseif key == "ragdoll_knockback" then
+        syncRagdollKnockbackElementData()
     end
     triggerEvent("gtasa:onConfigChanged", resourceRoot, key, parsed)
     return true, nil
@@ -892,6 +910,105 @@ local function handleAnyElementDestroy()
     end
 end
 
+local function applyPedKnockback(ped, imp)
+    if not isElement(ped) or getElementType(ped) ~= "ped" or type(imp) ~= "table" then
+        return false
+    end
+    if type(setElementVelocity) == "function" then
+        setElementVelocity(ped, imp.vx, imp.vy, imp.vz)
+    end
+    if not isPedDead(ped)
+        and type(setPedAnimation) == "function"
+        and type(imp.animBlock) == "string"
+        and type(imp.animName) == "string"
+    then
+        setPedAnimation(ped, imp.animBlock, imp.animName, 1200, false, true, false, false)
+    end
+    if type(getElementSyncer) == "function" and type(triggerClientEvent) == "function" then
+        local syncer = getElementSyncer(ped)
+        if isElement(syncer) and getElementType(syncer) == "player" then
+            triggerClientEvent(
+                syncer,
+                "gtasa:core:applyKnockback",
+                resourceRoot,
+                ped,
+                imp.vx,
+                imp.vy,
+                imp.vz,
+                imp.animBlock,
+                imp.animName
+            )
+        end
+    end
+    return true
+end
+
+local function handleVerifiedPedWasted(_totalAmmo, killer, weapon, bodypart)
+    local ped = source
+    if configStore.ragdoll_knockback ~= true
+        or not isElement(ped) or getElementType(ped) ~= "ped"
+        or not isElement(killer) or getElementType(killer) ~= "player" then
+        return
+    end
+
+    local kind
+    if GtasaCombatLogic.SHOTGUN_WEAPONS[weapon] == true then
+        kind = "shotgun"
+    elseif GtasaCombatLogic.EXPLOSION_WEAPONS[weapon] == true then
+        kind = "explosion"
+    elseif bodypart == GtasaCombatLogic.HEAD_BODYPART
+        and GtasaCombatLogic.HIGH_CALIBER_WEAPONS[weapon] == true then
+        kind = "headshot_heavy"
+    end
+    if not kind then
+        return
+    end
+
+    local kx, ky = getElementPosition(killer)
+    local px, py = getElementPosition(ped)
+    local impulse = GtasaCombatLogic.computeKnockbackImpulse(kind, weapon, kx, ky, px, py, 0)
+    if impulse then
+        applyPedKnockback(ped, impulse)
+    end
+end
+
+local function handleReportKnockback()
+    -- Apply knockback only through the server-verified onPedWasted event.
+end
+local function handlePlayerDamage(attacker, weapon, bodypart, loss)
+    if not isElement(source) or getElementType(source) ~= "player" or isPedDead(source) then
+        return
+    end
+    if attacker == source or not isElement(attacker) or getElementType(attacker) ~= "player" then
+        return
+    end
+    if bodypart ~= GtasaCombatLogic.HEAD_BODYPART then
+        return
+    end
+    if not GtasaCombatLogic.isHeadshotFirearm(weapon) then
+        return
+    end
+    if configStore.friendly_fire ~= true then
+        return
+    end
+    if getElementData(source, "gtasa:godmode") == true then
+        return
+    end
+
+    local numLoss = tonumber(loss) or 0
+    if numLoss ~= numLoss or numLoss <= 0 then
+        return
+    end
+    local clampedLoss = GtasaMath.clamp(numLoss, 0, 100)
+    local currentHp = tonumber(getElementHealth(source)) or 0
+    local killNow, nextHealth = GtasaCombatLogic.computePlayerHeadshotBonus(currentHp, clampedLoss, weapon)
+    if killNow then
+        killPed(source, attacker, weapon, GtasaCombatLogic.HEAD_BODYPART)
+    elseif nextHealth < currentHp then
+        setElementHealth(source, nextHealth)
+    end
+end
+
 local autosaveTimer = setTimer(function()
     local players = getElementsByType("player")
     for i = 1, #players do
@@ -994,6 +1111,9 @@ handleCoreResourceStop = function()
         removeEventHandler("onResourceStop", resourceRoot, handleCoreResourceStop)
         removeEventHandler("onResourceStop", root, handleAnyResourceStop)
         removeEventHandler("onElementDestroy", root, handleAnyElementDestroy)
+        removeEventHandler("gtasa:core:reportKnockback", resourceRoot, handleReportKnockback)
+        removeEventHandler("onPlayerDamage", root, handlePlayerDamage)
+        removeEventHandler("onPedWasted", root, handleVerifiedPedWasted)
     end
     if removeCommandHandler then
         removeCommandHandler("gtasa", handleGtasaCommand)
@@ -1009,6 +1129,9 @@ addEventHandler("onResourceStart", resourceRoot, handleCoreResourceStart, false)
 addEventHandler("onResourceStop", resourceRoot, handleCoreResourceStop, false)
 addEventHandler("onResourceStop", root, handleAnyResourceStop)
 addEventHandler("onElementDestroy", root, handleAnyElementDestroy)
+addEventHandler("gtasa:core:reportKnockback", resourceRoot, handleReportKnockback, false)
+addEventHandler("onPlayerDamage", root, handlePlayerDamage)
+addEventHandler("onPedWasted", root, handleVerifiedPedWasted)
 
 addCommandHandler("gtasa", handleGtasaCommand, false, false)
 addCommandHandler("ajuda", handleAjudaCommand, false, false)

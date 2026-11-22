@@ -1,4 +1,4 @@
--- luacheck: globals root resourceRoot resource exports source sourceResource client eventName this os
+-- luacheck: globals root resourceRoot resource exports source sourceResource client eventName this os localPlayer
 -- luacheck: globals getRootElement getResourceRootElement getThisResource getResourceFromName getResourceName
 -- luacheck: globals getResourceState addPedClothes removePedClothes getPedClothes
 -- luacheck: globals createElement createPed createVehicle createMarker createBlip destroyElement isElement
@@ -19,7 +19,7 @@
 -- luacheck: globals addCommandHandler removeCommandHandler outputChatBox outputDebugString setTime getTime
 -- luacheck: globals setWeather getWeather setMinuteDuration getMinuteDuration get set fileExists fileOpen
 -- luacheck: globals fileGetSize fileRead fileIsEOF fileClose dbConnect dbExec dbQuery dbPoll dbFree call
--- luacheck: globals GtasaMath GtasaConfigSchema GtasaPoolLogic GtasaProfileLogic GtasaCommandsLogic
+-- luacheck: globals GtasaMath GtasaConfigSchema GtasaCombatLogic GtasaPoolLogic GtasaProfileLogic GtasaCommandsLogic
 -- luacheck: globals getConfig setConfig getAllConfig getSpatialClusters reserveSlot releaseSlot getPoolUsage
 -- luacheck: globals getPlayerProfile savePlayerProfile adjustPlayerMoney chargeFee getRegionAt
 
@@ -43,16 +43,18 @@ local CORE_DIR = "resources/[gtasa-world]/gtasa_core/"
 local function loadCoreModules()
     GtasaMath = nil
     GtasaConfigSchema = nil
+    GtasaCombatLogic = nil
     GtasaPoolLogic = nil
     GtasaProfileLogic = nil
     GtasaCommandsLogic = nil
 
     local mMath = dofile(CORE_DIR .. "shared/g_math.lua")
     local mSchema = dofile(CORE_DIR .. "shared/g_config_schema.lua")
+    local mCombat = dofile(CORE_DIR .. "shared/g_combat_logic.lua")
     local mPool = dofile(CORE_DIR .. "server/s_pool_logic.lua")
     local mProfile = dofile(CORE_DIR .. "server/s_profile_logic.lua")
     local mCommands = dofile(CORE_DIR .. "server/s_commands_logic.lua")
-    return mMath, mSchema, mPool, mProfile, mCommands
+    return mMath, mSchema, mPool, mProfile, mCommands, mCombat
 end
 
 local function loadCoreMain()
@@ -118,8 +120,8 @@ describe("gtasa_core :: g_config_schema", function()
         Schema = dofile(CORE_DIR .. "shared/g_config_schema.lua")
     end)
 
-    it("validates and parses all 10 runtime parameters with defaults and bounds", function()
-        assert_eq(#Schema.KEYS, 10)
+    it("validates and parses all 11 runtime parameters with defaults and bounds", function()
+        assert_eq(#Schema.KEYS, 11)
         local defaults = Schema.getDefaults()
         assert_eq(defaults.traffic_density, 1.0)
         assert_eq(defaults.ped_density, 1.0)
@@ -131,6 +133,7 @@ describe("gtasa_core :: g_config_schema", function()
         assert_eq(defaults.minute_duration_ms, 60000)
         assert_eq(defaults.robbery_cooldown_sec, 300)
         assert_eq(defaults.armed_ped_chance, 0.12)
+        assert_eq(defaults.ragdoll_knockback, true)
 
         local ok, val = Schema.validateAndParse("traffic_density", "0.5")
         assert_true(ok)
@@ -171,6 +174,10 @@ describe("gtasa_core :: g_config_schema", function()
         ok, val = Schema.validateAndParse("armed_ped_chance", "0.25")
         assert_true(ok)
         assert_near(val, 0.25, 1e-6)
+
+        ok, val = Schema.validateAndParse("ragdoll_knockback", "false")
+        assert_true(ok)
+        assert_eq(val, false)
     end)
 
     it("rejects unknown keys, out-of-range numbers, NaN, inf, and invalid types", function()
@@ -1526,4 +1533,518 @@ describe("gtasa_core :: s_main integration (MTA mock)", function()
         assert_true(_G.setCameraInterior(pCam, 5))
         assert_eq(_G.getCameraInterior(pCam), 5)
     end)
+
+    it("fails closed for remote NPC headshots without server-verifiable bodypart evidence", function()
+        loadCoreMain()
+
+        local shooter = mock.createPlayer("EvidenceCJ", "SER_EVIDENCE_1", { pos = { 100, 100, 10 } })
+        local ped = createPed(10, 110, 100, 10)
+        setElementSyncer(ped, shooter)
+
+        -- A current syncer and a positive client loss are not proof of a head hit.
+        local accepted = mock.triggerServerEvent(
+            shooter,
+            "gtasa:core:reportHeadshot",
+            resourceRoot,
+            ped,
+            shooter,
+            22,
+            10
+        )
+        assert_false(accepted, "a forged positive-loss report from the current syncer must be rejected")
+        assert_false(isPedDead(ped))
+        assert_eq(getElementHealth(ped), 100)
+
+        -- These server events do not expose a verified ped hit/bodypart pair to core.
+        triggerEvent("onPlayerWeaponFire", shooter, 22, 110, 100, 11.45, nil, 100, 100, 11.45)
+        setElementHealth(ped, 90)
+        triggerEvent("onPedDamage", ped, 10)
+        accepted = mock.triggerServerEvent(
+            shooter,
+            "gtasa:core:reportHeadshot",
+            resourceRoot,
+            ped,
+            shooter,
+            22,
+            10
+        )
+        assert_false(accepted, "a nearby shot and ped loss still do not prove a headshot")
+        assert_false(isPedDead(ped))
+        assert_eq(getElementHealth(ped), 90, "only the native damage remains applied")
+    end)
+
+    it("ignores client knockback reports", function()
+        loadCoreMain()
+
+        local shooter = mock.createPlayer("EvidenceCJ", "SER_EVIDENCE_1", { pos = { 100, 100, 10 } })
+        local forgedKnockback = createPed(10, 112, 100, 10)
+        setElementVelocity(forgedKnockback, 0, 0, 0)
+        mock.triggerServerEvent(shooter, "gtasa:core:reportKnockback", resourceRoot, forgedKnockback, "shotgun", 25)
+        local vx, vy, vz = getElementVelocity(forgedKnockback)
+        assert_near(vx + vy + vz, 0, 1e-6, "client-only knockback report must not move a ped")
+    end)
+
+    it("applies +50% (max 50) headshot bonus on onPlayerDamage when friendly_fire is true", function()
+        loadCoreMain()
+
+        local attacker = mock.createPlayer("AttackerP", "SER_ATT_1")
+        local victim = mock.createPlayer("VictimP", "SER_VIC_1")
+        local playerWasted = {}
+        addEventHandler("onPlayerWasted", root, function(_ammo, killer, weapon, bodypart)
+            table.insert(playerWasted, {
+                victim = source,
+                killer = killer,
+                weapon = weapon,
+                bodypart = bodypart,
+            })
+        end)
+
+        -- friendly_fire is true by default: bodypart 9 + firearm applies +50% of loss (capped at 50)
+        setElementHealth(victim, 80)
+        triggerEvent("onPlayerDamage", victim, attacker, 24, 9, 40) -- +20 extra -> 60 HP
+        assert_false(isPedDead(victim))
+        assert_near(getElementHealth(victim), 60, 1e-6)
+
+        -- Bonus is capped at 50 even for huge loss (e.g. 120 -> extra 50 -> 10 HP)
+        triggerEvent("onPlayerDamage", victim, attacker, 34, 9, 120)
+        assert_false(isPedDead(victim))
+        assert_near(getElementHealth(victim), 10, 1e-6)
+
+        -- Non-headshot bodypart does not apply bonus
+        triggerEvent("onPlayerDamage", victim, attacker, 24, 3, 40)
+        assert_near(getElementHealth(victim), 10, 1e-6)
+
+        -- Godmode protects victim from headshot bonus
+        setElementData(victim, "gtasa:godmode", true)
+        triggerEvent("onPlayerDamage", victim, attacker, 24, 9, 40)
+        assert_false(isPedDead(victim))
+        assert_near(getElementHealth(victim), 10, 1e-6)
+        setElementData(victim, "gtasa:godmode", false)
+
+        -- friendly_fire = false disables player headshot bonus
+        assert_true(setConfig("friendly_fire", false))
+        triggerEvent("onPlayerDamage", victim, attacker, 24, 9, 40)
+        assert_false(isPedDead(victim))
+        assert_near(getElementHealth(victim), 10, 1e-6)
+
+        -- Re-enable friendly_fire -> lethal headshot bonus calls killPed(victim, attacker, 24, 9)
+        assert_true(setConfig("friendly_fire", true))
+        triggerEvent("onPlayerDamage", victim, attacker, 24, 9, 30) -- extra 15 >= 10 HP -> killPed
+        assert_true(isPedDead(victim))
+        assert_eq(#playerWasted, 1)
+        assert_eq(playerWasted[1].victim, victim)
+        assert_eq(playerWasted[1].killer, attacker)
+        assert_eq(playerWasted[1].weapon, 24)
+        assert_eq(playerWasted[1].bodypart, 9)
+    end)
+
+    it("applies knockback only from server-verified ped deaths and honors the toggle", function()
+        loadCoreMain()
+
+        assert_true(getConfig("ragdoll_knockback"))
+        assert_true(getElementData(resourceRoot, "gtasa:ragdollKnockback"))
+
+        local player = mock.createPlayer("KnockCJ", "SER_KB_1", { pos = { 100, 100, 10 } })
+        local syncer = mock.createPlayer("SyncerCJ", "SER_KB_2", { pos = { 102, 100, 10 } })
+        local ped = createPed(10, 110, 100, 10) -- +X from player
+        setElementSyncer(ped, syncer)
+        -- A client knockback report is ignored.
+        mock.clearClientEvents()
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "shotgun", 25)
+        local vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx + vy + vz, 0, 1e-6)
+
+        -- onPedWasted supplies the actual killer and weapon; only this event applies the impulse.
+        killPed(ped, player, 25, 3)
+        vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx, 0.26, 1e-4)
+        assert_near(vy, 0.0, 1e-4)
+        assert_near(vz, 0.18, 1e-4)
+
+        local cEvents = mock.getClientEvents()
+        assert_eq(#cEvents, 1)
+        assert_eq(cEvents[1].target, syncer)
+        assert_eq(cEvents[1].name, "gtasa:core:applyKnockback")
+        assert_eq(cEvents[1].args[1], ped)
+        assert_near(cEvents[1].args[2], 0.26, 1e-4)
+
+        -- A repeated client report cannot add another impulse.
+        setElementVelocity(ped, 0, 0, 0)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "shotgun", 25)
+        vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx + vy + vz, 0, 1e-6, "client reports must not apply knockback")
+
+        -- A server-verified explosion kill is also attributed through onPedWasted.
+        local explosionPed = createPed(10, 110, 100, 10)
+        setElementSyncer(explosionPed, syncer)
+        killPed(explosionPed, player, 35, 3)
+        vx, vy, vz = getElementVelocity(explosionPed)
+        assert_near(vx, 0.36, 1e-4)
+        assert_near(vy, 0.0, 1e-4)
+        assert_near(vz, 0.28, 1e-4)
+
+        -- Anti-spoof: wrong weapon for shotgun/explosion rejected
+        mock.advanceTime(300)
+        setElementVelocity(ped, 0, 0, 0)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "shotgun", 22)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "explosion", 22)
+        vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx + vy + vz, 0, 1e-6, "incompatible weapon must be rejected")
+
+        -- Anti-spoof: >160m, different interior, different dimension rejected
+        local farPed = createPed(10, 270, 100, 10)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, farPed, "shotgun", 25)
+        local fx, fy, fz = getElementVelocity(farPed)
+        assert_near(fx + fy + fz, 0, 1e-6, "knockback beyond 160m must be rejected")
+
+        local intPed = createPed(10, 105, 100, 10)
+        setElementInterior(intPed, 2)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, intPed, "shotgun", 25)
+        local ix, iy, iz = getElementVelocity(intPed)
+        assert_near(ix + iy + iz, 0, 1e-6, "knockback across different interior must be rejected")
+
+        local dimPed = createPed(10, 105, 100, 10)
+        setElementDimension(dimPed, 4)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, dimPed, "shotgun", 25)
+        local dx, dy, dz = getElementVelocity(dimPed)
+        assert_near(dx + dy + dz, 0, 1e-6, "knockback across different dimension must be rejected")
+
+        -- Runover reports fail closed because MTA has no server-side ped-damage attribution event.
+        mock.advanceTime(300)
+        setElementVelocity(ped, 0, 0, 0)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "runover", 49)
+        vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx + vy + vz, 0, 1e-6, "runover without vehicle must be rejected")
+
+        local runoverPed = createPed(10, 102, 100, 10)
+        mock.advanceTime(100)
+        local car = createVehicle(411, 100, 100, 10)
+        warpPedIntoVehicle(player, car, 1) -- passenger seat
+        setElementVelocity(car, 0.5, 0, 0) -- 90 km/h
+        mock.advanceTime(100)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, runoverPed, "runover", 49)
+        vx, vy, vz = getElementVelocity(runoverPed)
+        assert_near(vx + vy + vz, 0, 1e-6, "runover from passenger seat must be rejected")
+
+        warpPedIntoVehicle(player, car, 0) -- driver seat
+        setElementVelocity(car, 0.05, 0, 0) -- 9 km/h (< 20 km/h)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, runoverPed, "runover", 49)
+        vx, vy, vz = getElementVelocity(runoverPed)
+        assert_near(vx + vy + vz, 0, 1e-6, "runover below 20 km/h must be rejected")
+
+        setElementVelocity(car, 0.5, 0, 0) -- 90 km/h
+        setElementHealth(runoverPed, 100)
+        local otherDriver = mock.createPlayer("OtherDriver", "SER_KB_3", { pos = { 90, 100, 10 } })
+        setElementSyncer(runoverPed, otherDriver)
+        setElementHealth(runoverPed, 90)
+        triggerEvent("onPedDamage", runoverPed, 10)
+        assert_near(getElementHealth(runoverPed), 90, 1e-6)
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, runoverPed, "runover", 49)
+        vx, vy, vz = getElementVelocity(runoverPed)
+        assert_near(
+            vx + vy + vz,
+            0,
+            1e-6,
+            "another player's observed hit must not authorize this driver's runover report"
+        )
+        assert_nil(ped.animation, "dead ped knockback does not start an animation")
+
+        -- A server-verified high-caliber head kill gets the heavy impulse.
+        local hsPed = createPed(10, 100, 110, 10) -- +Y from player
+        setElementSyncer(hsPed, syncer)
+        mock.clearClientEvents()
+        killPed(hsPed, player, 24, 9)
+        assert_true(isPedDead(hsPed))
+        local hvx, hvy, hvz = getElementVelocity(hsPed)
+        assert_near(hvx, 0.0, 1e-4)
+        assert_near(hvy, 0.18, 1e-4)
+        assert_near(hvz, 0.12, 1e-4)
+
+        -- Disabling ragdoll_knockback updates elementData and suppresses knockback completely
+        assert_true(setConfig("ragdoll_knockback", false))
+        assert_false(getElementData(resourceRoot, "gtasa:ragdollKnockback"))
+        mock.advanceTime(300)
+        setElementVelocity(ped, 0, 0, 0)
+        setPedAnimation(ped, false)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(player, "gtasa:core:reportKnockback", resourceRoot, ped, "shotgun", 25)
+        vx, vy, vz = getElementVelocity(ped)
+        assert_near(vx + vy + vz, 0, 1e-6, "disabled ragdoll_knockback must not apply velocity")
+        assert_nil(ped.animation, "disabled ragdoll_knockback must not apply animation")
+        assert_eq(#mock.getClientEvents(), 0, "disabled ragdoll_knockback must not trigger client event")
+
+        local hsPedOff = createPed(10, 100, 112, 10)
+        killPed(hsPedOff, player, 24, 9)
+        assert_true(isPedDead(hsPedOff))
+        local ovx, ovy, ovz = getElementVelocity(hsPedOff)
+        assert_near(ovx + ovy + ovz, 0, 1e-6, "disabled ragdoll_knockback must not apply headshot_heavy")
+    end)
+end)
+
+describe("gtasa_core :: g_combat_logic", function()
+    local Combat
+
+    beforeEach(function()
+        GtasaCombatLogic = nil
+        Combat = dofile(CORE_DIR .. "shared/g_combat_logic.lua")
+    end)
+
+    it("defines headshot constants and validates firearm weapon IDs (integer 22..38)", function()
+        assert_eq(Combat.HEAD_BODYPART, 9)
+        assert_near(Combat.HEADSHOT_MAX_DIST, 160.0, 1e-6)
+        assert_eq(Combat.HEADSHOT_THROTTLE_MS, 150)
+        assert_true(Combat.HEAVY_POLICE_SKINS[285])
+        assert_true(Combat.HEAVY_POLICE_SKINS[287])
+        assert_nil(Combat.HEAVY_POLICE_SKINS[280])
+
+        assert_true(Combat.isHeadshotFirearm(22))
+        assert_true(Combat.isHeadshotFirearm(24))
+        assert_true(Combat.isHeadshotFirearm(28))
+        assert_true(Combat.isHeadshotFirearm(31))
+        assert_true(Combat.isHeadshotFirearm(34))
+        assert_true(Combat.isHeadshotFirearm(38))
+
+        assert_false(Combat.isHeadshotFirearm(0))
+        assert_false(Combat.isHeadshotFirearm(4))
+        assert_false(Combat.isHeadshotFirearm(21))
+        assert_false(Combat.isHeadshotFirearm(39))
+        assert_false(Combat.isHeadshotFirearm(24.5))
+        assert_false(Combat.isHeadshotFirearm(nil))
+        assert_false(Combat.isHeadshotFirearm("24"))
+        assert_false(Combat.isHeadshotFirearm(0 / 0))
+        assert_false(Combat.isHeadshotFirearm(math.huge))
+    end)
+
+    it("computes headshot outcomes for civilians, regular police, and heavy police (SWAT/Army)", function()
+        -- Non-firearm returns false, unchanged health
+        local kill, nextHp = Combat.computeHeadshotOutcome(80, 20, 4, false, 10)
+        assert_false(kill)
+        assert_eq(nextHp, 80)
+
+        -- Civilians die instantly from ANY firearm (pistol 22, SMG 28)
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 10, 22, false, 10)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 8, 28, false, 10)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        -- Regular police (280): high-caliber (Deagle 24, AK 30, Sniper 34) is 1-hit kill
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 20, 24, true, 280)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 25, 30, true, 280)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        -- Regular police (280): light firearm (9mm 22) deals max(65, loss * 1.8)
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 15, 22, true, 280)
+        assert_false(kill)
+        assert_near(nextHp, 35, 1e-6)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(60, 15, 22, true, 280)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        -- Heavy police SWAT (285) / Army (287): light firearm deals max(45, loss * 1.2)
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 15, 22, true, 285)
+        assert_false(kill)
+        assert_near(nextHp, 55, 1e-6)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(40, 15, 22, true, 285)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+
+        -- Heavy police Army (287): high-caliber deals max(60, loss * 1.5)
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 25, 30, true, 287)
+        assert_false(kill)
+        assert_near(nextHp, 40, 1e-6)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(100, 50, 34, true, 287)
+        assert_false(kill)
+        assert_near(nextHp, 25, 1e-6)
+
+        kill, nextHp = Combat.computeHeadshotOutcome(50, 25, 30, true, 287)
+        assert_true(kill)
+        assert_eq(nextHp, 0)
+    end)
+
+    it("classifies knockback kinds and computes directional impulses with clamping and fallback", function()
+        assert_near(Combat.KNOCKBACK_MIN_RUNOVER_KMH, 25.0, 1e-6)
+        assert_eq(Combat.KNOCKBACK_THROTTLE_MS, 250)
+        assert_true(Combat.SHOTGUN_WEAPONS[25])
+        assert_true(Combat.SHOTGUN_WEAPONS[26])
+        assert_true(Combat.SHOTGUN_WEAPONS[27])
+        assert_true(Combat.EXPLOSION_WEAPONS[16])
+        assert_true(Combat.EXPLOSION_WEAPONS[35])
+        assert_true(Combat.EXPLOSION_WEAPONS[36])
+        assert_true(Combat.EXPLOSION_WEAPONS[37])
+        assert_true(Combat.EXPLOSION_WEAPONS[39])
+        assert_true(Combat.EXPLOSION_WEAPONS[51])
+
+        assert_eq(Combat.classifyKnockbackKind(49, true, 25.0), "runover")
+        assert_eq(Combat.classifyKnockbackKind(49, true, 80.0), "runover")
+        assert_nil(Combat.classifyKnockbackKind(49, true, 24.9))
+        assert_eq(Combat.classifyKnockbackKind(16, false, 0), "explosion")
+        assert_eq(Combat.classifyKnockbackKind(35, false, 0), "explosion")
+        assert_eq(Combat.classifyKnockbackKind(51, false, 0), "explosion")
+        assert_eq(Combat.classifyKnockbackKind(25, false, 0), "shotgun")
+        assert_eq(Combat.classifyKnockbackKind(27, false, 0), "shotgun")
+        assert_nil(Combat.classifyKnockbackKind(22, false, 0))
+        assert_nil(Combat.classifyKnockbackKind(31, false, 0))
+
+        -- Runover < 20 km/h -> nil; >= 20 km/h clamps h in [0.16, 0.45] and vz in [0.16, 0.30]
+        assert_nil(Combat.computeKnockbackImpulse("runover", 49, 0, 0, 5, 0, 19.9))
+        local impSlow = Combat.computeKnockbackImpulse("runover", 49, 0, 0, 10, 0, 20.0)
+        assert_not_nil(impSlow)
+        assert_near(impSlow.vx, 0.16, 1e-6)
+        assert_near(impSlow.vy, 0.0, 1e-6)
+        assert_near(impSlow.vz, 0.172, 1e-6)
+        assert_eq(impSlow.animBlock, "PED")
+        assert_eq(impSlow.animName, "FALL_back")
+
+        local impFast = Combat.computeKnockbackImpulse("runover", 49, 0, 0, 0, -10, 200.0)
+        assert_not_nil(impFast)
+        assert_near(impFast.vx, 0.0, 1e-6)
+        assert_near(impFast.vy, -0.45, 1e-6)
+        assert_near(impFast.vz, 0.30, 1e-6)
+
+        -- Zero-distance fallback -> unit vector (0, 1)
+        local impZero = Combat.computeKnockbackImpulse("shotgun", 25, 5, 5, 5, 5, 0)
+        assert_not_nil(impZero)
+        assert_near(impZero.vx, 0.0, 1e-6)
+        assert_near(impZero.vy, 0.26, 1e-6)
+        assert_near(impZero.vz, 0.18, 1e-6)
+        assert_eq(impZero.animBlock, "PED")
+        assert_eq(impZero.animName, "KO_shot_front")
+
+        local impExp = Combat.computeKnockbackImpulse("explosion", 35, 0, 0, 3, 4, 0)
+        assert_not_nil(impExp)
+        assert_near(impExp.vx, 0.6 * 0.36, 1e-6)
+        assert_near(impExp.vy, 0.8 * 0.36, 1e-6)
+        assert_near(impExp.vz, 0.28, 1e-6)
+        assert_eq(impExp.animBlock, "PED")
+        assert_eq(impExp.animName, "KO_shot_front")
+
+        -- headshot_heavy requires HIGH_CALIBER_WEAPONS
+        assert_nil(Combat.computeKnockbackImpulse("headshot_heavy", 22, 0, 0, 10, 0, 0))
+        local impHs = Combat.computeKnockbackImpulse("headshot_heavy", 24, 0, 0, 10, 0, 0)
+        assert_not_nil(impHs)
+        assert_near(impHs.vx, 0.18, 1e-6)
+        assert_near(impHs.vy, 0.0, 1e-6)
+        assert_near(impHs.vz, 0.12, 1e-6)
+        assert_eq(impHs.animBlock, "PED")
+        assert_eq(impHs.animName, "KO_shot_face")
+
+        assert_nil(Combat.computeKnockbackImpulse("unknown", 25, 0, 0, 10, 0, 0))
+    end)
+end)
+
+describe("gtasa_core :: c_headshot client", function()
+    beforeEach(function()
+        mock.reset()
+        mock.installGlobals()
+        GtasaCombatLogic = nil
+        _G.localPlayer = mock.createPlayer("LocalCJ", "SER_LOCAL_HS")
+        dofile(CORE_DIR .. "shared/g_combat_logic.lua")
+    end)
+
+    it("does not report NPC headshots without server-verifiable damage evidence", function()
+        local sent = {}
+        _G.triggerServerEvent = function(evtName, srcElem, ...)
+            table.insert(sent, { name = evtName, source = srcElem, args = { ... } })
+            return true
+        end
+
+        dofile(CORE_DIR .. "client/c_headshot.lua")
+
+        local otherPlayer = mock.createPlayer("OtherP", "SER_OTHER_HS")
+        local ped = createPed(10, 10, 10, 5)
+        setElementSyncer(ped, localPlayer)
+        triggerEvent("onClientPedDamage", ped, localPlayer, 22, 9, 18)
+        triggerEvent("onClientPedDamage", ped, otherPlayer, 22, 9, 18)
+        assert_eq(#sent, 0, "client damage details cannot prove a server-side headshot")
+
+        triggerEvent("onClientResourceStop", resourceRoot)
+        triggerEvent("onClientPedDamage", ped, localPlayer, 24, 9, 35)
+        assert_eq(#sent, 0)
+    end)
+
+    it("never reports client-authored knockback and applies server knockback to the syncer",
+        function()
+            local sent = {}
+            _G.triggerServerEvent = function(evtName, srcElem, ...)
+                table.insert(sent, {
+                    name = evtName,
+                    source = srcElem,
+                    args = { ... },
+                })
+                return true
+            end
+
+            setElementData(resourceRoot, "gtasa:ragdollKnockback", true)
+            dofile(CORE_DIR .. "client/c_headshot.lua")
+
+            local ped1 = createPed(10, 10, 10, 5)
+            local ped2 = createPed(12, 12, 10, 5)
+            local otherPlayer = mock.createPlayer("OtherDriver", "SER_OTHER_KB")
+            local car = createVehicle(411, 8, 10, 5)
+            warpPedIntoVehicle(localPlayer, car, 0)
+
+            -- Damage callbacks are client-only and never authorize server knockback.
+            triggerEvent("onClientPedDamage", ped1, localPlayer, 25, 3, 30)
+            assert_eq(#sent, 0)
+
+            -- Immediate duplicate within 250ms throttled
+            triggerEvent("onClientPedDamage", ped1, localPlayer, 25, 3, 30)
+            assert_eq(#sent, 0)
+
+            -- Runover reports are not sent because the server cannot verify attribution.
+            setElementVelocity(car, 0.1, 0, 0) -- 18 km/h
+            triggerEvent("onClientPedDamage", ped2, car, 49, 3, 15)
+            assert_eq(#sent, 0)
+
+            -- A fast vehicle does not change the fail-closed behavior.
+            setElementVelocity(car, 0.2, 0, 0) -- 36 km/h
+            triggerEvent("onClientPedDamage", ped2, car, 49, 3, 25)
+            assert_eq(#sent, 0)
+
+            -- Vehicle driven by another player ignored
+            local otherCar = createVehicle(411, 8, 12, 5)
+            warpPedIntoVehicle(otherPlayer, otherCar, 0)
+            setElementVelocity(otherCar, 0.4, 0, 0)
+            mock.advanceTime(300)
+            triggerEvent("onClientPedDamage", ped2, otherCar, 49, 3, 25)
+            assert_eq(#sent, 0)
+
+            -- Disabled via gtasa:ragdollKnockback == false -> ignores shotgun knockback
+            setElementData(resourceRoot, "gtasa:ragdollKnockback", false)
+            mock.advanceTime(300)
+            triggerEvent("onClientPedDamage", ped1, localPlayer, 25, 3, 30)
+            triggerEvent("onClientPedDamage", ped2, car, 49, 3, 25)
+            assert_eq(#sent, 0, "client damage must not send reportKnockback")
+
+            -- applyKnockback listener applies velocity + animation when localPlayer is syncer
+            setElementSyncer(ped1, localPlayer)
+            triggerEvent("gtasa:core:applyKnockback", resourceRoot, ped1, 0.25, 0.0, 0.18, "PED", "KO_shot_front")
+            local vx, vy, vz = getElementVelocity(ped1)
+            assert_near(vx, 0.25, 1e-4)
+            assert_near(vy, 0.0, 1e-4)
+            assert_near(vz, 0.18, 1e-4)
+            assert_not_nil(ped1.animation)
+            assert_eq(ped1.animation.block, "PED")
+            assert_eq(ped1.animation.anim, "KO_shot_front")
+
+            -- Non-syncer ignores applyKnockback
+            setElementSyncer(ped2, otherPlayer)
+            setElementVelocity(ped2, 0, 0, 0)
+            triggerEvent("gtasa:core:applyKnockback", resourceRoot, ped2, 0.30, 0.10, 0.20, "PED", "FALL_back")
+            local vx2, vy2, vz2 = getElementVelocity(ped2)
+            assert_near(vx2 + vy2 + vz2, 0, 1e-6)
+
+            triggerEvent("onClientResourceStop", resourceRoot)
+        end
+    )
 end)

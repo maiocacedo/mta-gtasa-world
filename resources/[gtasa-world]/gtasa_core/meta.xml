@@ -6,11 +6,14 @@
 
     <script src="shared/g_math.lua" type="shared" cache="false" />
     <script src="shared/g_config_schema.lua" type="shared" cache="false" />
+    <script src="shared/g_combat_logic.lua" type="shared" cache="false" />
 
     <script src="server/s_pool_logic.lua" type="server" />
     <script src="server/s_profile_logic.lua" type="server" />
     <script src="server/s_commands_logic.lua" type="server" />
     <script src="server/s_main.lua" type="server" />
+
+    <script src="client/c_headshot.lua" type="client" cache="false" />
 
     <settings>
         <setting name="*traffic_density" value="1.0" />
@@ -23,6 +26,7 @@
         <setting name="*minute_duration_ms" value="60000" />
         <setting name="*robbery_cooldown_sec" value="300" />
         <setting name="*armed_ped_chance" value="0.12" />
+        <setting name="*ragdoll_knockback" value="true" />
     </settings>
 
     <export function="getConfig" type="server" http="false" />

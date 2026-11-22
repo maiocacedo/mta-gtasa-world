@@ -11,7 +11,7 @@
 -- luacheck: globals setVehiclePaintjob setVehiclePlateText getVehicleOverrideLights setVehicleOverrideLights
 -- luacheck: globals getVehicleEngineState setVehicleEngineState isVehicleLocked setVehicleLocked
 -- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getPedOccupiedVehicleSeat
--- luacheck: globals isPedInVehicle isPedDead cancelEvent
+-- luacheck: globals isPedInVehicle isPedDead setPedAnimation cancelEvent
 -- luacheck: globals getVehicleOccupants getPedStat setPedStat
 -- luacheck: globals getPlayerName getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons addPedClothes removePedClothes getClothesByTypeIndex
@@ -249,7 +249,11 @@ local function applyWorldGravity(g)
     triggerClientEvent(root, "gtasa:fr:syncGravity", resourceRoot, g)
 end
 
-local function releaseGroundFreeze(player)
+local function isFiniteNumber(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function releaseGroundFreeze(player, resolvedGroundZ)
     local entry = pendingGroundFreeze[player]
     if not entry then
         return
@@ -260,11 +264,51 @@ local function releaseGroundFreeze(player)
             killTimer(entry.timer)
         end
     end
-    if isElement(entry.element) and type(setElementFrozen) == "function" then
-        setElementFrozen(entry.element, false)
+
+    local validGroundZ = nil
+    local numGroundZ = tonumber(resolvedGroundZ)
+    if numGroundZ ~= nil and isFiniteNumber(numGroundZ) and type(entry.targetZ) == "number" then
+        if numGroundZ >= (entry.targetZ - 35.0) and numGroundZ <= (entry.targetZ + 15.0) then
+            validGroundZ = numGroundZ
+        end
     end
-    if isElement(player) and entry.element ~= player and type(setElementFrozen) == "function" then
+
+    local el = entry.element
+    if isElement(el) and type(setElementFrozen) == "function" then
+        setElementFrozen(el, false)
+    end
+    if isElement(player) and el ~= player and type(setElementFrozen) == "function" then
         setElementFrozen(player, false)
+    end
+
+    if el == player and isElement(player) and not (type(isPedDead) == "function" and isPedDead(player)) then
+        local px, py, pz = getElementPosition(player)
+        local safeX = entry.x or px or 0
+        local safeY = entry.y or py or 0
+        local safeZ
+        if validGroundZ ~= nil then
+            safeZ = validGroundZ + 1.05
+        elseif type(pz) == "number" then
+            safeZ = pz + 0.15
+        else
+            safeZ = (entry.targetZ or 0) + 1.05
+        end
+        setElementPosition(player, safeX, safeY, safeZ)
+        if type(setElementVelocity) == "function" then
+            setElementVelocity(player, 0, 0, 0.02)
+        end
+        if type(setPedAnimation) == "function" then
+            setPedAnimation(player, false)
+        end
+    elseif isElement(el) and el ~= player and validGroundZ ~= nil then
+        local vx, vy = getElementPosition(el)
+        setElementPosition(el, entry.x or vx or 0, entry.y or vy or 0, validGroundZ + 1.1)
+        if type(setElementVelocity) == "function" then
+            setElementVelocity(el, 0, 0, 0)
+        end
+        if type(setElementAngularVelocity) == "function" then
+            setElementAngularVelocity(el, 0, 0, 0)
+        end
     end
 end
 
@@ -318,14 +362,18 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
         if isElement(veh) then
             removePedFromVehicle(player)
         end
+        local footZ = (targetInt == 0) and (z + 1.0) or (z + 0.5)
         setElementInterior(player, targetInt)
         setElementDimension(player, targetDim)
-        setElementPosition(player, x, y, z)
+        setElementPosition(player, x, y, footZ)
         if tonumber(rotZ) ~= nil then
             setElementRotation(player, 0, 0, tonumber(rotZ))
         end
         if type(setElementVelocity) == "function" then
             setElementVelocity(player, 0, 0, 0)
+        end
+        if type(setPedAnimation) == "function" then
+            setPedAnimation(player, false)
         end
         if type(setCameraInterior) == "function" then
             setCameraInterior(player, targetInt)
@@ -335,12 +383,13 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
         end
     end
 
-    if targetInt == 0 and (awaitGroundHint == true or jumpDist2D > 250.0) then
+    if targetInt == 0 and (awaitGroundHint == true or (movedVeh ~= nil and jumpDist2D > 250.0)) then
         local freezeTarget = movedVeh or player
         if type(setElementFrozen) == "function" and isElement(freezeTarget) then
             setElementFrozen(freezeTarget, true)
             nextGroundToken = nextGroundToken + 1
             local token = nextGroundToken
+            local targetGroundZ = tonumber(deckZHint) or z
             local safetyTimer = nil
             if type(setTimer) == "function" then
                 safetyTimer = setTimer(function(p, expectedToken)
@@ -354,6 +403,9 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
                 token = token,
                 element = freezeTarget,
                 timer = safetyTimer,
+                x = x,
+                y = y,
+                targetZ = targetGroundZ,
             }
             triggerClientEvent(
                 player,
@@ -362,7 +414,7 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
                 token,
                 x,
                 y,
-                tonumber(deckZHint) or z
+                targetGroundZ
             )
         end
     end
@@ -961,14 +1013,14 @@ local function handleTeleportPlayer(targetName)
     notify(player, "Teleportado ate " .. tostring(targetName) .. "!")
 end
 
-local function handleGroundReady(token)
+local function handleGroundReady(token, groundZ)
     local player = validateClient("groundReady")
     if not player then
         return
     end
     local entry = pendingGroundFreeze[player]
     if entry and entry.token == tonumber(token) then
-        releaseGroundFreeze(player)
+        releaseGroundFreeze(player, groundZ)
     end
 end
 

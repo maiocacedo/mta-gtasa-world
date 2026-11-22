@@ -6,12 +6,43 @@ local M = GtasaPoliceData
 M.MIN_WANTED = 0
 M.MAX_WANTED = 6
 
-M.SPAWN_MIN_RADIUS = 80
-M.SPAWN_MAX_RADIUS = 160
-M.DESPAWN_RADIUS = 190
-M.CLUSTER_RADIUS = 200
+M.SPAWN_MIN_RADIUS = 160
+M.SPAWN_MAX_RADIUS = 270
+M.DESPAWN_RADIUS = 320
+M.CLUSTER_RADIUS = 300
 M.MIN_SPAWN_SEPARATION = 14
 M.POLICE_PRIORITY = 10
+
+-- Reinforcement cooldown, LOS pause, organic 0* patrols & Search Zone escape
+M.REINFORCEMENT_COOLDOWN_MS = 8000
+M.SPAWN_LOS_PAUSE_MS = 4000
+M.PATROL_MAX_PER_REGION = 5
+M.PATROL_SPAWN_MIN_RADIUS = 120
+M.PATROL_SPAWN_MAX_RADIUS = 240
+M.PATROL_DESPAWN_RADIUS = 500
+M.CLEAR_DESPAWN_DIST = 120.0
+M.EVADE_NEAR_COP_DIST = 120.0
+M.PATROL_SPEED_KMH = 42.0
+M.MELEE_STAGGER_MS = 700
+M.MELEE_COOLDOWN_MS = 650
+
+M.SEARCH_RADIUS_BY_STARS = {
+    [1] = 160,
+    [2] = 210,
+    [3] = 260,
+    [4] = 320,
+    [5] = 380,
+    [6] = 450,
+}
+
+M.EVADE_TIME_MS_BY_STARS = {
+    [1] = 18000,
+    [2] = 25000,
+    [3] = 35000,
+    [4] = 45000,
+    [5] = 55000,
+    [6] = 65000,
+}
 
 -- Dismount & Reboard constants
 M.DISMOUNT_DIST = 22.0
@@ -57,7 +88,7 @@ M.PUBLIC_SHOT_THROTTLE_MS = 1000
 M.INTERCEPT_REFRESH_MS = 2000
 M.INTERCEPT_MAX_STEPS = 16
 M.SERVER_TICK_MS = 500
-M.SYNC_TICK_MS = 120
+M.SYNC_TICK_MS = 200
 M.CORPSE_CLEANUP_MS = 10000
 M.WRECK_CLEANUP_MS = 10000
 M.MAX_LOS_DISTANCE = 120.0
@@ -169,7 +200,7 @@ M.ESCALATION = {
         decayMs = 75000,
     },
     [3] = {
-        maxVehicles = 4,
+        maxVehicles = 8,
         pedsPerVeh = 2,
         force = "regional",
         intercept = true,
@@ -485,6 +516,30 @@ end
 
 function M.getMaxSimultaneousShooters(stars)
     return math.min(6, math.max(2, (tonumber(stars) or 1) + 1))
+end
+
+function M.getSearchRadius(stars)
+    local s = math.floor(tonumber(stars) or 1)
+    if not isFinite(s) or s < 1 then
+        s = 1
+    elseif s > M.MAX_WANTED then
+        s = M.MAX_WANTED
+    end
+    return M.SEARCH_RADIUS_BY_STARS[s] or 160
+end
+
+function M.getEvadeTimeMs(stars, vehicleSwapped)
+    local s = math.floor(tonumber(stars) or 1)
+    if not isFinite(s) or s < 1 then
+        s = 1
+    elseif s > M.MAX_WANTED then
+        s = M.MAX_WANTED
+    end
+    local baseMs = M.EVADE_TIME_MS_BY_STARS[s] or 18000
+    if vehicleSwapped == true then
+        return math.floor(baseMs * 0.5)
+    end
+    return baseMs
 end
 
 function M.computeRhinoTurretAngles(vx, vy, vz, rx, ry, rz, tx, ty, tz, curYawRad, _curPitchRad, maxStepDeg)

@@ -3,6 +3,7 @@
 -- luacheck: globals root resourceRoot resource exports source client localPlayer
 -- luacheck: globals createPed createVehicle destroyElement isElement getElementType getElementsByType
 -- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
+-- luacheck: globals getElementHealth setElementHealth
 -- luacheck: globals getElementVelocity setElementVelocity getElementSyncer setElementSyncer
 -- luacheck: globals isPedDead killPed warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle
 -- luacheck: globals getTrafficLightState setTrafficLightState
@@ -342,6 +343,9 @@ describe("gtasa_traffic :: g_traffic_data", function()
         assert_eq(Data.MAX_TRAFFIC_PER_CLUSTER, 35)
         assert_eq(Data.ANGRY_TIMEOUT_MS, 30000)
         assert_eq(Data.ANGRY_MAX_DIST, 45)
+        assert_eq(Data.DRIVER_SPAWN_HEALTH, 70)
+        assert_eq(Data.MELEE_STAGGER_MS, 750)
+        assert_eq(Data.MELEE_PUNCH_COOLDOWN_MS, 700)
 
         local regions = { "LS", "SF", "LV", "COUNTRYSIDE" }
         for i = 1, #regions do
@@ -1435,6 +1439,19 @@ describe("gtasa_traffic :: server s_main", function()
         mock.advanceTime(1000)
         assert_false(isElement(veh), "abandoned preserved vehicle >190m away must be cleaned up")
     end)
+
+    it("spawns traffic driver peds with 70 HP", function()
+        installCoreAndNavMocks({ traffic_density = 1.0, nodeCount = 4, ringRadius = 120 })
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        local peds = getElementsByType("ped")
+        assert_true(#peds >= 1)
+        for i = 1, #peds do
+            assert_eq(getElementHealth(peds[i]), 70)
+        end
+    end)
 end)
 
 -- ============================================================================
@@ -1746,6 +1763,79 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         assert_eq(revDec.mode, "reverse")
         assert_true(revDec.startReverse)
         assert_true(math.abs(revDec.reverseSteer) > 0.5)
+    end)
+
+    it("staggers ex-driver fight_melee for 750ms on hit and enforces 700ms punch cooldown without rot snap", function()
+        local ped = createPed(7, 0, 0, 10, 0)
+        setElementHealth(ped, 70)
+        local target = mock.createPlayer("Victim", "SER_V", { pos = { 0, 1.0, 10 } })
+        syncerMap[ped] = true
+
+        local setElemRotCalls = 0
+        local origSetElemRot = _G.setElementRotation
+        _G.setElementRotation = function(el, rx, ry, rz)
+            if el == ped then
+                setElemRotCalls = setElemRotCalls + 1
+            end
+            return origSetElemRot(el, rx, ry, rz)
+        end
+
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            mode = "fight_melee",
+            target = target,
+            waypoints = {},
+        })
+
+        -- Tick 1 (t=100): immediate first punch + single initial rotation
+        mock.advanceTime(100)
+        assert_true(controls[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Ticks at t=200..700 (all < 800): fire false, no setElementRotation snap
+        for _ = 1, 6 do
+            mock.advanceTime(100)
+            assert_false(controls[ped].fire)
+            assert_eq(setElemRotCalls, 1)
+        end
+
+        -- Tick at t=800 (>= 100+700): second punch fires without rotation snap
+        mock.advanceTime(100)
+        assert_true(controls[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Hit at t=800 triggers 750ms stagger (until t=1550)
+        setElementPosition(target, 0, 6.0, 10)
+        triggerEvent("onClientPedDamage", ped, target, 0, 3, 15)
+
+        -- Ticks at t=900..1500 (all < 1550): staggered -> fire/forwards/sprint false, no rotation snap
+        for _ = 1, 7 do
+            mock.advanceTime(100)
+            assert_false(controls[ped].fire)
+            assert_false(controls[ped].forwards)
+            assert_false(controls[ped].sprint)
+            assert_eq(setElemRotCalls, 1)
+        end
+
+        -- At t=1600 (>= 1550 and >= 800+700): resumes punching
+        setElementPosition(target, 0, 1.0, 10)
+        mock.advanceTime(100)
+        assert_true(controls[ped].fire)
+        assert_eq(setElemRotCalls, 1)
+
+        -- Fallback health drop without onClientPedDamage triggers 750ms stagger (at t=1700 -> until t=2450)
+        setElementPosition(target, 0, 6.0, 10)
+        setElementHealth(ped, 45)
+        for _ = 1, 8 do
+            mock.advanceTime(100) -- t=1700..2400 (< 2450)
+            assert_false(controls[ped].fire)
+            assert_false(controls[ped].forwards)
+        end
+
+        -- At t=2500 (>= 2450): resumes combat
+        setElementPosition(target, 0, 1.0, 10)
+        mock.advanceTime(100)
+        assert_true(controls[ped].fire)
     end)
 end)
 

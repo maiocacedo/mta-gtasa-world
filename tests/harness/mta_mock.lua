@@ -245,6 +245,7 @@ local function initState()
         minuteDuration = 60000,
         gravity = 0.008,
         gameSpeed = 1.0,
+        blurLevel = 36,
         openGarages = {},
         settings = {},
         virtualFiles = {},
@@ -1310,6 +1311,23 @@ end
 
 function api.getGameSpeed()
     return state.gameSpeed
+end
+
+function api.setBlurLevel(level)
+    local num = tonumber(level)
+    if not num then
+        return false
+    end
+    local v = math.floor(num)
+    if v < 0 or v > 255 then
+        return false
+    end
+    state.blurLevel = v
+    return true
+end
+
+function api.getBlurLevel()
+    return state.blurLevel
 end
 
 -- Players, Money, Wanted, Weapons

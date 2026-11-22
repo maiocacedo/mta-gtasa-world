@@ -43,7 +43,7 @@ Todos os subcomandos `/gtasa` exigem que o jogador esteja autenticado em uma con
 | Subcomando | Sintaxe | Descrição | Exemplo |
 | --- | --- | --- | --- |
 | `status` | `/gtasa status` | Exibe clusters espaciais ativos, uso de pools (`Vehicles: X/70`, `Peds: Y/100`) por categoria (`traffic`, `peds`, `police`) e origem do grafo de navegação (`file` ou `fallback`) | `/gtasa status` |
-| `get` | `/gtasa get [param]` | Consulta o valor atual de um parâmetro específico ou lista todos os 10 parâmetros com suas faixas permitidas | `/gtasa get traffic_density` |
+| `get` | `/gtasa get [param]` | Consulta o valor atual de um parâmetro específico ou lista todos os 11 parâmetros com suas faixas permitidas | `/gtasa get traffic_density` |
 | `set` | `/gtasa set <param> <valor>` | Altera um parâmetro em tempo real, valida tipo/faixa e emite `gtasa:onConfigChanged` para todos os resources | `/gtasa set traffic_density 0.5` |
 | `wanted` | `/gtasa wanted <jogador> <0-6>` | Ajusta manualmente o nível de procurado (estrelas) de um jogador (`0` limpa, `1` a `6` ativa polícia) | `/gtasa wanted Bob 4` |
 | `weather` | `/gtasa weather <0-255>` | Altera imediatamente o ID do clima do mundo | `/gtasa weather 8` |
@@ -51,7 +51,7 @@ Todos os subcomandos `/gtasa` exigem que o jogador esteja autenticado em uma con
 | `givemoney` | `/gtasa givemoney <jogador> <valor>` | Ajusta o saldo em dinheiro de um jogador (aceita valores positivos ou negativos dentro do saldo) | `/gtasa givemoney Alice 5000` |
 | `saveall` | `/gtasa saveall` | Força o salvamento imediato no banco SQLite de todos os jogadores conectados | `/gtasa saveall` |
 
-### 2.2 Parâmetros Configuráveis ao Vivo (10 parâmetros)
+### 2.2 Parâmetros Configuráveis ao Vivo (11 parâmetros)
 
 Cada alteração feita via `/gtasa set <param> <valor>` é validada pelo schema de `gtasa_core` e propagada em tempo real pelo evento `gtasa:onConfigChanged(key, newValue)`:
 
@@ -67,19 +67,22 @@ Cada alteração feita via `/gtasa set <param> <valor>` é validada pelo schema 
 | `enable_army_rhino` | `boolean` | `true` / `false` | `true` | Permite incluir tanques Rhino (modelo `432`) na força do Exército ao atingir `6★` de procurado |
 | `minute_duration_ms` | `number` | `1000` – `60000` | `60000` | Duração de 1 minuto de jogo em milissegundos (ex.: `60000` = 1 min real; `2000` = ciclo dia/noite acelerado) |
 | `robbery_cooldown_sec` | `number` | `30` – `1800` | `300` | Tempo de espera em segundos após um assalto antes que a mesma loja possa ser assaltada novamente |
+| `ragdoll_knockback` | `boolean` | `true` / `false` | `true` | Liga/desliga o impulso físico em mortes de NPCs que o servidor confirma como causadas por shotgun, explosão ou headshot de alto calibre (também alternável no ModMenu) |
 
 ---
 
 ## 3. Comandos e Mecânicas de Jogador (Coop)
 
+> Para a tabela completa de atalhos de **Teclado/Mouse e Controle Xbox (`LB+RB`, Mapa, Drive-By, 1ª Pessoa, Lojas e Superman)**, consulte [`docs/KEYBINDINGS.md`](KEYBINDINGS.md).
+
 ### 3.1 Comandos do Jogador
 
 | Comando / Tecla | Sintaxe | Onde usar | Descrição |
 | --- | --- | --- | --- |
-| `F1` ou `/menu` | `F1` / `/menu` | Qualquer lugar | Abre o **ModMenu Sandbox (`gtasa_freeroam`)**: Veículos & Oficina (Cores RGB, Rodas, Nitro/Hidráulica, Paintjobs, Placa, Farol/Motor/Trancar), Jogador (311 Skins com filtro + Roupas CJ + 20 Stats & Presets), Teleporte (inclui 3 Parques Stunt), Mundo & Polícia e Caos (Superman, 1ª Pessoa, Gravidade) |
+| `F1` ou `/menu` | `F1` / `/menu` | Qualquer lugar | Abre o **ModMenu Sandbox (`gtasa_freeroam`)**: Veículos & Oficina (Cores RGB, Rodas, Nitro/Hidráulica, Paintjobs, Placa, Farol/Motor/Trancar), Jogador (311 Skins com filtro + Roupas CJ + 20 Stats & Presets), Teleporte (inclui 3 Parques Stunt), Mundo & Polícia e Caos (Superman, 1ª Pessoa, Física Knockback, Gravidade) |
 | `LB + RB` (ou `L3 + R3` / `F2`) | Controle / `F2` | Qualquer lugar | Abre o **ModMenu Sandbox para Controle** (7 abas incluindo **Oficina** e **Stats**; D-Pad/Analógico navega, `LB/RB` troca de aba, `A` confirma, `B` fecha) |
 | `M` (ou `LB + Back` / `/mapa`) | `M` / `/mapa` | Qualquer lugar | Abre o **Mapa de Localização + GPS** com 53 POIs (8 categorias filtráveis) e jogadores ao vivo. **Não teleporta ao clicar**; clique esquerdo ou `A` no controle marca um **Waypoint GPS** (bandeira quadriculada, removida ao chegar a `< 20m`) mantendo o veículo controlável (`F11` abre o radar nativo do MTA) |
-| `F3` ou `/fp` | `F3` / `/fp` | A pé ou em veículo | Alterna a **Câmera em Primeira Pessoa** (mouse ou analógico direito no controle; suspende automaticamente ao mirar, no Drive-By, no Mapa ou no Superman) |
+| `F3` ou `/fp` | `F3` / `/fp` | A pé ou em veículo | Alterna a câmera próxima personalizada. Ao mirar ou atirar a pé, mantém a primeira pessoa ativa; armas com mira óptica usam a câmera nativa da luneta. No Drive-By, usa a câmera nativa de para-choque (modo 0). Em veículos sem Drive-By, mantém FOV dinâmico (`72° → 100°`) e motion blur por velocidade. |
 | `X` (teclado) / `Botão Direito` / `LB` (toque curto no controle) | Teclado / Mouse / Controle | Dentro de veículo | Ativa/desativa o **Drive-By** (motorista e passageiros). Troque de arma com `Q`/`E`, `Scroll` do mouse (sem alterar a rádio) ou `D-Pad Esq/Dir`. *Nota:* a tecla `X` é do **teclado** (não o botão `X`/`joy3` do controle Xbox; no controle, use toque curto em `LB`/`joy5`) |
 | `/superman` (ou botão no `F1`/`LB+RB`) | `/superman` | Exterior (`int 0`), a pé | Ativa/desativa o **Modo Voar Superman** (pouso suave sem afetar a gravidade dos NPCs no coop; opção de duplo-pulo no ar desligada por padrão no menu) |
 | `/salvar` | `/salvar` | Dentro de uma Safehouse | Salva manualmente posição, dinheiro, armas, vida, colete, skin, roupas do CJ e os 20 stats no banco SQLite (`gtasa_core`) |
@@ -98,9 +101,15 @@ Cada alteração feita via `/gtasa set <param> <valor>` é validada pelo schema 
   - Ao entrar como passageiro em um veículo onde outro ocupante já está procurado, você recebe imediatamente o maior nível de estrelas do veículo (`Cúmplice`).
   - Se qualquer ocupante (motorista ou passageiro em drive-by) cometer um crime de dentro do carro, todos os ocupantes compartilham o novo nível de procurado.
   - Passar juntos pelo Pay 'n' Spray limpa as estrelas de todos os ocupantes; ao desembarcar, cada jogador passa a ter ciclo independente de escalada e fuga.
-- **Polícia Agressiva & Wasted (sem Busted):**
-  - A mecânica de prisão automática (`Busted`) foi removida para priorizar tiroteio e perseguição caótica: policiais desembarcam da viatura a `<= 22m` (ou quando o veículo está tombado/roubado), executam manobras PIT, fazem **drive-by** a partir de `3★` e disparam o canhão do **Rhino** em `6★`.
+- **Polícia Agressiva, Patrulhas `0★`, Fuga por Zona de Busca & Wasted (sem Busted):**
+  - **Patrulhas orgânicas (`0★`):** até 5 viaturas regionais (LSPD/SFPD/LVPD/Ranger) circulam sem sirene; patrulhas próximas entram na perseguição após um crime. As viaturas vazias ficam disponíveis enquanto houver jogador a até `500m` e somem quando todos se afastam.
+  - **Reforços & Fuga Real:** reforços nascem em raio ampliado (`160m–270m`, despawn `320m`) com cooldown de `8s` e **pausam o spawn** quando você corta a visão por `>= 4s`. Ao perder a linha de visão, a polícia converge para o seu **Último Local Avistado (LKP)**: o timer de despiste só avança quando você sai da **Zona de Busca** (que escala com as estrelas: **`160m` em `1★` até `450m` em `6★`**) e fica a `>= 120m` de qualquer policial vivo. Ao concluir o despiste (`18s–65s`, metade do tempo se trocar para outro veículo fora da vista!), **todas as estrelas zeram de uma vez** e os reforços somem ao se afastar (`> 120m`).
+  - A mecânica de prisão automática (`Busted`) foi removida: policiais desembarcam da viatura a `<= 22m` (ou quando o veículo está tombado/roubado), executam manobras PIT, fazem **drive-by** a partir de `3★` e disparam o canhão do **Rhino** em `6★`.
   - **Wasted:** ao morrer, você paga taxa hospitalar de **`$100`** (limitada ao saldo disponível, nunca deixando saldo negativo), perde as armas (salvo se `keep_weapons_on_wasted` estiver `true`) e respawna no hospital mais próximo.
+- **Combate (Headshots, Stagger Melee & Física Knockback):**
+  - **Headshots:** o cliente que sincroniza o ped (ou sua viatura) reporta o `bodypart 9`; o servidor só aceita do syncer atual e valida arma, distância, interior e dimensão antes de aplicar o dano/abate de NPC. O MTA não oferece ao servidor a parte do corpo em dano não letal a ped, então essa confirmação depende do syncer.
+  - **Briga corpo-a-corpo (Melee):** civis nascem com vida realista (`65 HP` civil / `70 HP` motorista / `80 HP` armado), sofrem **stagger real (`700–750ms`)** ao levar golpe e atacam com cadência humana (`650–700ms`).
+  - **Física Knockback (`ragdoll_knockback`, padrão ligado):** aplica impulso às mortes de NPCs que `onPedWasted` confirma como shotgun, explosão ou headshot de alto calibre. O servidor não aplica dano de headshot nem knockback não letal a partir de relatos do cliente, pois MTA não fornece atribuição server-side para dano não letal a ped; atropelamentos também não geram knockback personalizado.
 - **NPCs Bravos, Atropelamentos & Pedestres Armados:**
   - Agressões corpo-a-corpo e atropelamentos (`>= 20 km/h` ou dano `>= 10`) são reportados ao servidor: atropelar gera `1★` (`ped_assault`) e coloca civis num raio de `25m` em fuga.
   - Pedestres gerados com temperamento `"angry"` (padrão `35%`, ajustável via `angry_ped_chance`) têm alta chance (`80%`) de revidar no braço ao sofrerem soco/agressão.
