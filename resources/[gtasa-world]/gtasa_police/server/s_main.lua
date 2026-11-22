@@ -259,23 +259,37 @@ local function sendPedSyncState(unit, ped, fallbackPlayer)
     if not unit or not isElement(ped) or isPedDead(ped) then
         return false
     end
-    local syncer = getElementSyncer(ped)
-    if not isElement(syncer) or getElementType(syncer) ~= "player" then
-        local occVeh = getPedOccupiedVehicle(ped)
-        if isElement(occVeh) and policeVehicles[occVeh] == unit then
-            syncer = getElementSyncer(occVeh)
-        elseif isElement(unit.vehicle) and policeVehicles[unit.vehicle] == unit then
-            syncer = getElementSyncer(unit.vehicle)
-        end
+    local pedSyncer = getElementSyncer(ped)
+    if not isElement(pedSyncer) or getElementType(pedSyncer) ~= "player" then
+        pedSyncer = nil
     end
-    if (not isElement(syncer) or getElementType(syncer) ~= "player") and isElement(fallbackPlayer) then
-        syncer = fallbackPlayer
+
+    local vehSyncer = nil
+    local occVeh = getPedOccupiedVehicle(ped)
+    if isElement(occVeh) and policeVehicles[occVeh] == unit then
+        vehSyncer = getElementSyncer(occVeh)
+    elseif isElement(unit.vehicle) and policeVehicles[unit.vehicle] == unit then
+        vehSyncer = getElementSyncer(unit.vehicle)
     end
-    if not isElement(syncer) or getElementType(syncer) ~= "player" then
-        return false
+    if not isElement(vehSyncer) or getElementType(vehSyncer) ~= "player" then
+        vehSyncer = nil
     end
-    triggerClientEvent(syncer, "gtasa:policeSyncState", resourceRoot, buildPedSyncPayload(unit, ped))
-    return true
+
+    local payload = buildPedSyncPayload(unit, ped)
+    local sent = false
+    if pedSyncer ~= nil then
+        triggerClientEvent(pedSyncer, "gtasa:policeSyncState", resourceRoot, payload)
+        sent = true
+    end
+    if vehSyncer ~= nil and vehSyncer ~= pedSyncer then
+        triggerClientEvent(vehSyncer, "gtasa:policeSyncState", resourceRoot, payload)
+        sent = true
+    end
+    if not sent and isElement(fallbackPlayer) and getElementType(fallbackPlayer) == "player" then
+        triggerClientEvent(fallbackPlayer, "gtasa:policeSyncState", resourceRoot, payload)
+        sent = true
+    end
+    return sent
 end
 
 local function sendUnitSyncState(unit, fallbackPlayer)

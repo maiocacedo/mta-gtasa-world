@@ -94,7 +94,12 @@ local function applyMapControlLocks(locked, overrideInVeh)
         GtasaFreeroamClient.lockControl("map", MAP_BASE_LOCKED_CONTROLS[i], locked)
     end
     if locked then
-        local inVeh = (overrideInVeh ~= nil) and (overrideInVeh == true) or isPlayerDrivingOrInVehicle()
+        local inVeh
+        if overrideInVeh ~= nil then
+            inVeh = (overrideInVeh == true)
+        else
+            inVeh = isPlayerDrivingOrInVehicle()
+        end
         for i = 1, #MAP_FOOT_LOCKED_CONTROLS do
             GtasaFreeroamClient.lockControl("map", MAP_FOOT_LOCKED_CONTROLS[i], not inVeh)
         end
@@ -741,6 +746,11 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     addEventHandler("onClientPlayerVehicleExit", localPlayer, function()
         if mapOpen then
             applyMapControlLocks(true, false)
+        end
+    end)
+    addEventHandler("onClientPlayerWasted", localPlayer, function()
+        if mapOpen then
+            GtasaFreeroamClient.toggleMap(false)
         end
     end)
 

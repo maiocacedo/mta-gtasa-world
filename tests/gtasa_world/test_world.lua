@@ -1937,5 +1937,20 @@ describe("gtasa_world :: c_world_ui (MTA mock)", function()
         assert_eq(#srvEvts2, 1)
         assert_eq(srvEvts2[1].name, "gtasa:world:buyAmmu")
         assert_eq(srvEvts2[1].args[1], GtasaWorldData.AMMU_CATALOG[2].id)
+
+        -- 7) Cross-resource enter_exit lock coordination: closeMenu must NOT unlock enter_exit if freeroam holds it
+        assert_true(getElementData(localPlayer, "gtasa:worldEnterExitLocked"))
+        setElementData(localPlayer, "gtasa:freeroamEnterExitLocked", true, false)
+        triggerEvent("gtasa:world:closeMenu", resourceRoot)
+        assert_false(isMenuVisible())
+        assert_false(getElementData(localPlayer, "gtasa:worldEnterExitLocked"))
+        assert_false(controlStates["enter_exit"], "closeMenu must NOT unlock enter_exit while freeroam locks it")
+
+        -- When freeroam does not hold enter_exit lock, opening & closing restores enter_exit
+        setElementData(localPlayer, "gtasa:freeroamEnterExitLocked", false, false)
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_false(controlStates["enter_exit"])
+        triggerEvent("gtasa:world:closeMenu", resourceRoot)
+        assert_true(controlStates["enter_exit"])
     end)
 end)

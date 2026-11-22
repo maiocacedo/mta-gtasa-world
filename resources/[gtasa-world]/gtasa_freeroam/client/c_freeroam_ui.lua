@@ -33,6 +33,19 @@ local awaitGroundTimer = nil
 -- Ref-counted control lock manager: controlLocks[ctrl][owner] = true
 local controlLocks = {}
 
+local function isWorldEnterExitLocked()
+    if not isElement(localPlayer) or type(getElementData) ~= "function" then
+        return false
+    end
+    return getElementData(localPlayer, "gtasa:worldEnterExitLocked") == true
+end
+
+local function syncEnterExitLockData()
+    if isElement(localPlayer) and type(setElementData) == "function" then
+        setElementData(localPlayer, "gtasa:freeroamEnterExitLocked", controlLocks["enter_exit"] ~= nil, false)
+    end
+end
+
 function GtasaFreeroamClient.lockControl(owner, ctrl, locked)
     if type(owner) ~= "string" or type(ctrl) ~= "string" then
         return
@@ -44,6 +57,9 @@ function GtasaFreeroamClient.lockControl(owner, ctrl, locked)
             controlLocks[ctrl] = owners
         end
         owners[owner] = true
+        if ctrl == "enter_exit" then
+            syncEnterExitLockData()
+        end
         if type(toggleControl) == "function" then
             toggleControl(ctrl, false)
         end
@@ -54,19 +70,28 @@ function GtasaFreeroamClient.lockControl(owner, ctrl, locked)
                 controlLocks[ctrl] = nil
             end
         end
+        if ctrl == "enter_exit" then
+            syncEnterExitLockData()
+        end
         if not controlLocks[ctrl] and type(toggleControl) == "function" then
-            toggleControl(ctrl, true)
+            if ctrl ~= "enter_exit" or not isWorldEnterExitLocked() then
+                toggleControl(ctrl, true)
+            end
         end
     end
 end
 
 function GtasaFreeroamClient.clearAllControlLocks()
-    for ctrl, _ in pairs(controlLocks) do
+    local prev = controlLocks
+    controlLocks = {}
+    syncEnterExitLockData()
+    for ctrl, _ in pairs(prev) do
         if type(toggleControl) == "function" then
-            toggleControl(ctrl, true)
+            if ctrl ~= "enter_exit" or not isWorldEnterExitLocked() then
+                toggleControl(ctrl, true)
+            end
         end
     end
-    controlLocks = {}
 end
 
 -- Camera arbiter with strict priority: map > superman > driveby > aim > firstperson
@@ -165,7 +190,12 @@ end
 local lastOverlayOpenState = nil
 
 local function syncOverlayElementData(forceVal)
-    local nextVal = (forceVal ~= nil) and (forceVal == true) or GtasaFreeroamClient.isAnyOverlayOpen()
+    local nextVal
+    if forceVal ~= nil then
+        nextVal = (forceVal == true)
+    else
+        nextVal = GtasaFreeroamClient.isAnyOverlayOpen()
+    end
     if nextVal == lastOverlayOpenState and forceVal == nil then
         return
     end
@@ -459,7 +489,12 @@ local function setPadControlsLocked(locked, overrideInVeh)
     for i = 1, #PAD_LOCKED_CONTROLS do
         GtasaFreeroamClient.lockControl("pad_menu", PAD_LOCKED_CONTROLS[i], locked)
     end
-    local inVeh = (overrideInVeh ~= nil) and (overrideInVeh == true) or isLocalPlayerInVehicle()
+    local inVeh
+    if overrideInVeh ~= nil then
+        inVeh = (overrideInVeh == true)
+    else
+        inVeh = isLocalPlayerInVehicle()
+    end
     for i = 1, #PAD_FOOT_MOVEMENT_CONTROLS do
         GtasaFreeroamClient.lockControl("pad_menu", PAD_FOOT_MOVEMENT_CONTROLS[i], locked and (not inVeh))
     end
@@ -784,7 +819,12 @@ local function rebuildPadTabItems()
 end
 
 local function togglePadMenu(forceState)
-    local nextOpen = (forceState ~= nil) and (forceState == true) or (not padMenuOpen)
+    local nextOpen
+    if forceState ~= nil then
+        nextOpen = (forceState == true)
+    else
+        nextOpen = not padMenuOpen
+    end
     padMenuOpen = nextOpen
     if padMenuOpen then
         if mainWin and isElement(mainWin) then
@@ -1569,6 +1609,9 @@ local function toggleModMenu()
     local win = createMainWindow()
     local nextVis = not guiGetVisible(win)
     if nextVis then
+        if padMenuOpen then
+            togglePadMenu(false)
+        end
         if GtasaFreeroamClient.isMapOpen() then
             toggleInteractiveMap(false)
         end
@@ -1920,6 +1963,20 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     addEventHandler("onClientPlayerVehicleExit", localPlayer, function()
         if padMenuOpen then
             setPadControlsLocked(true, false)
+        end
+    end)
+    addEventHandler("onClientPlayerWasted", localPlayer, function()
+        local changed = false
+        if mainWin and isElement(mainWin) and guiGetVisible(mainWin) == true then
+            guiSetVisible(mainWin, false)
+            changed = true
+        end
+        if padMenuOpen then
+            togglePadMenu(false)
+            changed = true
+        end
+        if changed then
+            updateCursorState()
         end
     end)
 

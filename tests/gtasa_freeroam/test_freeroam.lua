@@ -1677,6 +1677,67 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         _G.setElementData = origSetElemData
     end)
 
+    it("R2: handles vehicle exit overrideInVeh=false, F1 closing F2, Wasted cleanup, and world enter_exit lock",
+        function()
+            local env = installClientMocks()
+            triggerEvent("onClientResourceStart", resourceRoot)
+
+            -- 1) Map open in vehicle -> onClientPlayerVehicleExit (overrideInVeh == false) locks foot controls
+            local car = createVehicle(411, 2495, -1686, 13.8)
+            warpPedIntoVehicle(_G.localPlayer, car, 0)
+            GtasaFreeroamClient.toggleMap(true)
+            assert_true(GtasaFreeroamClient.isMapOpen())
+            assert_true(env.controlToggles["forwards"] ~= false, "In vehicle map must not lock forwards")
+
+            -- Fire vehicle exit EVEN while ped still references car (explicit overrideInVeh=false must win!)
+            triggerEvent("onClientPlayerVehicleExit", _G.localPlayer, car, 0)
+            assert_false(env.controlToggles["forwards"], "overrideInVeh=false on map must lock forwards")
+            assert_false(env.controlToggles["left"], "overrideInVeh=false on map must lock left")
+            removePedFromVehicle(_G.localPlayer)
+
+            -- 2) onClientPlayerWasted closes Map, releases locks, and clears gtasa:uiOverlayOpen
+            triggerEvent("onClientPlayerWasted", _G.localPlayer)
+            assert_false(GtasaFreeroamClient.isMapOpen(), "Wasted must close Map")
+            assert_true(env.controlToggles["forwards"], "Wasted closing Map must unlock forwards")
+            assert_false(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+
+            -- 3) Opening F1 while F2 is open closes F2 and unlocks F2 controls
+            env.boundKeys["F2:down"]()
+            assert_true(GtasaFreeroamClient.isPadMenuOpen())
+            assert_false(env.controlToggles["forwards"])
+            env.boundKeys["F1:down"]()
+            assert_true(GtasaFreeroamClient.isMenuOpen())
+            assert_false(GtasaFreeroamClient.isPadMenuOpen(), "Opening F1 must close F2")
+            assert_true(env.controlToggles["forwards"], "Closing F2 via F1 must unlock foot controls")
+
+            -- Wasted closes F1 and clears gtasa:uiOverlayOpen
+            triggerEvent("onClientPlayerWasted", _G.localPlayer)
+            assert_false(GtasaFreeroamClient.isMenuOpen(), "Wasted must close F1")
+            assert_false(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+
+            -- Wasted closes F2 and unlocks controls
+            env.boundKeys["F2:down"]()
+            assert_true(GtasaFreeroamClient.isPadMenuOpen())
+            triggerEvent("onClientPlayerWasted", _G.localPlayer)
+            assert_false(GtasaFreeroamClient.isPadMenuOpen(), "Wasted must close F2")
+            assert_true(env.controlToggles["forwards"])
+            assert_false(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+
+            -- 4) Cross-resource enter_exit lock: closing F2 does NOT unlock enter_exit if gtasa_world holds it
+            setElementData(_G.localPlayer, "gtasa:worldEnterExitLocked", true, false)
+            env.boundKeys["F2:down"]()
+            assert_false(env.controlToggles["enter_exit"])
+            assert_true(getElementData(_G.localPlayer, "gtasa:freeroamEnterExitLocked"))
+            env.boundKeys["F2:down"]()
+            assert_false(getElementData(_G.localPlayer, "gtasa:freeroamEnterExitLocked"))
+            assert_false(
+                env.controlToggles["enter_exit"],
+                "Closing F2 must NOT unlock enter_exit while gtasa_world menu holds it"
+            )
+            setElementData(_G.localPlayer, "gtasa:worldEnterExitLocked", false, false)
+        end
+    )
+
     it("cleans up drive-by via 250ms watchdog when vehicle is destroyed with player inside", function()
         local env = installClientMocks()
         triggerEvent("onClientResourceStart", resourceRoot)

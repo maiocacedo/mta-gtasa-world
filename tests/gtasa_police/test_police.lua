@@ -2014,6 +2014,27 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(swapTrue, 3, "total shooters after priority swap must stay capped at 3")
         assert_true(latestCanShoot[v3c1] or latestCanShoot[v3c0], "closer veh3 cop must take the 3rd shooter slot")
         assert_false(latestCanShoot[v2c0] and latestCanShoot[v2c1], "farther veh2 must lose shooter slot")
+
+        -- R2 split-syncer check: v2c1 has pedSyncer == syncerB and vehSyncer == target.
+        -- Transitioning to idle MUST deliver gtasa:policeSyncState(mode="idle", canShoot=false) to BOTH syncers!
+        mock.clearClientEvents()
+        clearWantedLevel(target)
+        local idleEvts = mock.getClientEvents()
+        local sawV2c1IdleOnPedSyncer, sawV2c1IdleOnVehSyncer = false, false
+        for i = 1, #idleEvts do
+            if idleEvts[i].name == "gtasa:policeSyncState" then
+                local pl = idleEvts[i].args[1]
+                if pl and pl.ped == v2c1 and pl.mode == "idle" and pl.canShoot == false then
+                    if idleEvts[i].target == syncerB then
+                        sawV2c1IdleOnPedSyncer = true
+                    elseif idleEvts[i].target == target then
+                        sawV2c1IdleOnVehSyncer = true
+                    end
+                end
+            end
+        end
+        assert_true(sawV2c1IdleOnPedSyncer, "split-syncer: ped syncer (syncerB) must receive idle state for v2c1")
+        assert_true(sawV2c1IdleOnVehSyncer, "split-syncer: veh syncer (target) must ALSO receive idle state for v2c1")
     end)
 end)
 

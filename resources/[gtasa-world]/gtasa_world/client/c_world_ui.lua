@@ -1,5 +1,5 @@
 -- luacheck: globals root resourceRoot localPlayer source
--- luacheck: globals isElement getElementType getElementPosition setElementRotation getElementData
+-- luacheck: globals isElement getElementType getElementPosition setElementRotation getElementData setElementData
 -- luacheck: globals getElementInterior setElementInterior getElementDimension setElementDimension
 -- luacheck: globals isPedDead getPedWeapon getPedOccupiedVehicle isElementSyncer setPedControlState setPedAimTarget
 -- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent
@@ -115,7 +115,11 @@ local function buildMenuItems(category)
 end
 
 local function setEnterExitLocked(locked)
-    if locked then
+    local isLocked = (locked == true)
+    if isElement(localPlayer) and type(setElementData) == "function" then
+        setElementData(localPlayer, "gtasa:worldEnterExitLocked", isLocked, false)
+    end
+    if isLocked then
         if not enterExitLocked then
             enterExitLocked = true
             if type(toggleControl) == "function" then
@@ -125,7 +129,10 @@ local function setEnterExitLocked(locked)
     else
         if enterExitLocked then
             enterExitLocked = false
-            if type(toggleControl) == "function" then
+            local freeroamLocked = isElement(localPlayer)
+                and type(getElementData) == "function"
+                and getElementData(localPlayer, "gtasa:freeroamEnterExitLocked") == true
+            if not freeroamLocked and type(toggleControl) == "function" then
                 toggleControl("enter_exit", true)
             end
         end
