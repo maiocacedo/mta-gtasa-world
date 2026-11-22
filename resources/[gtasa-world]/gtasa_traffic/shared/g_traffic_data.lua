@@ -13,6 +13,16 @@ M.MIN_SPAWN_SEPARATION = 14
 M.DEFAULT_WAYPOINT_COUNT = 4
 M.CLUSTER_RADIUS = 200
 
+M.TRAFFIC_LIGHT_STOP_MIN_DIST = 6.0
+M.TRAFFIC_LIGHT_STOP_MAX_DIST = 18.0
+M.TRAFFIC_LIGHT_MAX_WAIT_MS = 15000
+M.GROUND_NORMAL_Z_THRESHOLD = 0.75
+M.UNSTUCK_REVERSE_DURATION_MS = 1800
+M.UNSTUCK_STUCK_MS = 1400
+M.OVERTAKE_WAIT_MS = 2500
+M.HARD_STUCK_DESPAWN_MS = 10000
+M.HARD_STUCK_RADIUS = 4.0
+
 M.SPEED_LEVEL_KMH = {
     [1] = 45,
     [2] = 65,
@@ -215,7 +225,83 @@ function M.computePedCameraRotation(dx, dy)
     return camRot
 end
 
--- Multi-ray obstacle avoidance and unstuck recovery decision.
+-- Returns right-hand lane lateral offset in meters from the CPathNode line.
+function M.computeLaneOffsetMeters(edgeLanes, isOneWay)
+    local lanes = math.max(1, math.floor(tonumber(edgeLanes) or 1))
+    if isOneWay == true or isOneWay == 1 then
+        if lanes <= 1 then
+            return 0.0
+        end
+        return 2.0
+    end
+    if lanes <= 1 then
+        return 2.25
+    end
+    return 2.75
+end
+
+-- Shifts endpoint (bx, by) perpendicular to directed segment A(ax, ay) -> B(bx, by) into the right lane.
+function M.computeRightLanePoint(ax, ay, bx, by, edgeLanes, isOneWay)
+    local x1 = tonumber(ax) or 0
+    local y1 = tonumber(ay) or 0
+    local x2 = tonumber(bx) or 0
+    local y2 = tonumber(by) or 0
+    local dx = x2 - x1
+    local dy = y2 - y1
+    local len = math.sqrt((dx * dx) + (dy * dy))
+    if not isFinite(len) or len < 1e-4 then
+        return x2, y2
+    end
+    local offset = M.computeLaneOffsetMeters(edgeLanes, isOneWay)
+    local rx = dy / len
+    local ry = -dx / len
+    return x2 + (rx * offset), y2 + (ry * offset)
+end
+
+local TL_NS_STOP_STATES = {
+    [1] = true,
+    [2] = true,
+    [3] = true,
+    [4] = true,
+    [6] = true,
+    [7] = true,
+}
+
+local TL_EW_STOP_STATES = {
+    [0] = true,
+    [1] = true,
+    [2] = true,
+    [4] = true,
+    [6] = true,
+    [8] = true,
+}
+
+-- Evaluates MTA:SA 1.6 getTrafficLightState() (0..9) for N-S (tlPhase=1) and E-W (tlPhase=2).
+function M.shouldStopForTrafficLight(lightState, tlPhase, distToWp, waitMs)
+    local phase = tonumber(tlPhase) or 0
+    if phase ~= 1 and phase ~= 2 then
+        return false
+    end
+    local dist = tonumber(distToWp)
+    if not isFinite(dist) or dist < M.TRAFFIC_LIGHT_STOP_MIN_DIST or dist > M.TRAFFIC_LIGHT_STOP_MAX_DIST then
+        return false
+    end
+    local waited = tonumber(waitMs) or 0
+    if waited >= M.TRAFFIC_LIGHT_MAX_WAIT_MS then
+        return false
+    end
+    local st = tonumber(lightState)
+    if not isFinite(st) then
+        return false
+    end
+    st = math.floor(st)
+    if phase == 1 then
+        return TL_NS_STOP_STATES[st] == true
+    end
+    return TL_EW_STOP_STATES[st] == true
+end
+
+-- Multi-ray obstacle avoidance, anti-sidewalk traffic queueing, and unstuck recovery decision.
 -- Returns { steer, targetKmh, mode = "drive"|"avoid"|"brake"|"reverse", startReverse, reverseSteer }.
 function M.computeObstacleAvoidance(
     baseSteer,
@@ -226,14 +312,18 @@ function M.computeObstacleAvoidance(
     speedKmh,
     stuckMs,
     isReversing,
-    reverseSteer
+    reverseSteer,
+    centerKind,
+    edgeLanes
 )
     local bSteer = M.clamp(baseSteer or 0, -1.0, 1.0)
     local bSpeed = math.max(0, tonumber(baseTargetKmh) or 0)
     local spd = math.max(0, tonumber(speedKmh) or 0)
     local stuck = math.max(0, tonumber(stuckMs) or 0)
+    local kind = (type(centerKind) == "string" and centerKind ~= "") and centerKind or "object"
+    local lanes = math.max(1, math.floor(tonumber(edgeLanes) or 1))
 
-    if isReversing then
+    if isReversing == true then
         local rSteer = M.clamp(reverseSteer or -0.85, -1.0, 1.0)
         return {
             steer = rSteer,
@@ -252,7 +342,7 @@ function M.computeObstacleAvoidance(
             steer = M.clamp(steer + 0.35, -1.0, 1.0)
         end
 
-        if stuck >= 3000 and spd < 2.0 then
+        if spd < 2.0 and stuck >= 2800 then
             local rSteer = (steer >= 0) and -0.85 or 0.85
             return {
                 steer = rSteer,
@@ -272,36 +362,26 @@ function M.computeObstacleAvoidance(
         }
     end
 
-    -- Center ray blocked: actively steer around the obstacle if either side is clear
-    if not leftHit and rightHit then
+    if kind == "traffic" then
+        if stuck >= M.OVERTAKE_WAIT_MS and not leftHit and lanes >= 2 then
+            return {
+                steer = 0.45,
+                targetKmh = math.min(bSpeed, 24.0),
+                mode = "avoid",
+                startReverse = false,
+                reverseSteer = 0,
+            }
+        end
         return {
-            steer = 0.85,
-            targetKmh = math.min(bSpeed, 28.0),
-            mode = "avoid",
-            startReverse = false,
-            reverseSteer = 0,
-        }
-    elseif leftHit and not rightHit then
-        return {
-            steer = -0.85,
-            targetKmh = math.min(bSpeed, 28.0),
-            mode = "avoid",
-            startReverse = false,
-            reverseSteer = 0,
-        }
-    elseif not leftHit and not rightHit then
-        local side = (bSteer < -0.1) and -0.85 or 0.85
-        return {
-            steer = side,
-            targetKmh = math.min(bSpeed, 28.0),
-            mode = "avoid",
+            steer = bSteer,
+            targetKmh = 0,
+            mode = "brake",
             startReverse = false,
             reverseSteer = 0,
         }
     end
 
-    -- All three rays blocked: brake cleanly, and reverse out if stuck >= 2.2s
-    if stuck >= 2200 and spd < 3.0 then
+    if stuck >= M.UNSTUCK_STUCK_MS and spd < 3.0 then
         local rSteer = (bSteer >= 0) and -0.85 or 0.85
         return {
             steer = rSteer,
@@ -309,6 +389,24 @@ function M.computeObstacleAvoidance(
             mode = "reverse",
             startReverse = true,
             reverseSteer = rSteer,
+        }
+    end
+
+    if spd >= 5.0 and (not leftHit or not rightHit) then
+        local avoidSteer
+        if not leftHit and rightHit then
+            avoidSteer = 0.65
+        elseif leftHit and not rightHit then
+            avoidSteer = -0.65
+        else
+            avoidSteer = (bSteer < -0.1) and -0.65 or 0.65
+        end
+        return {
+            steer = avoidSteer,
+            targetKmh = math.min(bSpeed, 22.0),
+            mode = "avoid",
+            startReverse = false,
+            reverseSteer = 0,
         }
     end
 

@@ -215,12 +215,12 @@ function M.buildWaypointSlice(navApi, startNodeId, prevNodeId, preferredHeading,
     local curId = startNodeId
     local prevId = prevNodeId
     local curHeading = tonumber(preferredHeading)
-    local prevX, prevY = nil, nil
+    local curNodeX, curNodeY = nil, nil
 
     if type(navApi.getNodeById) == "function" then
         local startNode = navApi.getNodeById("vehicle", startNodeId)
         if type(startNode) == "table" then
-            prevX, prevY = extractXY(startNode)
+            curNodeX, curNodeY = extractXY(startNode)
         end
     end
 
@@ -234,19 +234,39 @@ function M.buildWaypointSlice(navApi, startNodeId, prevNodeId, preferredHeading,
             break
         end
 
+        if (curNodeX == nil or curNodeY == nil) and type(navApi.getNodeById) == "function" then
+            local curNode = navApi.getNodeById("vehicle", curId)
+            if type(curNode) == "table" then
+                curNodeX, curNodeY = extractXY(curNode)
+            end
+        end
+
+        local edgeLanes = tonumber(nextNode.edgeLanes) or tonumber(nextNode.lanes) or 1
+        local isOneWay = (nextNode.oneWay == true or nextNode.oneWay == 1)
+        local tlPhase = tonumber(nextNode.tl) or 0
+        local wpX, wpY = nx, ny
+        if curNodeX ~= nil and curNodeY ~= nil
+            and GtasaTrafficData and type(GtasaTrafficData.computeRightLanePoint) == "function" then
+            wpX, wpY = GtasaTrafficData.computeRightLanePoint(curNodeX, curNodeY, nx, ny, edgeLanes, isOneWay)
+        end
+
         slice[#slice + 1] = {
             id = nextNode.id,
-            x = nx,
-            y = ny,
+            nodeId = nextNode.id,
+            x = wpX,
+            y = wpY,
             z = tonumber(nextNode.z) or 0,
             speed = tonumber(nextNode.speed) or 1,
+            lanes = edgeLanes,
+            oneWay = isOneWay,
+            tl = tlPhase,
         }
 
-        if prevX ~= nil and prevY ~= nil then
-            curHeading = computeHeading(nx - prevX, ny - prevY)
+        if curNodeX ~= nil and curNodeY ~= nil then
+            curHeading = computeHeading(nx - curNodeX, ny - curNodeY)
         end
-        prevX = nx
-        prevY = ny
+        curNodeX = nx
+        curNodeY = ny
         prevId = curId
         curId = nextNode.id
     end

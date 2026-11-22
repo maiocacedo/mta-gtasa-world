@@ -1,8 +1,10 @@
--- luacheck: globals root resourceRoot source GtasaTrafficData
+-- luacheck: globals root resourceRoot source localPlayer GtasaTrafficData
 -- luacheck: globals addEvent addEventHandler triggerServerEvent setTimer killTimer isTimer
--- luacheck: globals isElement isElementSyncer isPedDead getPedOccupiedVehicle
+-- luacheck: globals isElement isElementSyncer isElementOnScreen isPedDead getPedOccupiedVehicle
+-- luacheck: globals getVehicleController getVehicleOccupant getElementType
 -- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity getElementMatrix
--- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation processLineOfSight getTickCount
+-- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation
+-- luacheck: globals processLineOfSight getTrafficLightState getTickCount
 -- Client Syncer controller for gtasa_traffic (strict Lua 5.1.5, cache="false", <oop>false</oop>)
 
 addEvent("gtasa:npcSyncState", true)
@@ -10,18 +12,25 @@ addEvent("gtasa:npcSyncState", true)
 local SYNC_TICK_MS = 100
 local WAYPOINT_REACH_DIST = 12.0
 local WAYPOINT_REQUEST_COOLDOWN_MS = 800
-local OBSTACLE_START_DIST = 3.2
-local OBSTACLE_LOOKAHEAD_DIST = 14.0
-local OBSTACLE_SIDE_LOOKAHEAD_DIST = 12.5
-local OBSTACLE_FEELER_COS = math.cos(math.rad(24))
-local OBSTACLE_FEELER_SIN = math.sin(math.rad(24))
-local UNSTUCK_REVERSE_DURATION_MS = 1200
+local OBSTACLE_START_DIST = 2.8
+local OBSTACLE_LOOKAHEAD_DIST = 10.5
+local OBSTACLE_SIDE_MIN_DIST = 6.0
+local OBSTACLE_SIDE_MAX_DIST = 9.5
+local OBSTACLE_UP_OFFSET = 0.35
+local OBSTACLE_FEELER_COS = math.cos(math.rad(22))
+local OBSTACLE_FEELER_SIN = math.sin(math.rad(22))
+local ABANDONED_STATIONARY_MS = 3000
+local REPORT_STUCK_THROTTLE_MS = 2500
+local REPORT_STUCK_LOCAL_DIST = 45.0
+local ROUND_ROBIN_THRESHOLD = 6
 local MELEE_RANGE = 2.2
 local MELEE_STOP_WALK_RANGE = 1.3
 local SPRINT_CHASE_DIST = 5.0
 
-local syncedPeds = {} -- [ped] = state
+local syncedPeds = {}         -- [ped] = state
+local stationaryVehicles = {} -- [veh] = sinceMs
 local syncTimer = nil
+local raycastTickPhase = 0
 
 local function setAnalogOrBool(ped, ctrl, value)
     if type(setPedAnalogControlState) == "function" then
@@ -59,17 +68,31 @@ local function dist2D(x1, y1, x2, y2)
     return math.sqrt((dx * dx) + (dy * dy))
 end
 
-local function getForwardVector(veh, x, y, z, rotZ, targetWp)
+local function getVehicleVectors(veh, x, y, z, rotZ, targetWp)
+    local upX, upY, upZ = 0, 0, 1
     if type(getElementMatrix) == "function" then
         local mat = getElementMatrix(veh)
-        if type(mat) == "table" and type(mat[2]) == "table" then
-            local fx = tonumber(mat[2][1])
-            local fy = tonumber(mat[2][2])
-            local fz = tonumber(mat[2][3])
-            if fx and fy and fz then
-                local len = math.sqrt((fx * fx) + (fy * fy) + (fz * fz))
-                if len > 1e-4 then
-                    return fx / len, fy / len, fz / len
+        if type(mat) == "table" then
+            if type(mat[3]) == "table" then
+                local ux = tonumber(mat[3][1])
+                local uy = tonumber(mat[3][2])
+                local uz = tonumber(mat[3][3])
+                if ux and uy and uz then
+                    local uLen = math.sqrt((ux * ux) + (uy * uy) + (uz * uz))
+                    if uLen > 1e-4 then
+                        upX, upY, upZ = ux / uLen, uy / uLen, uz / uLen
+                    end
+                end
+            end
+            if type(mat[2]) == "table" then
+                local fx = tonumber(mat[2][1])
+                local fy = tonumber(mat[2][2])
+                local fz = tonumber(mat[2][3])
+                if fx and fy and fz then
+                    local len = math.sqrt((fx * fx) + (fy * fy) + (fz * fz))
+                    if len > 1e-4 then
+                        return fx / len, fy / len, fz / len, upX, upY, upZ
+                    end
                 end
             end
         end
@@ -85,52 +108,113 @@ local function getForwardVector(veh, x, y, z, rotZ, targetWp)
             local dz = tz and (tz - z) or 0
             local len = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
             if len > 1e-4 then
-                return dx / len, dy / len, dz / len
+                return dx / len, dy / len, dz / len, upX, upY, upZ
             end
         end
     end
 
     local rad = math.rad(rotZ or 0)
-    return -math.sin(rad), math.cos(rad), 0
+    return -math.sin(rad), math.cos(rad), 0, upX, upY, upZ
 end
 
-local function castObstacleRay(veh, x, y, baseZ, dirX, dirY, dirZ, lookahead)
-    local startX = x + (dirX * OBSTACLE_START_DIST)
-    local startY = y + (dirY * OBSTACLE_START_DIST)
+local function classifyHitElement(hitElem, nowMs)
+    if not isElement(hitElem) then
+        return "building"
+    end
+    local et = (type(getElementType) == "function") and getElementType(hitElem) or nil
+    if et == "vehicle" then
+        local driver = nil
+        if type(getVehicleController) == "function" then
+            driver = getVehicleController(hitElem)
+        end
+        if not isElement(driver) and type(getVehicleOccupant) == "function" then
+            driver = getVehicleOccupant(hitElem, 0)
+        end
+        if not isElement(driver) then
+            return "object"
+        end
+
+        local hvx, hvy, hvz = 0, 0, 0
+        if type(getElementVelocity) == "function" then
+            hvx, hvy, hvz = getElementVelocity(hitElem)
+        end
+        hvx = tonumber(hvx) or 0
+        hvy = tonumber(hvy) or 0
+        hvz = tonumber(hvz) or 0
+        local hitSpeedKmh = math.sqrt((hvx * hvx) + (hvy * hvy) + (hvz * hvz)) * 180.0
+        if hitSpeedKmh < 1.0 then
+            local since = stationaryVehicles[hitElem]
+            if since == nil then
+                stationaryVehicles[hitElem] = nowMs
+            elseif (nowMs - since) > ABANDONED_STATIONARY_MS then
+                return "object"
+            end
+        else
+            stationaryVehicles[hitElem] = nil
+        end
+        return "traffic"
+    elseif et == "player" or et == "ped" then
+        return "traffic"
+    end
+    return "object"
+end
+
+local function castObstacleRay(veh, baseX, baseY, baseZ, dirX, dirY, dirZ, lookahead, nowMs)
+    local startX = baseX + (dirX * OBSTACLE_START_DIST)
+    local startY = baseY + (dirY * OBSTACLE_START_DIST)
     local startZ = baseZ + (dirZ * OBSTACLE_START_DIST)
-    local endX = x + (dirX * lookahead)
-    local endY = y + (dirY * lookahead)
+    local endX = baseX + (dirX * lookahead)
+    local endY = baseY + (dirY * lookahead)
     local endZ = baseZ + (dirZ * lookahead)
-    -- Disable static building/terrain checks so T-junctions and steep SF hills do not stall traffic
-    local hit = processLineOfSight(
+
+    local hit, _, _, _, hitElem, _, _, nz = processLineOfSight(
         startX, startY, startZ,
         endX, endY, endZ,
-        false, true, true, true,
+        true, true, true, true,
         false, false, false, false,
         veh
     )
-    return hit == true
+    if not hit then
+        return false, nil
+    end
+    if hitElem == nil and type(nz) == "number" and nz >= GtasaTrafficData.GROUND_NORMAL_Z_THRESHOLD then
+        return false, nil
+    end
+    return true, classifyHitElement(hitElem, nowMs)
 end
 
-local function detectObstacles3Ray(veh, x, y, z, rotZ, targetWp)
+local function detectObstacles3Ray(veh, x, y, z, rotZ, targetWp, speedKmh, nowMs)
     if type(processLineOfSight) ~= "function" then
-        return false, false, false
+        return false, false, false, nil
     end
-    local fwdX, fwdY, fwdZ = getForwardVector(veh, x, y, z, rotZ, targetWp)
-    local baseZ = z + 0.7
+    local fwdX, fwdY, fwdZ, upX, upY, upZ = getVehicleVectors(veh, x, y, z, rotZ, targetWp)
+    local baseX = x + (upX * OBSTACLE_UP_OFFSET)
+    local baseY = y + (upY * OBSTACLE_UP_OFFSET)
+    local baseZ = z + (upZ * OBSTACLE_UP_OFFSET)
 
-    local centerHit = castObstacleRay(veh, x, y, baseZ, fwdX, fwdY, fwdZ, OBSTACLE_LOOKAHEAD_DIST)
+    local centerHit, centerKind = castObstacleRay(
+        veh, baseX, baseY, baseZ,
+        fwdX, fwdY, fwdZ,
+        OBSTACLE_LOOKAHEAD_DIST,
+        nowMs
+    )
 
-    -- Left (+24 deg CCW) and Right (-24 deg CW) angled feeler rays in XY plane
+    local sideLookahead = GtasaTrafficData.clamp(
+        6.0 + ((tonumber(speedKmh) or 0) * 0.08),
+        OBSTACLE_SIDE_MIN_DIST,
+        OBSTACLE_SIDE_MAX_DIST
+    )
+
+    -- Left (+22 deg CCW) and Right (-22 deg CW) angled feeler rays in XY plane
     local leftX = (fwdX * OBSTACLE_FEELER_COS) - (fwdY * OBSTACLE_FEELER_SIN)
     local leftY = (fwdX * OBSTACLE_FEELER_SIN) + (fwdY * OBSTACLE_FEELER_COS)
     local rightX = (fwdX * OBSTACLE_FEELER_COS) + (fwdY * OBSTACLE_FEELER_SIN)
     local rightY = -(fwdX * OBSTACLE_FEELER_SIN) + (fwdY * OBSTACLE_FEELER_COS)
 
-    local leftHit = castObstacleRay(veh, x, y, baseZ, leftX, leftY, fwdZ, OBSTACLE_SIDE_LOOKAHEAD_DIST)
-    local rightHit = castObstacleRay(veh, x, y, baseZ, rightX, rightY, fwdZ, OBSTACLE_SIDE_LOOKAHEAD_DIST)
+    local leftHit = castObstacleRay(veh, baseX, baseY, baseZ, leftX, leftY, fwdZ, sideLookahead, nowMs)
+    local rightHit = castObstacleRay(veh, baseX, baseY, baseZ, rightX, rightY, fwdZ, sideLookahead, nowMs)
 
-    return centerHit, leftHit, rightHit
+    return centerHit, leftHit, rightHit, centerKind
 end
 
 local function applySteerControls(ped, steer)
@@ -160,7 +244,66 @@ local function applyPedFootHeading(ped, state, dx, dy, isMoving)
     end
 end
 
-local function updateCruise(ped, state, nowMs)
+local function applyBrakeHoldControls(ped, speedKmh)
+    setAnalogOrBool(ped, "accelerate", 0)
+    if speedKmh > 3 then
+        setAnalogOrBool(ped, "brake_reverse", 1.0)
+        if type(setPedControlState) == "function" then
+            setPedControlState(ped, "handbrake", false)
+        end
+    else
+        -- Never press brake_reverse when stopped/crawling; in GTA:SA it engages reverse gear
+        setAnalogOrBool(ped, "brake_reverse", 0)
+        if type(setPedControlState) == "function" then
+            setPedControlState(ped, "handbrake", true)
+        end
+    end
+end
+
+local function updateHardStuckAnchor(ped, veh, state, vx, vy, vz, stoppedForLight, nowMs)
+    local hardRadius = (GtasaTrafficData and GtasaTrafficData.HARD_STUCK_RADIUS) or 4.0
+    local hardDespawnMs = (GtasaTrafficData and GtasaTrafficData.HARD_STUCK_DESPAWN_MS) or 10000
+
+    if stoppedForLight or state.anchorX == nil or state.anchorY == nil or state.anchorSinceMs == nil then
+        state.anchorX = vx
+        state.anchorY = vy
+        state.anchorSinceMs = nowMs
+        return
+    end
+
+    if dist2D(vx, vy, state.anchorX, state.anchorY) >= hardRadius then
+        state.anchorX = vx
+        state.anchorY = vy
+        state.anchorSinceMs = nowMs
+        return
+    end
+
+    if (nowMs - state.anchorSinceMs) < hardDespawnMs then
+        return
+    end
+
+    local onScreen = (type(isElementOnScreen) == "function") and isElementOnScreen(veh) or false
+    local farFromLocal = true
+    if isElement(localPlayer) then
+        local lpx, lpy, lpz = getElementPosition(localPlayer)
+        if type(lpx) == "number" and type(lpy) == "number" and type(lpz) == "number" then
+            local dx = vx - lpx
+            local dy = vy - lpy
+            local dz = vz - lpz
+            local dist3D = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+            farFromLocal = (dist3D > REPORT_STUCK_LOCAL_DIST)
+        end
+    end
+
+    if (not onScreen) or farFromLocal then
+        if state.lastStuckReportTick == nil or (nowMs - state.lastStuckReportTick) >= REPORT_STUCK_THROTTLE_MS then
+            state.lastStuckReportTick = nowMs
+            triggerServerEvent("gtasa:traffic:reportStuck", resourceRoot, ped)
+        end
+    end
+end
+
+local function updateCruise(ped, state, nowMs, refreshRays)
     local veh = getPedOccupiedVehicle(ped)
     if not isElement(veh) then
         clearVehicleControls(ped)
@@ -193,7 +336,7 @@ local function updateCruise(ped, state, nowMs)
     -- Request waypoint refresh when approaching penultimate waypoint
     if idx >= (#wps - 1) then
         local lastWp = wps[#wps]
-        local lastId = lastWp and lastWp.id or 0
+        local lastId = lastWp and (lastWp.id or lastWp.nodeId) or 0
         if state.requestedRefreshForId ~= lastId
             and (nowMs - (state.lastRequestTick or -WAYPOINT_REQUEST_COOLDOWN_MS)) >= WAYPOINT_REQUEST_COOLDOWN_MS then
             state.requestedRefreshForId = lastId
@@ -209,13 +352,53 @@ local function updateCruise(ped, state, nowMs)
     end
 
     local baseKmh = GtasaTrafficData.speedLevelToKmh(targetWp.speed)
-    local baseSteer, baseTargetKmh = GtasaTrafficData.computeSteerAndSpeed(
+    local baseSteer, baseTargetKmh, distToWp = GtasaTrafficData.computeSteerAndSpeed(
         vx, vy, rz,
         targetWp.x, targetWp.y,
         baseKmh
     )
 
-    local centerHit, leftHit, rightHit = detectObstacles3Ray(veh, vx, vy, vz, rz, targetWp)
+    -- Check native traffic light state when approaching a signalized waypoint
+    local wpId = targetWp.id or targetWp.nodeId
+    if state.lightWaitWpId ~= wpId then
+        state.lightWaitWpId = wpId
+        state.lightWaitSinceMs = nil
+    end
+    local lightState = (type(getTrafficLightState) == "function") and getTrafficLightState() or 0
+    local tlPhase = tonumber(targetWp.tl) or 0
+    local lightWaitMs = (state.lightWaitSinceMs ~= nil) and math.max(0, nowMs - state.lightWaitSinceMs) or 0
+    local stoppedForLight = GtasaTrafficData.shouldStopForTrafficLight(lightState, tlPhase, distToWp, lightWaitMs)
+    if stoppedForLight then
+        if state.lightWaitSinceMs == nil then
+            state.lightWaitSinceMs = nowMs
+        end
+        state.stuckSinceMs = nil
+        updateHardStuckAnchor(ped, veh, state, vx, vy, vz, true, nowMs)
+        applySteerControls(ped, baseSteer)
+        applyBrakeHoldControls(ped, speedKmh)
+        return
+    else
+        state.lightWaitSinceMs = nil
+    end
+
+    updateHardStuckAnchor(ped, veh, state, vx, vy, vz, false, nowMs)
+
+    local centerHit, leftHit, rightHit, centerKind
+    if refreshRays ~= false or not state.hasRayCache then
+        centerHit, leftHit, rightHit, centerKind = detectObstacles3Ray(
+            veh, vx, vy, vz, rz, targetWp, speedKmh, nowMs
+        )
+        state.cachedCenterHit = centerHit
+        state.cachedLeftHit = leftHit
+        state.cachedRightHit = rightHit
+        state.cachedCenterKind = centerKind
+        state.hasRayCache = true
+    else
+        centerHit = state.cachedCenterHit == true
+        leftHit = state.cachedLeftHit == true
+        rightHit = state.cachedRightHit == true
+        centerKind = state.cachedCenterKind
+    end
 
     local isReversing = (state.reverseUntilMs ~= nil) and (nowMs < state.reverseUntilMs)
     if not isReversing then
@@ -239,13 +422,34 @@ local function updateCruise(ped, state, nowMs)
         speedKmh,
         stuckMs,
         isReversing,
-        state.reverseSteer
+        state.reverseSteer,
+        centerKind,
+        targetWp.lanes
     )
 
     if decision.startReverse then
-        state.reverseUntilMs = nowMs + UNSTUCK_REVERSE_DURATION_MS
-        state.reverseSteer = decision.reverseSteer
+        local revDuration = (GtasaTrafficData and GtasaTrafficData.UNSTUCK_REVERSE_DURATION_MS) or 1800
+        state.reverseUntilMs = nowMs + revDuration
+        state.reverseAttempts = (state.reverseAttempts or 0) + 1
+        local rSteer = decision.reverseSteer or -0.85
+        if (state.reverseAttempts % 2) == 0 then
+            rSteer = -rSteer
+        end
+        if state.lastReverseSteer ~= nil and rSteer == state.lastReverseSteer then
+            rSteer = -rSteer
+        end
+        state.lastReverseSteer = rSteer
+        state.reverseSteer = rSteer
+        decision.steer = rSteer
         state.stuckSinceMs = nil
+
+        if state.waypointIndex < #wps then
+            state.waypointIndex = state.waypointIndex + 1
+        end
+        if (nowMs - (state.lastRequestTick or -WAYPOINT_REQUEST_COOLDOWN_MS)) >= WAYPOINT_REQUEST_COOLDOWN_MS then
+            state.lastRequestTick = nowMs
+            triggerServerEvent("gtasa:traffic:requestWaypoints", resourceRoot, ped)
+        end
     end
 
     applySteerControls(ped, decision.steer)
@@ -260,19 +464,7 @@ local function updateCruise(ped, state, nowMs)
     end
 
     if decision.mode == "brake" then
-        setAnalogOrBool(ped, "accelerate", 0)
-        if speedKmh > 3 then
-            setAnalogOrBool(ped, "brake_reverse", 1.0)
-            if type(setPedControlState) == "function" then
-                setPedControlState(ped, "handbrake", false)
-            end
-        else
-            -- Never press brake_reverse when stopped/crawling; in GTA:SA it engages reverse gear
-            setAnalogOrBool(ped, "brake_reverse", 0)
-            if type(setPedControlState) == "function" then
-                setPedControlState(ped, "handbrake", true)
-            end
-        end
+        applyBrakeHoldControls(ped, speedKmh)
         return
     end
 
@@ -344,13 +536,26 @@ end
 local function syncTick()
     local nowMs = getTickCount()
     local stale = {}
+    local cruiseCount = 0
+
+    for ped, state in pairs(syncedPeds) do
+        if isElement(ped) and not isPedDead(ped) and isElementSyncer(ped) and state.mode == "cruise" then
+            cruiseCount = cruiseCount + 1
+        end
+    end
+
+    raycastTickPhase = (raycastTickPhase + 1) % 3
+    local useRoundRobin = (cruiseCount > ROUND_ROBIN_THRESHOLD)
+    local cruiseIdx = 0
 
     for ped, state in pairs(syncedPeds) do
         if not isElement(ped) or isPedDead(ped) then
             stale[#stale + 1] = ped
         elseif isElementSyncer(ped) then
             if state.mode == "cruise" then
-                updateCruise(ped, state, nowMs)
+                cruiseIdx = cruiseIdx + 1
+                local refreshRays = (not useRoundRobin) or (((cruiseIdx - 1) % 3) == raycastTickPhase)
+                updateCruise(ped, state, nowMs, refreshRays)
             elseif state.mode == "fight_melee" then
                 updateFightMelee(ped, state)
             elseif state.mode == "flee" then
@@ -386,10 +591,12 @@ local function handleNpcSyncState(payload)
     end
 
     local prev = syncedPeds[ped]
+    local nextMode = payload.mode or "cruise"
+    local keepCruise = (prev ~= nil) and (prev.mode == "cruise") and (nextMode == "cruise")
     syncedPeds[ped] = {
         ped = ped,
         vehicle = payload.vehicle,
-        mode = payload.mode or "cruise",
+        mode = nextMode,
         waypoints = type(payload.waypoints) == "table" and payload.waypoints or {},
         waypointIndex = 1,
         target = payload.target,
@@ -398,12 +605,31 @@ local function handleNpcSyncState(payload)
         punchPhase = false,
         requestedRefreshForId = nil,
         lastRequestTick = prev and prev.lastRequestTick or nil,
+        anchorX = keepCruise and prev.anchorX or nil,
+        anchorY = keepCruise and prev.anchorY or nil,
+        anchorSinceMs = keepCruise and prev.anchorSinceMs or nil,
+        lastStuckReportTick = keepCruise and prev.lastStuckReportTick or nil,
+        reverseUntilMs = keepCruise and prev.reverseUntilMs or nil,
+        reverseSteer = keepCruise and prev.reverseSteer or nil,
+        reverseAttempts = keepCruise and prev.reverseAttempts or 0,
+        lastReverseSteer = keepCruise and prev.lastReverseSteer or nil,
+        stuckSinceMs = keepCruise and prev.stuckSinceMs or nil,
+        lightWaitWpId = keepCruise and prev.lightWaitWpId or nil,
+        lightWaitSinceMs = keepCruise and prev.lightWaitSinceMs or nil,
+        cachedCenterHit = keepCruise and prev.cachedCenterHit or false,
+        cachedLeftHit = keepCruise and prev.cachedLeftHit or false,
+        cachedRightHit = keepCruise and prev.cachedRightHit or false,
+        cachedCenterKind = keepCruise and prev.cachedCenterKind or nil,
+        hasRayCache = keepCruise and prev.hasRayCache or false,
     }
 end
 
 local function handleClientElementDestroy()
     if syncedPeds[source] ~= nil then
         syncedPeds[source] = nil
+    end
+    if stationaryVehicles[source] ~= nil then
+        stationaryVehicles[source] = nil
     end
 end
 
@@ -425,6 +651,7 @@ local function stopClientSync()
         end
     end
     syncedPeds = {}
+    stationaryVehicles = {}
 end
 
 addEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)

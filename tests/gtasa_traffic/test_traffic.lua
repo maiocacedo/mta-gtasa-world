@@ -1,17 +1,22 @@
 -- luacheck: globals describe it beforeEach afterEach assert_eq assert_neq assert_true assert_false
 -- luacheck: globals assert_nil assert_not_nil assert_near
--- luacheck: globals root resourceRoot resource exports source client
+-- luacheck: globals root resourceRoot resource exports source client localPlayer
 -- luacheck: globals createPed createVehicle destroyElement isElement getElementType getElementsByType
 -- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
 -- luacheck: globals getElementVelocity setElementVelocity getElementSyncer setElementSyncer
 -- luacheck: globals isPedDead killPed warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle
+-- luacheck: globals getTrafficLightState setTrafficLightState
 -- luacheck: globals addEvent addEventHandler triggerEvent triggerClientEvent triggerServerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
 -- luacheck: globals GtasaTrafficData GtasaTrafficLogic
 -- luacheck: globals getActiveTrafficCount isTrafficVehicle isTrafficPed despawnTrafficEntity
 -- Strict Lua 5.1.5 TDD Suite for gtasa_traffic
 
+local runner = require("tests.harness.test_runner")
 local mock = require("tests.harness.mta_mock")
+if not _G.__RUN_TESTS_ACTIVE then
+    runner.installGlobals()
+end
 
 local TRAFFIC_DIR = "resources/[gtasa-world]/gtasa_traffic/"
 local DATA_PATH = TRAFFIC_DIR .. "shared/g_traffic_data.lua"
@@ -394,6 +399,129 @@ describe("gtasa_traffic :: g_traffic_data", function()
         local _, spdUturn = Data.computeSteerAndSpeed(0, 0, 0, 0, -50, 100)
         assert_near(spdUturn, 35, 1.0)
     end)
+
+    it("T5: defines Wave 2 traffic constants and computes right-hand lane offsets across topologies", function()
+        assert_near(Data.TRAFFIC_LIGHT_STOP_MIN_DIST, 6.0, 1e-4)
+        assert_near(Data.TRAFFIC_LIGHT_STOP_MAX_DIST, 18.0, 1e-4)
+        assert_eq(Data.TRAFFIC_LIGHT_MAX_WAIT_MS, 15000)
+        assert_near(Data.GROUND_NORMAL_Z_THRESHOLD, 0.75, 1e-4)
+        assert_eq(Data.UNSTUCK_REVERSE_DURATION_MS, 1800)
+        assert_eq(Data.UNSTUCK_STUCK_MS, 1400)
+        assert_eq(Data.OVERTAKE_WAIT_MS, 2500)
+        assert_eq(Data.HARD_STUCK_DESPAWN_MS, 10000)
+        assert_near(Data.HARD_STUCK_RADIUS, 4.0, 1e-4)
+
+        -- 1-lane one-way ramp: 0.0m offset
+        assert_near(Data.computeLaneOffsetMeters(1, true), 0.0, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(1, 1), 0.0, 1e-4)
+        -- 2+ lane one-way divided highway: +2.0m offset
+        assert_near(Data.computeLaneOffsetMeters(2, true), 2.0, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(3, 1), 2.0, 1e-4)
+        -- Two-way road: 1 lane -> 2.25m, 2+ lanes -> 2.75m
+        assert_near(Data.computeLaneOffsetMeters(1, false), 2.25, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(1, 0), 2.25, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(nil, nil), 2.25, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(2, false), 2.75, 1e-4)
+        assert_near(Data.computeLaneOffsetMeters(3, false), 2.75, 1e-4)
+
+        -- North (0,0)->(0,100) two-way 1 lane -> East (+X = +2.25)
+        local nx, ny = Data.computeRightLanePoint(0, 0, 0, 100, 1, false)
+        assert_near(nx, 2.25, 1e-4)
+        assert_near(ny, 100.0, 1e-4)
+
+        -- South (0,100)->(0,0) two-way 1 lane -> West (-X = -2.25) -> 4.50m separation
+        local sx, sy = Data.computeRightLanePoint(0, 100, 0, 0, 1, false)
+        assert_near(sx, -2.25, 1e-4)
+        assert_near(sy, 0.0, 1e-4)
+
+        -- East (0,0)->(100,0) one-way 2 lanes -> South (-Y = -2.0)
+        local ex, ey = Data.computeRightLanePoint(0, 0, 100, 0, 2, true)
+        assert_near(ex, 100.0, 1e-4)
+        assert_near(ey, -2.0, 1e-4)
+
+        -- West (100,0)->(0,0) one-way 1 lane ramp -> 0.0m offset
+        local wx, wy = Data.computeRightLanePoint(100, 0, 0, 0, 1, true)
+        assert_near(wx, 0.0, 1e-4)
+        assert_near(wy, 0.0, 1e-4)
+
+        -- Degenerate zero-length segment returns (bx, by)
+        local dx, dy = Data.computeRightLanePoint(15, 25, 15, 25, 2, false)
+        assert_near(dx, 15.0, 1e-4)
+        assert_near(dy, 25.0, 1e-4)
+    end)
+
+    it("T5: evaluates shouldStopForTrafficLight against exact MTA 0..9 state table", function()
+        -- Invalid phase or outside [6.0, 18.0] or waitMs >= 15000 -> false
+        assert_false(Data.shouldStopForTrafficLight(2, 0, 10.0, 0))
+        assert_false(Data.shouldStopForTrafficLight(2, nil, 10.0, 0))
+        assert_false(Data.shouldStopForTrafficLight(2, 1, 5.9, 0))
+        assert_false(Data.shouldStopForTrafficLight(2, 1, 18.1, 0))
+        assert_false(Data.shouldStopForTrafficLight(2, 1, 10.0, 15000))
+
+        -- Phase 1 (N-S): STOP in {1, 2, 3, 4, 6, 7}, GO in {0, 5, 8, 9}
+        local nsStop = { [1] = true, [2] = true, [3] = true, [4] = true, [6] = true, [7] = true }
+        for st = 0, 9 do
+            local expected = nsStop[st] == true
+            assert_eq(
+                Data.shouldStopForTrafficLight(st, 1, 12.0, 1000),
+                expected,
+                "N-S lightState " .. tostring(st)
+            )
+        end
+
+        -- Phase 2 (E-W): STOP in {0, 1, 2, 4, 6, 8}, GO in {3, 5, 7, 9}
+        local ewStop = { [0] = true, [1] = true, [2] = true, [4] = true, [6] = true, [8] = true }
+        for st = 0, 9 do
+            local expected = ewStop[st] == true
+            assert_eq(
+                Data.shouldStopForTrafficLight(st, 2, 12.0, 1000),
+                expected,
+                "E-W lightState " .. tostring(st)
+            )
+        end
+    end)
+
+    it("T5: queues behind traffic without sidewalk swerving and overtakes only on 2+ lanes after 2.5s", function()
+        -- Traffic ahead on 1-lane or 2-lane road with stuckMs < 2500 -> MUST brake in lane, never swerve
+        local q1 = Data.computeObstacleAvoidance(0.1, 60, true, false, false, 25, 1000, false, 0, "traffic", 2)
+        assert_eq(q1.mode, "brake")
+        assert_eq(q1.targetKmh, 0)
+        assert_near(q1.steer, 0.1, 1e-4)
+
+        -- Traffic ahead on 1-lane road even after 3000ms -> still brakes (no room to overtake)
+        local qOneLane = Data.computeObstacleAvoidance(0, 60, true, false, false, 0, 3000, false, 0, "traffic", 1)
+        assert_eq(qOneLane.mode, "brake")
+        assert_eq(qOneLane.targetKmh, 0)
+
+        -- Traffic ahead on 2-lane road after 2500ms with left clear -> controlled overtake (steer=0.45, <=24 km/h)
+        local ov = Data.computeObstacleAvoidance(0, 60, true, false, true, 0, 2500, false, 0, "traffic", 2)
+        assert_eq(ov.mode, "avoid")
+        assert_near(ov.steer, 0.45, 1e-4)
+        assert_near(ov.targetKmh, 24.0, 1e-4)
+
+        -- Side hits without centerHit NEVER brake -> gentle +-0.35 correction at full target speed
+        local sideL = Data.computeObstacleAvoidance(0, 65, false, true, false, 50, 0, false, 0, nil, 1)
+        assert_eq(sideL.mode, "drive")
+        assert_near(sideL.targetKmh, 65.0, 1e-4)
+        assert_near(sideL.steer, -0.35, 1e-4)
+
+        local sideR = Data.computeObstacleAvoidance(0, 65, false, false, true, 50, 0, false, 0, nil, 1)
+        assert_eq(sideR.mode, "drive")
+        assert_near(sideR.targetKmh, 65.0, 1e-4)
+        assert_near(sideR.steer, 0.35, 1e-4)
+
+        -- Static/abandoned obstacle ("object"/"building"): moderate contour +-0.65 at <=22 km/h when speed >= 5
+        local objAvoid = Data.computeObstacleAvoidance(0, 60, true, false, true, 15, 0, false, 0, "object", 1)
+        assert_eq(objAvoid.mode, "avoid")
+        assert_near(objAvoid.steer, 0.65, 1e-4)
+        assert_near(objAvoid.targetKmh, 22.0, 1e-4)
+
+        -- Static obstacle when stuck >= 1400ms and speed < 3.0 -> initiates reverse
+        local objRev = Data.computeObstacleAvoidance(0, 60, true, false, false, 1.5, 1400, false, 0, "building", 1)
+        assert_eq(objRev.mode, "reverse")
+        assert_true(objRev.startReverse)
+        assert_near(math.abs(objRev.reverseSteer), 0.85, 1e-4)
+    end)
 end)
 
 -- ============================================================================
@@ -508,6 +636,46 @@ describe("gtasa_traffic :: s_traffic_logic", function()
         local filtered = Logic.filterSpawnCandidates(candidates, players, 80, 190)
         assert_eq(#filtered, 1)
         assert_eq(filtered[1].id, 3)
+    end)
+
+    it("T5: buildWaypointSlice applies right-lane offset and propagates nodeId, lanes, oneWay, and tl", function()
+        local nodesById = {
+            [1] = { id = 1, x = 0, y = 0, z = 10, lanes = 1, speed = 1 },
+            [2] = { id = 2, x = 0, y = 100, z = 11, lanes = 1, edgeLanes = 1, oneWay = false, tl = 1, speed = 2 },
+            [3] = { id = 3, x = 100, y = 100, z = 12, lanes = 2, edgeLanes = 2, oneWay = true, tl = 2, speed = 3 },
+        }
+        local navApi = {
+            getNodeById = function(_t, id)
+                return nodesById[id]
+            end,
+            getNextNode = function(_t, curId)
+                if curId == 1 then
+                    return nodesById[2]
+                elseif curId == 2 then
+                    return nodesById[3]
+                end
+                return nil
+            end,
+        }
+        local slice = Logic.buildWaypointSlice(navApi, 1, nil, nil, 2)
+        assert_eq(#slice, 2)
+        -- Step 1->2: North (0,0)->(0,100), two-way 1 lane -> +2.25m East
+        assert_eq(slice[1].id, 2)
+        assert_eq(slice[1].nodeId, 2)
+        assert_near(slice[1].x, 2.25, 1e-4)
+        assert_near(slice[1].y, 100.0, 1e-4)
+        assert_eq(slice[1].lanes, 1)
+        assert_false(slice[1].oneWay)
+        assert_eq(slice[1].tl, 1)
+
+        -- Step 2->3: East (0,100)->(100,100), one-way 2 lanes -> -2.0m South
+        assert_eq(slice[2].id, 3)
+        assert_eq(slice[2].nodeId, 3)
+        assert_near(slice[2].x, 100.0, 1e-4)
+        assert_near(slice[2].y, 98.0, 1e-4)
+        assert_eq(slice[2].lanes, 2)
+        assert_true(slice[2].oneWay)
+        assert_eq(slice[2].tl, 2)
     end)
 end)
 
@@ -1150,6 +1318,78 @@ describe("gtasa_traffic :: server s_main", function()
         assert_eq(churnVehCalls, 0, "must check getPoolUsage and skip createVehicle when ped pool is at max")
         assert_eq(churnPedCalls, 0, "must check getPoolUsage and skip createPed when ped pool is at max")
     end)
+
+    it("T5: spawns vehicle shifted to right lane and validates gtasa:traffic:reportStuck with 10s probe", function()
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2495, y = -1588, z = 13.5,
+                lanes = 1, edgeLanes = 1, oneWay = false, speed = 1, flags = 0, neighbors = { 2 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2495, y = -1548, z = 13.5,
+                lanes = 1, edgeLanes = 1, oneWay = false, speed = 1, flags = 0, neighbors = { 1 },
+            },
+        }
+        local env = installCoreAndNavMocks({
+            traffic_density = 1.0,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1] },
+        })
+        local p1 = mock.createPlayer("Syncer", "SER_S1", { pos = { 2495, -1688, 13.5 } })
+        local p2 = mock.createPlayer("Other", "SER_S2", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 1)
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        assert_true(isTrafficVehicle(veh))
+
+        -- Node 1 (2495, -1588) -> Node 2 (2495, -1548) is due North; 1-lane two-way right offset = +2.25m East
+        local vx, vy = getElementPosition(veh)
+        assert_near(vx, 2495 + 2.25, 1e-3)
+        assert_near(vy, -1588, 1e-3)
+
+        -- Set p1 as syncer of vehicle (even if ped syncer is nil) at 100m distance (<= 120m)
+        setElementSyncer(veh, p1)
+
+        -- 1) Non-syncer p2 reportStuck must be rejected (no probe created)
+        mock.triggerServerEvent(p2, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        assert_true(isElement(veh))
+
+        -- 2) Player passenger in seat 1 -> reportStuck MUST be rejected (protects passenger player!)
+        warpPedIntoVehicle(p2, veh, 1)
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        removePedFromVehicle(p2)
+
+        -- 3) Distance > 120m -> rejected
+        setElementPosition(p1, 2495, -1720, 13.5) -- > 130m away
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        setElementPosition(p1, 2495, -1688, 13.5) -- back to 100m
+
+        -- 4) First valid reportStuck records server probe and does NOT despawn yet
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        assert_true(isElement(veh), "1st reportStuck must only record probe, not despawn")
+
+        -- 5) Second report after 5000ms (< 10000ms) -> still alive
+        mock.advanceTime(5000)
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        assert_true(isElement(veh), "reportStuck before 10s probe window must not despawn")
+
+        -- 6) If vehicle moves >= 4.0m on server before 10s, probe resets and does NOT despawn at 10s!
+        setElementPosition(veh, vx, vy + 5.0, 13.5)
+        mock.advanceTime(5500)
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        assert_true(isElement(veh), "movement >= 4m must reset stuckProbe instead of despawning")
+
+        -- 7) Now stays still (< 4.0m) for >= 10000ms -> corroborated reportStuck despawns unit & releases slots
+        mock.advanceTime(10500)
+        mock.triggerServerEvent(p1, "gtasa:traffic:reportStuck", resourceRoot, ped)
+        assert_false(isElement(veh), "corroborated 10s stuck vehicle must be despawned")
+        assert_false(isElement(ped), "paired ped must be despawned")
+        assert_eq(env.countVehSlots(), 0)
+        assert_eq(env.countPedSlots(), 0)
+    end)
 end)
 
 -- ============================================================================
@@ -1189,6 +1429,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
 
         -- Register server event so client triggerServerEvent is recorded
         addEvent("gtasa:traffic:requestWaypoints", true)
+        addEvent("gtasa:traffic:reportStuck", true)
 
         loadDataModule()
         dofile(CLIENT_PATH)
@@ -1264,8 +1505,10 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         assert_near(rz, 180, 1.0)
     end)
 
-    it("B1: disables checkBuildings, uses getElementMatrix forward vector, and holds handbrake when stopped", function()
+    it("B1: enables checkBuildings with +0.35*Up low ray, filters ground normalZ>=0.75 only on terrain", function()
         local losCalls = {}
+        local mockHitElem = nil
+        local mockNormalZ = 0.0
         _G.processLineOfSight = function(
             sx, sy, sz, ex, ey, ez,
             chkBld, chkVeh, chkPlr, chkObj,
@@ -1284,7 +1527,10 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
                 shootThroughStuff = shootThru,
                 ignoredElement = ignEl,
             })
-            return losHit
+            if not losHit then
+                return false
+            end
+            return true, ex, ey, ez, mockHitElem, 0, 0, mockNormalZ
         end
 
         local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
@@ -1292,7 +1538,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         warpPedIntoVehicle(ped, veh, 0)
         syncerMap[ped] = true
 
-        -- Mock getElementMatrix for an uphill SF ramp (forward pitched +Z: {0, 0.8, 0.6})
+        -- Mock getElementMatrix for an uphill SF ramp (Forward: {0, 0.8, 0.6}, Up: {0, -0.6, 0.8})
         _G.getElementMatrix = function(el)
             if el == veh then
                 return {
@@ -1314,43 +1560,121 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
             },
         })
 
-        -- Moving (> 3 km/h) with obstacle ahead -> checkBuildings == false, pitched ray Z, handbrake == false
+        -- 1) Terrain slope hit (hitElem == nil, normalZ = 0.80 >= 0.75) -> ignored, keeps accelerating!
         setElementVelocity(veh, 0, 0.05, 0) -- 9 km/h
         losHit = true
+        mockHitElem = nil
+        mockNormalZ = 0.80
         mock.advanceTime(100)
 
-        assert_true(#losCalls >= 1)
-        local call = losCalls[#losCalls]
-        assert_false(call.checkBuildings, "checkBuildings must be false to avoid T-junction/hill false positives")
-        assert_true(call.checkVehicles)
-        assert_true(call.checkPlayers)
-        assert_true(call.checkObjects)
-        assert_eq(call.ignoredElement, veh)
-        assert_true(call.ez > call.sz, "forward ray must pitch upward using getElementMatrix on ramps")
-        assert_eq(analogControls[ped].accelerate, 0)
+        assert_true(#losCalls >= 3)
+        local centerCall = losCalls[1]
+        assert_true(centerCall.checkBuildings, "checkBuildings must be true to detect walls and barriers")
+        assert_true(centerCall.checkVehicles)
+        assert_true(centerCall.checkPlayers)
+        assert_true(centerCall.checkObjects)
+        assert_eq(centerCall.ignoredElement, veh)
+        -- Base Z = 10 + 0.35 * 0.8 = 10.28; startZ = 10.28 + 2.8 * 0.6 = 11.96 (no +0.06 pitch bias!)
+        assert_near(centerCall.sz, 10 + (0.35 * 0.8) + (2.8 * 0.6), 1e-3)
+        assert_true(centerCall.ez > centerCall.sz, "forward ray follows matrix forward pitch")
+        assert_true((analogControls[ped].accelerate or 0) > 0, "slope terrain with normalZ>=0.75 must be ignored")
+
+        -- 2) Vehicle hit even with high normalZ (0.95 on hood/roof) -> MUST NOT be ignored!
+        local otherVeh = createVehicle(411, 0, 8, 10, 0, 0, 0)
+        local otherDriver = createPed(14, 0, 8, 10, 0)
+        warpPedIntoVehicle(otherDriver, otherVeh, 0)
+        setElementVelocity(otherVeh, 0, 0.05, 0)
+        mockHitElem = otherVeh
+        mockNormalZ = 0.95
+        mock.advanceTime(100)
+        assert_eq(analogControls[ped].accelerate, 0, "vehicle hit with normalZ=0.95 must NOT be ignored")
         assert_true((analogControls[ped].brake_reverse or 0) > 0)
         assert_false(controls[ped].handbrake)
 
-        -- Stopped / nearly stopped (<= 3 km/h) with obstacle ahead -> brake_reverse == 0, handbrake == true
+        -- 3) Stopped / nearly stopped (<= 3 km/h) with wall ahead -> brake_reverse == 0, handbrake == true
+        mockHitElem = nil
+        mockNormalZ = 0.0
         setElementVelocity(veh, 0, 0.01, 0) -- 1.8 km/h (<= 3)
         mock.advanceTime(100)
         assert_eq(analogControls[ped].accelerate, 0)
         assert_eq(analogControls[ped].brake_reverse, 0, "must NEVER engage brake_reverse when speedKmh <= 3")
         assert_true(controls[ped].handbrake, "must hold handbrake when stopped for obstacle")
+    end)
 
-        -- Zero speed (0 km/h) -> also brake_reverse == 0 and handbrake == true
+    it("T5: stops at red lights, contours abandoned cars, and reports hard-stuck", function()
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        syncerMap[ped] = true
+        _G.localPlayer = mock.createPlayer("Local", "SER_LOC", { pos = { 0, -100, 10 } }) -- 100m away (> 45m)
+
+        -- 1) Traffic light N-S (tl = 1) at 12m distance with red lightState = 2 -> stops and freezes stuck/anchor
+        setTrafficLightState(2)
         setElementVelocity(veh, 0, 0, 0)
-        mock.advanceTime(100)
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 12, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+                { id = 2, nodeId = 2, x = 0, y = 50, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+            },
+        })
+
+        -- Advance 12 seconds at red light -> must hold handbrake, NEVER reverse, NEVER fire reportStuck!
+        for _ = 1, 120 do
+            mock.advanceTime(100)
+        end
         assert_eq(analogControls[ped].accelerate, 0)
         assert_eq(analogControls[ped].brake_reverse, 0)
         assert_true(controls[ped].handbrake)
+        local stuckEvtsAtLight = {}
+        for _, ev in ipairs(mock.getServerEvents()) do
+            if ev.name == "gtasa:traffic:reportStuck" then
+                stuckEvtsAtLight[#stuckEvtsAtLight + 1] = ev
+            end
+        end
+        assert_eq(#stuckEvtsAtLight, 0, "waiting at red traffic light must never trigger reportStuck")
 
-        -- Also verify fallback (no getElementMatrix) uses waypoint/heading and still passes checkBuildings == false
-        _G.getElementMatrix = nil
+        -- Light turns green (state 0) -> vehicle accelerates immediately
+        setTrafficLightState(0)
         mock.advanceTime(100)
-        assert_false(losCalls[#losCalls].checkBuildings)
-        assert_eq(analogControls[ped].brake_reverse, 0)
-        assert_true(controls[ped].handbrake)
+        assert_true((analogControls[ped].accelerate or 0) > 0, "must accelerate when N-S light turns green")
+
+        -- 2) Abandoned vehicle (no driver in seat 0) in center ray only -> classified as "object", contours on 1 lane
+        local abandonedVeh = createVehicle(401, 0, 8, 10, 0, 0, 0)
+        local rayIdx = 0
+        _G.processLineOfSight = function(_sx, _sy, _sz, ex, ey, ez)
+            rayIdx = (rayIdx % 3) + 1
+            if rayIdx == 1 then
+                -- Center ray hits abandoned car
+                return true, ex, ey, ez, abandonedVeh, 0, -1, 0
+            end
+            return false
+        end
+        setElementVelocity(veh, 0, 0.1, 0) -- 18 km/h
+        mock.advanceTime(100)
+        assert_true(
+            (analogControls[ped].vehicle_left or 0) > 0.5 or (analogControls[ped].vehicle_right or 0) > 0.5,
+            "abandoned vehicle without driver must be contoured as object even on 1-lane road"
+        )
+
+        -- 3) Hard-stuck against wall for >= 10s while > 45m from localPlayer -> alternates reverse & sends reportStuck
+        _G.processLineOfSight = function(_sx, _sy, _sz, ex, ey, ez)
+            return true, ex, ey, ez, nil, 0, -1, 0
+        end
+        setElementVelocity(veh, 0, 0, 0)
+        mock.clearServerEvents()
+        for _ = 1, 105 do
+            mock.advanceTime(100)
+        end
+        local reportCount = 0
+        for _, ev in ipairs(mock.getServerEvents()) do
+            if ev.name == "gtasa:traffic:reportStuck" then
+                reportCount = reportCount + 1
+            end
+        end
+        assert_true(reportCount >= 1, "must reportStuck to server after >= 10s trapped within 4m")
     end)
 
     it("steers around obstacles using 3-ray feelers and reverses out when stuck >= 2.2s", function()
@@ -1379,3 +1703,11 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         assert_true(math.abs(revDec.reverseSteer) > 0.5)
     end)
 end)
+
+if not _G.__RUN_TESTS_ACTIVE then
+    local summary = runner.getSummary()
+    print(string.format("\nPassed: %d, Failed: %d", summary.passed, summary.failed))
+    if summary.failed > 0 then
+        os.exit(1)
+    end
+end

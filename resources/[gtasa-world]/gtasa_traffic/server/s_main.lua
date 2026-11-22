@@ -17,9 +17,12 @@ if not GtasaTrafficLogic then
 end
 
 addEvent("gtasa:traffic:requestWaypoints", true)
+addEvent("gtasa:traffic:reportStuck", true)
 
 local TICK_INTERVAL_MS = 1000
 local WP_REQUEST_COOLDOWN_MS = 400
+local STUCK_REPORT_COOLDOWN_MS = 2000
+local STUCK_REPORT_MAX_DIST = 120.0
 local SPAWN_Z_OFFSET = 0.5
 
 local config = {
@@ -29,10 +32,11 @@ local config = {
 
 local nextUnitId = 0
 local spawnPickCursor = 0
-local activeUnits = {}      -- [unitId] = unit
-local trafficVehicles = {}  -- [vehElem] = unit
-local trafficPeds = {}      -- [pedElem] = unit
-local promotedVehicles = {} -- [vehElem] = true
+local activeUnits = {}        -- [unitId] = unit
+local trafficVehicles = {}    -- [vehElem] = unit
+local trafficPeds = {}        -- [pedElem] = unit
+local promotedVehicles = {}   -- [vehElem] = true
+local stuckReportByClient = {} -- [playerElem] = lastTickMs
 local tickTimer = nil
 
 local function isResourceAvailable(resName)
@@ -114,12 +118,17 @@ local function copyWaypoints(wps)
     end
     for i = 1, #wps do
         local wp = wps[i]
+        local wpId = wp.id ~= nil and wp.id or wp.nodeId
         out[i] = {
-            id = wp.id,
+            id = wpId,
+            nodeId = wp.nodeId ~= nil and wp.nodeId or wpId,
             x = wp.x,
             y = wp.y,
             z = wp.z,
             speed = wp.speed,
+            lanes = wp.lanes,
+            oneWay = wp.oneWay,
+            tl = wp.tl,
         }
     end
     return out
@@ -453,10 +462,14 @@ local function extendUnitWaypoints(unit)
         if nearest then
             anchor = {
                 id = nearest.id,
+                nodeId = nearest.id,
                 x = nearest.x,
                 y = nearest.y,
                 z = nearest.z,
                 speed = nearest.speed or 1,
+                lanes = nearest.edgeLanes or nearest.lanes or 1,
+                oneWay = (nearest.oneWay == true or nearest.oneWay == 1),
+                tl = nearest.tl or 0,
             }
             anchorId = nearest.id
             prevId = nil
@@ -480,12 +493,17 @@ local function extendUnitWaypoints(unit)
 
     local combined = {}
     if anchor then
+        local aId = anchor.id ~= nil and anchor.id or anchor.nodeId
         combined[1] = {
-            id = anchor.id,
+            id = aId,
+            nodeId = anchor.nodeId ~= nil and anchor.nodeId or aId,
             x = anchor.x,
             y = anchor.y,
             z = anchor.z,
             speed = anchor.speed or 1,
+            lanes = anchor.lanes,
+            oneWay = anchor.oneWay,
+            tl = anchor.tl or 0,
         }
     end
     for i = 1, #nextSlice do
@@ -540,9 +558,31 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
         )
     end
 
+    local spawnX = x
+    local spawnY = y
     local heading = 0
     if #waypoints >= 1 then
-        heading = GtasaTrafficData.computeHeadingMTA(waypoints[1].x - x, waypoints[1].y - y)
+        local firstWp = waypoints[1]
+        local firstNodeId = firstWp.nodeId or firstWp.id
+        local firstNext = nil
+        if navApi and type(navApi.getNodeById) == "function" and firstNodeId ~= nil then
+            firstNext = navApi.getNodeById("vehicle", firstNodeId)
+        end
+        if type(firstNext) == "table" and type(firstNext.x) == "number" and type(firstNext.y) == "number" then
+            local fnx = tonumber(firstNext.x)
+            local fny = tonumber(firstNext.y)
+            local wpX, wpY = GtasaTrafficData.computeRightLanePoint(
+                x,
+                y,
+                fnx,
+                fny,
+                firstNext.edgeLanes or firstWp.lanes or firstNext.lanes,
+                (firstNext.oneWay ~= nil) and firstNext.oneWay or firstWp.oneWay
+            )
+            spawnX = x + (wpX - fnx)
+            spawnY = y + (wpY - fny)
+        end
+        heading = GtasaTrafficData.computeHeadingMTA(firstWp.x - spawnX, firstWp.y - spawnY)
     end
 
     if not hasTrafficPoolCapacity(cluster.id) then
@@ -552,11 +592,11 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
     local vehModel = GtasaTrafficData.pickVehicleModel(region)
     local skinId = GtasaTrafficData.pickDriverSkin(region)
 
-    local veh = createVehicle(vehModel, x, y, z + SPAWN_Z_OFFSET, 0, 0, heading)
+    local veh = createVehicle(vehModel, spawnX, spawnY, z + SPAWN_Z_OFFSET, 0, 0, heading)
     if not isElement(veh) then
         return nil
     end
-    local ped = createPed(skinId, x, y, z + SPAWN_Z_OFFSET, heading)
+    local ped = createPed(skinId, spawnX, spawnY, z + SPAWN_Z_OFFSET, heading)
     if not isElement(ped) then
         destroyElement(veh)
         return nil
@@ -617,6 +657,8 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
         expiresAt = nil,
         maxDist = GtasaTrafficData.ANGRY_MAX_DIST,
         lastWpRequestAt = nil,
+        lastStuckReportAt = nil,
+        stuckProbe = nil,
         despawning = false,
     }
 
@@ -888,8 +930,28 @@ local function handleElementStartSync(newSyncer)
     end
 end
 
+local function validateRemoteClient(player)
+    return isElement(player) and getElementType(player) == "player"
+end
+
+local function hasPlayerOccupant(veh)
+    if not isElement(veh) or type(getVehicleOccupants) ~= "function" then
+        return false
+    end
+    local occupants = getVehicleOccupants(veh)
+    if type(occupants) ~= "table" then
+        return false
+    end
+    for _, occ in pairs(occupants) do
+        if isElement(occ) and getElementType(occ) == "player" then
+            return true
+        end
+    end
+    return false
+end
+
 local function handleRequestWaypoints(ped)
-    if not isElement(client) or getElementType(client) ~= "player" then
+    if not validateRemoteClient(client) then
         return
     end
     if not isElement(ped) then
@@ -899,7 +961,9 @@ local function handleRequestWaypoints(ped)
     if not unit or unit.mode ~= "cruise" then
         return
     end
-    if getElementSyncer(ped) ~= client then
+    local pedSynced = getElementSyncer(ped) == client
+    local vehSynced = isElement(unit.vehicle) and getElementSyncer(unit.vehicle) == client
+    if not pedSynced and not vehSynced then
         return
     end
 
@@ -916,6 +980,74 @@ local function handleRequestWaypoints(ped)
         unit.prevNodeId = newPrevId
         unit.heading = newHeading
         sendSyncState(unit, nil)
+    end
+end
+
+local function handleReportStuck(ped)
+    if not validateRemoteClient(client) then
+        return
+    end
+    if not isElement(ped) then
+        return
+    end
+    local unit = trafficPeds[ped]
+    if not unit or unit.mode ~= "cruise" then
+        return
+    end
+    local veh = unit.vehicle
+    if not isElement(veh) or trafficVehicles[veh] ~= unit then
+        return
+    end
+    if hasPlayerOccupant(veh) then
+        return
+    end
+    if getElementSyncer(ped) ~= client and getElementSyncer(veh) ~= client then
+        return
+    end
+
+    local cx, cy, cz = getElementPosition(client)
+    local vx, vy, vz = getElementPosition(veh)
+    if type(cx) ~= "number" or type(cy) ~= "number" or type(cz) ~= "number"
+        or type(vx) ~= "number" or type(vy) ~= "number" or type(vz) ~= "number" then
+        return
+    end
+    local dx = vx - cx
+    local dy = vy - cy
+    local dz = vz - cz
+    local dist3D = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+    if dist3D > STUCK_REPORT_MAX_DIST then
+        return
+    end
+
+    local nowMs = getTickCount()
+    local lastClientAt = stuckReportByClient[client]
+    if lastClientAt ~= nil and (nowMs - lastClientAt) < STUCK_REPORT_COOLDOWN_MS then
+        return
+    end
+    if unit.lastStuckReportAt ~= nil and (nowMs - unit.lastStuckReportAt) < STUCK_REPORT_COOLDOWN_MS then
+        return
+    end
+    stuckReportByClient[client] = nowMs
+    unit.lastStuckReportAt = nowMs
+
+    local probe = unit.stuckProbe
+    if type(probe) ~= "table" then
+        unit.stuckProbe = { x = vx, y = vy, t = nowMs }
+        return
+    end
+
+    local pdx = vx - (tonumber(probe.x) or vx)
+    local pdy = vy - (tonumber(probe.y) or vy)
+    local probeDist2D = math.sqrt((pdx * pdx) + (pdy * pdy))
+    local maxRadius = (GtasaTrafficData and GtasaTrafficData.HARD_STUCK_RADIUS) or 4.0
+    if probeDist2D >= maxRadius then
+        unit.stuckProbe = { x = vx, y = vy, t = nowMs }
+        return
+    end
+
+    local minStuckMs = (GtasaTrafficData and GtasaTrafficData.HARD_STUCK_DESPAWN_MS) or 10000
+    if (nowMs - (tonumber(probe.t) or nowMs)) >= minStuckMs then
+        despawnUnit(unit)
     end
 end
 
@@ -952,6 +1084,9 @@ end
 
 local function handlePlayerQuit()
     local gonePlayer = source
+    if gonePlayer ~= nil then
+        stuckReportByClient[gonePlayer] = nil
+    end
     local tx, ty = nil, nil
     if isElement(gonePlayer) then
         tx, ty = getElementPosition(gonePlayer)
@@ -1026,12 +1161,14 @@ local function stopTrafficSystem()
     activeUnits = {}
     trafficVehicles = {}
     trafficPeds = {}
+    stuckReportByClient = {}
 end
 
 addEventHandler("onVehicleEnter", root, handleVehicleEnter)
 addEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
 addEventHandler("onElementStartSync", root, handleElementStartSync)
 addEventHandler("gtasa:traffic:requestWaypoints", resourceRoot, handleRequestWaypoints)
+addEventHandler("gtasa:traffic:reportStuck", resourceRoot, handleReportStuck)
 addEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
 addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("onPlayerWasted", root, handlePlayerWasted)
