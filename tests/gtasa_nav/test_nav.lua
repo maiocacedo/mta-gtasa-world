@@ -1,7 +1,11 @@
 -- luacheck: globals describe it beforeEach assert_eq assert_true assert_near assert_nil assert_not_nil
 -- luacheck: globals triggerEvent resourceRoot resource exports
 -- Strict Lua 5.1.5 TDD Suite for gtasa_nav
+local runner = require("tests.harness.test_runner")
 local mock = require("tests.harness.mta_mock")
+if not _G.__RUN_TESTS_ACTIVE then
+    runner.installGlobals()
+end
 
 local FALLBACK_PATH = "resources/[gtasa-world]/gtasa_nav/server/s_fallback_graph.lua"
 local LOGIC_PATH = "resources/[gtasa-world]/gtasa_nav/server/s_nav_logic.lua"
@@ -431,6 +435,119 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(gridPath[1], 1)
         assert_eq(gridPath[#gridPath], dim * dim)
     end)
+
+    it("parses extended directed edge metadata (id:lanes:oneWay:tl) mixed with short format", function()
+        local directedText = table.concat({
+            "GTASANAV 1",
+            "V,101,0.00,0.00,10.00,2,2,0,102:2:1:1;104",
+            "V,102,0.00,100.00,10.00,2,2,0,103:3:1:2",
+            "V,103,0.00,200.00,10.00,3,3,0,",
+            "V,104,100.00,0.00,10.00,1,1,0,101;103:1:0:0",
+            "P,501,0.00,0.00,10.00,1,1,0,502",
+            "P,502,0.00,50.00,10.00,1,1,0,501",
+        }, "\n")
+        local dGraph, err = logic.parseGraph(directedText, "file")
+        assert_nil(err)
+        assert_not_nil(dGraph)
+
+        local n101 = logic.getNodeById(dGraph, "vehicle", 101)
+        assert_not_nil(n101)
+        assert_eq(#n101.neighbors, 2)
+        assert_eq(n101.neighbors[1], 102)
+        assert_eq(n101.neighbors[2], 104)
+
+        -- North (0 deg) from 101 -> 102 with extended metadata (2 lanes, oneWay=true, tl=1)
+        local next102 = logic.getNextNode(dGraph, "vehicle", 101, nil, 0)
+        assert_not_nil(next102)
+        assert_eq(next102.id, 102)
+        assert_eq(next102.edgeLanes, 2)
+        assert_eq(next102.oneWay, true)
+        assert_eq(next102.tl, 1)
+
+        -- East (270 deg) from 101 -> 104 with legacy short format defaults
+        local next104 = logic.getNextNode(dGraph, "vehicle", 101, nil, 270)
+        assert_not_nil(next104)
+        assert_eq(next104.id, 104)
+        assert_eq(next104.edgeLanes, 1)
+        assert_eq(next104.oneWay, false)
+        assert_eq(next104.tl, 0)
+
+        -- North (0 deg) from 102 -> 103 with extended metadata (3 lanes, oneWay=true, tl=2)
+        local next103 = logic.getNextNode(dGraph, "vehicle", 102, 101, 0)
+        assert_not_nil(next103)
+        assert_eq(next103.id, 103)
+        assert_eq(next103.edgeLanes, 3)
+        assert_eq(next103.oneWay, true)
+        assert_eq(next103.tl, 2)
+
+        -- Malformed extended neighbor token must be rejected
+        local badGraph, badErr = logic.parseGraph(table.concat({
+            "GTASANAV 1",
+            "V,1,0.00,0.00,10.00,2,1,0,2:2:9:0",
+            "V,2,0.00,50.00,10.00,2,1,0,1",
+            "P,1,0.00,0.00,10.00,1,1,0,",
+        }, "\n"), "file")
+        assert_nil(badGraph)
+        assert_not_nil(badErr)
+    end)
+
+    it("findPath respects one-way edges and allows 3x penalized wrong-way when allowWrongWay=true", function()
+        -- Highway 101(0,0) -> 102(0,100) -> 103(0,200) is strictly one-way North.
+        -- Node 102 also has a long legal return detour to 101 via 105(200,100) -> 106(200,0) -> 101(0,0)
+        -- (detour length = 200 + 100 + 200 = 500m > wrong-way 100m * 3.0 = 300m).
+        local hwText = table.concat({
+            "GTASANAV 1",
+            "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
+            "V,102,0.00,100.00,10.00,2,3,0,103:2:1:0;105:1:0:0",
+            "V,103,0.00,200.00,10.00,2,3,0,",
+            "V,105,200.00,100.00,10.00,1,1,0,106:1:0:0",
+            "V,106,200.00,0.00,10.00,1,1,0,101:1:0:0",
+            "P,501,0.00,0.00,10.00,1,1,0,502",
+            "P,502,0.00,50.00,10.00,1,1,0,501",
+        }, "\n")
+        local hwGraph = assert(logic.parseGraph(hwText, "file"))
+
+        -- 1) From sink/tip 103 to 101: normal findPath has no outgoing legal edges -> returns {}
+        local normalFrom103 = logic.findPath(hwGraph, "vehicle", 103, 101, 50)
+        assert_eq(#normalFrom103, 0)
+
+        -- 2) With allowWrongWay=true, police can traverse reverseNeighbors 103 -> 102 -> 101
+        local policeFrom103 = logic.findPath(hwGraph, "vehicle", 103, 101, 50, true)
+        assert_eq(#policeFrom103, 3)
+        assert_eq(policeFrom103[1], 103)
+        assert_eq(policeFrom103[2], 102)
+        assert_eq(policeFrom103[3], 101)
+
+        -- 3) From 102 to 101: normal findPath MUST take the 500m legal detour (102 -> 105 -> 106 -> 101)
+        local normalFrom102 = logic.findPath(hwGraph, "vehicle", 102, 101, 50)
+        assert_eq(#normalFrom102, 4)
+        assert_eq(normalFrom102[1], 102)
+        assert_eq(normalFrom102[2], 105)
+        assert_eq(normalFrom102[3], 106)
+        assert_eq(normalFrom102[4], 101)
+
+        -- 4) From 102 to 101 with allowWrongWay=true: wrong-way costs 100 * 3 = 300 < 500 -> takes 102 -> 101
+        local policeFrom102 = logic.findPath(hwGraph, "vehicle", 102, 101, 50, true)
+        assert_eq(#policeFrom102, 2)
+        assert_eq(policeFrom102[1], 102)
+        assert_eq(policeFrom102[2], 101)
+
+        -- 5) When a short legal route exists (< 3x wrong-way distance), allowWrongWay=true still prefers legal!
+        local shortLegalText = table.concat({
+            "GTASANAV 1",
+            "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
+            "V,102,0.00,100.00,10.00,2,3,0,104:1:0:0",
+            "V,104,40.00,50.00,10.00,1,1,0,101:1:0:0",
+            "P,501,0.00,0.00,10.00,1,1,0,",
+        }, "\n")
+        local shortLegalGraph = assert(logic.parseGraph(shortLegalText, "file"))
+        -- Legal path 102 -> 104 -> 101 has length ~128m < 300m wrong-way cost
+        local policeShortLegal = logic.findPath(shortLegalGraph, "vehicle", 102, 101, 50, true)
+        assert_eq(#policeShortLegal, 3)
+        assert_eq(policeShortLegal[1], 102)
+        assert_eq(policeShortLegal[2], 104)
+        assert_eq(policeShortLegal[3], 101)
+    end)
 end)
 
 describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
@@ -467,6 +584,19 @@ describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
 
         local path = exports.gtasa_nav:findPath("vehicle", 101, 106, 50)
         assert_eq(#path, 4)
+
+        mock.setVirtualFile("assets/nav_graph.dat", table.concat({
+            "GTASANAV 1",
+            "V,10,0.00,0.00,10.00,2,2,0,20:2:1:0",
+            "V,20,0.00,100.00,10.00,2,2,0,",
+            "P,1,0.00,0.00,10.00,1,1,0,",
+        }, "\n"))
+        triggerEvent("onResourceStart", resourceRoot, resource)
+        assert_eq(#exports.gtasa_nav:findPath("vehicle", 20, 10, 50), 0)
+        local wwPath = exports.gtasa_nav:findPath("vehicle", 20, 10, 50, true)
+        assert_eq(#wwPath, 2)
+        assert_eq(wwPath[1], 20)
+        assert_eq(wwPath[2], 10)
     end)
 
     it("falls back automatically to s_fallback_graph.lua when nav_graph.dat is missing or corrupted", function()
@@ -525,3 +655,11 @@ describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
         assert_true(stats.pedNodes >= 30)
     end)
 end)
+
+if not _G.__RUN_TESTS_ACTIVE then
+    local summary = runner.getSummary()
+    print(string.format("\nPassed: %d, Failed: %d", summary.passed, summary.failed))
+    if summary.failed > 0 then
+        os.exit(1)
+    end
+end

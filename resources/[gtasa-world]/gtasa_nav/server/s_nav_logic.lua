@@ -7,6 +7,7 @@ local GRID_CELL_SIZE = 250.0
 local GRID_DIM = 24
 local GRID_TOTAL_CELLS = GRID_DIM * GRID_DIM
 local DEFAULT_MAX_STEPS = 200
+local WRONG_WAY_COST_MULTIPLIER = 3.0
 
 local function trim(s)
     return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -47,6 +48,23 @@ local function cloneNode(node)
     for i = 1, #node.neighbors do
         nbrs[i] = node.neighbors[i]
     end
+    local revNbrs = {}
+    if node.reverseNeighbors then
+        for i = 1, #node.reverseNeighbors do
+            revNbrs[i] = node.reverseNeighbors[i]
+        end
+    end
+    local edgeMetaCopy = nil
+    if node.edgeMeta then
+        edgeMetaCopy = {}
+        for k, v in pairs(node.edgeMeta) do
+            edgeMetaCopy[k] = {
+                lanes = v.lanes,
+                oneWay = v.oneWay,
+                tl = v.tl,
+            }
+        end
+    end
     return {
         id = node.id,
         type = node.type,
@@ -58,6 +76,8 @@ local function cloneNode(node)
         speed = node.speed,
         flags = node.flags,
         neighbors = nbrs,
+        reverseNeighbors = revNbrs,
+        edgeMeta = edgeMetaCopy,
         cellX = node.cellX,
         cellY = node.cellY,
     }
@@ -137,11 +157,39 @@ local function parseNeighborsList(rawStr)
     for token in string.gmatch(rawStr, "[^;]+") do
         local t = trim(token)
         if t ~= "" then
-            local num = tonumber(t)
-            if not isFiniteNumber(num) or math.floor(num) ~= num then
-                return nil
+            if string.find(t, ":", 1, true) then
+                local idStr, lanesStr, oneWayStr, tlStr = string.match(
+                    t, "^(-?%d+):(%d+):([01]):([012])$"
+                )
+                if not idStr then
+                    return nil
+                end
+                local num = tonumber(idStr)
+                local edgeLanes = tonumber(lanesStr)
+                local oneWayNum = tonumber(oneWayStr)
+                local tlNum = tonumber(tlStr)
+                if not isFiniteNumber(num) or math.floor(num) ~= num
+                    or not isFiniteNumber(edgeLanes) or edgeLanes < 1 then
+                    return nil
+                end
+                table.insert(out, {
+                    id = num,
+                    meta = {
+                        lanes = math.max(1, math.floor(edgeLanes)),
+                        oneWay = (oneWayNum == 1),
+                        tl = tlNum,
+                    },
+                })
+            else
+                local num = tonumber(t)
+                if not isFiniteNumber(num) or math.floor(num) ~= num then
+                    return nil
+                end
+                table.insert(out, {
+                    id = num,
+                    meta = nil,
+                })
             end
-            table.insert(out, num)
         end
     end
     return out
@@ -220,6 +268,8 @@ function GtasaNavLogic.parseGraph(content, sourceName)
                     flags = math.floor(flags),
                     rawNeighbors = rawNeighbors,
                     neighbors = {},
+                    reverseNeighbors = {},
+                    edgeMeta = {},
                     cellX = gx,
                     cellY = gy,
                 }
@@ -257,14 +307,21 @@ function GtasaNavLogic.parseGraph(content, sourceName)
             local node = typeMap[nid]
             local seenNbr = {}
             local validNbrs = {}
+            local edgeMeta = {}
             for j = 1, #node.rawNeighbors do
-                local targetId = node.rawNeighbors[j]
+                local entry = node.rawNeighbors[j]
+                local targetId = entry.id
                 if targetId ~= nid and typeMap[targetId] ~= nil and not seenNbr[targetId] then
                     seenNbr[targetId] = true
                     table.insert(validNbrs, targetId)
+                    if entry.meta then
+                        edgeMeta[targetId] = entry.meta
+                    end
                 end
             end
             node.neighbors = validNbrs
+            node.edgeMeta = edgeMeta
+            node.seenNbr = seenNbr
             node.rawNeighbors = nil
 
             table.insert(grid[nType][node.cellY][node.cellX], node)
@@ -273,6 +330,28 @@ function GtasaNavLogic.parseGraph(content, sourceName)
                 occupiedCellsSet[cellKey] = true
                 activeCells = activeCells + 1
             end
+        end
+    end
+
+    local vehMap = nodesById.vehicle
+    local vehIds = orderedIds.vehicle
+    for i = 1, #vehIds do
+        local aid = vehIds[i]
+        local nodeA = vehMap[aid]
+        for j = 1, #nodeA.neighbors do
+            local bid = nodeA.neighbors[j]
+            local nodeB = vehMap[bid]
+            if nodeB and not nodeB.seenNbr[aid] then
+                table.insert(nodeB.reverseNeighbors, aid)
+            end
+        end
+    end
+    for tIdx = 1, #nodeTypes do
+        local nType = nodeTypes[tIdx]
+        local typeMap = nodesById[nType]
+        local idList = orderedIds[nType]
+        for i = 1, #idList do
+            typeMap[idList[i]].seenNbr = nil
         end
     end
 
@@ -475,6 +554,23 @@ function GtasaNavLogic.getNodesInRing(graph, nodeType, x, y, _z, minRadius, maxR
     return result
 end
 
+local function attachEdgeMeta(outNode, curNode)
+    if not outNode then
+        return nil
+    end
+    local meta = curNode and curNode.edgeMeta and curNode.edgeMeta[outNode.id]
+    if meta then
+        outNode.edgeLanes = meta.lanes
+        outNode.oneWay = meta.oneWay
+        outNode.tl = meta.tl
+    else
+        outNode.edgeLanes = outNode.lanes
+        outNode.oneWay = false
+        outNode.tl = 0
+    end
+    return outNode
+end
+
 -- Uses official MTA:SA rz heading convention (getElementRotation):
 -- 0 deg = North (0, +1), 90 deg = West (-1, 0), 180 deg = South (0, -1), 270 deg = East (+1, 0).
 -- Formula: heading = (math.deg(math.atan2(-dx, dy)) + 360) % 360
@@ -531,13 +627,13 @@ function GtasaNavLogic.getNextNode(graph, nodeType, currentNodeId, prevNodeId, p
                 bestNode = cand
             end
         end
-        return cloneNode(bestNode)
+        return attachEdgeMeta(cloneNode(bestNode), curNode)
     end
 
-    return cloneNode(pool[1])
+    return attachEdgeMeta(cloneNode(pool[1]), curNode)
 end
 
-function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSteps)
+function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)
     if not GtasaNavLogic.isLoaded(graph) then
         return {}
     end
@@ -698,6 +794,25 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
                         gScore[nbrId] = tentativeG
                         fScore[nbrId] = tentativeG + dist2D(nbrNode.x, nbrNode.y, goalNode.x, goalNode.y)
                         heapPushOrDecrease(nbrId)
+                    end
+                end
+            end
+        end
+        if allowWrongWay == true and curNode.reverseNeighbors then
+            for i = 1, #curNode.reverseNeighbors do
+                local revId = curNode.reverseNeighbors[i]
+                if not closed[revId] then
+                    local revNode = typeMap[revId]
+                    if revNode then
+                        local stepDist = dist2D(curNode.x, curNode.y, revNode.x, revNode.y)
+                        local tentativeG = curG + (stepDist * WRONG_WAY_COST_MULTIPLIER)
+                        local prevG = gScore[revId]
+                        if prevG == nil or tentativeG < prevG - 1e-6 then
+                            cameFrom[revId] = bestId
+                            gScore[revId] = tentativeG
+                            fScore[revId] = tentativeG + dist2D(revNode.x, revNode.y, goalNode.x, goalNode.y)
+                            heapPushOrDecrease(revId)
+                        end
                     end
                 end
             end

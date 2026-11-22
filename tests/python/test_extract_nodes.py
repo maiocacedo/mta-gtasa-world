@@ -87,6 +87,85 @@ def _build_nodes_dat(
     return bytes(body)
 
 
+def _pack_navi_node(
+    x: float,
+    y: float,
+    target_area: int,
+    target_node: int,
+    dir_x: int,
+    dir_y: int,
+    path_width: int = 16,
+    lanes_to_target: int = 1,
+    lanes_from_target: int = 1,
+    tl_dir: int = 0,
+    tl_behavior: int = 0,
+) -> bytes:
+    """Empacota um CNaviNode de 14 bytes (<2h2H2bI) no formato real do GTA:SA."""
+    x_raw = int(round(x * 8.0))
+    y_raw = int(round(y * 8.0))
+    flags = (
+        (path_width & 0xFF)
+        | ((lanes_to_target & 0x07) << 8)
+        | ((lanes_from_target & 0x07) << 11)
+        | ((tl_dir & 0x01) << 14)
+        | ((tl_behavior & 0x03) << 16)
+    )
+    return struct.pack(
+        "<2h2H2bI",
+        x_raw,
+        y_raw,
+        target_area,
+        target_node,
+        dir_x,
+        dir_y,
+        flags,
+    )
+
+
+def _build_full_nodes_dat(
+    veh_nodes: list[bytes],
+    ped_nodes: list[bytes],
+    navi_nodes: list[bytes],
+    links: list[tuple[int, int]],
+    navi_links: list[tuple[int, int]],
+) -> bytes:
+    """Constroi um blob binario nodes*.dat completo com CNaviNode[], padding 768B e NaviLinks[]."""
+    total_nodes = len(veh_nodes) + len(ped_nodes)
+    assert len(links) == len(navi_links)
+    header = struct.pack(
+        "<5I",
+        total_nodes,
+        len(veh_nodes),
+        len(ped_nodes),
+        len(navi_nodes),
+        len(links),
+    )
+    body = bytearray(header)
+    for node_bytes in veh_nodes:
+        assert len(node_bytes) == 28
+        body.extend(node_bytes)
+    for node_bytes in ped_nodes:
+        assert len(node_bytes) == 28
+        body.extend(node_bytes)
+    for navi_bytes in navi_nodes:
+        assert len(navi_bytes) == 14
+        body.extend(navi_bytes)
+    for target_area, target_node in links:
+        body.extend(struct.pack("<2H", target_area, target_node))
+    # 768 bytes de Padding 1 (192 * 0xFFFF0000)
+    body.extend(struct.pack("<I", 0xFFFF0000) * 192)
+    # NaviLinks: 2 bytes (<H) cada: bits 0..9 = navi_node_id, bits 10..15 = navi_area_id
+    for navi_area, navi_node_id in navi_links:
+        addr = ((navi_area & 0x3F) << 10) | (navi_node_id & 0x3FF)
+        body.extend(struct.pack("<H", addr))
+    # LinkLengths (1B * L) + Padding 2 (192B) + PathIntersectionFlags (1B * L) + Padding 3 (192B)
+    body.extend(b"\x10" * len(links))
+    body.extend(b"\x00" * 192)
+    body.extend(b"\x00" * len(links))
+    body.extend(b"\x00" * 192)
+    return bytes(body)
+
+
 def _build_img_v2(
     entries: list[tuple[str, bytes]],
     magic: bytes = b"VER2",
@@ -521,6 +600,182 @@ class TestExtractNodes(unittest.TestCase):
             self.assertTrue(out_path.is_file())
             content = out_path.read_text(encoding="utf-8")
             self.assertTrue(content.startswith("GTASANAV 1\n"))
+
+    def test_cnavinode_directed_one_way_two_way_and_traffic_lights(self) -> None:
+        # Triangulo V0(0,0) -> V1(0,100) -> V2(100,100) <-> V0(0,0):
+        # 1) Segmento {V0, V1}: mao unica V0 -> V1 (target=V1, dir=(0,100),
+        #    lanes_to=2, lanes_from=0, tl_dir=1, tl_behavior=1 [N-S em V1])
+        #    => V0 emite 1:2:1:1; V1 NAO emite aresta para V0.
+        # 2) Segmento {V1, V2}: mao unica V1 -> V2 codificada invertida no CNaviNode
+        #    (target=V1, dir=(-100,0), lanes_to=0, lanes_from=3, tl_dir=0, tl_behavior=2 [E-W em V2])
+        #    => V1 emite 2:3:1:2; V2 NAO emite aresta para V1.
+        # 3) Segmento {V2, V0}: mao dupla V2 <-> V0 (target=V0, dir=(-71,-71),
+        #    lanes_to=1, lanes_from=1, tl_dir=1, tl_behavior=1 [semaforo so em V2->V0])
+        #    => V2 emite 0:1:0:1 e V0 emite 2:1:0:0.
+        v0 = _pack_path_node(
+            0.0, 0.0, 10.0, link_id=0, area_id=0, node_id=0, path_width=32, link_count=2
+        )
+        v1 = _pack_path_node(
+            0.0, 100.0, 10.0, link_id=2, area_id=0, node_id=1, path_width=32, link_count=2
+        )
+        v2 = _pack_path_node(
+            100.0, 100.0, 10.0, link_id=4, area_id=0, node_id=2, path_width=32, link_count=2
+        )
+        p0 = _pack_path_node(
+            5.0, 5.0, 10.0, link_id=6, area_id=0, node_id=10, path_width=8, link_count=1
+        )
+        p1 = _pack_path_node(
+            5.0, 25.0, 10.0, link_id=7, area_id=0, node_id=11, path_width=8, link_count=1
+        )
+
+        navi0_v0_v1 = _pack_navi_node(
+            0.0, 50.0, target_area=0, target_node=1, dir_x=0, dir_y=100,
+            lanes_to_target=2, lanes_from_target=0, tl_dir=1, tl_behavior=1,
+        )
+        navi1_v1_v2 = _pack_navi_node(
+            50.0, 100.0, target_area=0, target_node=1, dir_x=-100, dir_y=0,
+            lanes_to_target=0, lanes_from_target=3, tl_dir=0, tl_behavior=2,
+        )
+        navi2_v2_v0 = _pack_navi_node(
+            50.0, 50.0, target_area=0, target_node=0, dir_x=-71, dir_y=-71,
+            lanes_to_target=1, lanes_from_target=1, tl_dir=1, tl_behavior=1,
+        )
+
+        links = [
+            (0, 1),  # 0: v0 -> v1 (navi 0)
+            (0, 2),  # 1: v0 -> v2 (navi 2)
+            (0, 0),  # 2: v1 -> v0 (navi 0)
+            (0, 2),  # 3: v1 -> v2 (navi 1)
+            (0, 1),  # 4: v2 -> v1 (navi 1)
+            (0, 0),  # 5: v2 -> v0 (navi 2)
+            (0, 11), # 6: p0 -> p1
+            (0, 10), # 7: p1 -> p0
+        ]
+        navi_links = [
+            (0, 0),
+            (0, 2),
+            (0, 0),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+            (0, 0),
+            (0, 0),
+        ]
+
+        blob = _build_full_nodes_dat(
+            [v0, v1, v2], [p0, p1], [navi0_v0_v1, navi1_v1_v2, navi2_v2_v0], links, navi_links
+        )
+        img_bytes = _build_img_v2([("nodes0.dat", blob)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "gta3.img"
+            out_path = Path(tmpdir) / "nav_graph.dat"
+            img_path.write_bytes(img_bytes)
+
+            stats = extract_nodes.extract_from_img(img_path, out_path)
+            self.assertEqual(stats["vehicle_nodes"], 3)
+            self.assertEqual(stats["ped_nodes"], 2)
+            self.assertEqual(stats["vehicle_sinks"], 0)
+            self.assertEqual(stats["vehicle_largest_scc"], 3)
+
+            veh_edges: dict[int, list[str]] = {}
+            ped_edges: dict[int, list[str]] = {}
+            for line in out_path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split(",")
+                kind = parts[0]
+                nid = int(parts[1])
+                tokens = [tok for tok in parts[8].split(";") if tok]
+                if kind == "V":
+                    veh_edges[nid] = tokens
+                else:
+                    ped_edges[nid] = tokens
+
+            self.assertEqual(veh_edges[0], ["1:2:1:1", "2:1:0:0"])
+            self.assertEqual(veh_edges[1], ["2:3:1:2"])
+            self.assertEqual(veh_edges[2], ["0:1:0:1"])
+            self.assertEqual(ped_edges[10], ["11"])
+            self.assertEqual(ped_edges[11], ["10"])
+
+    def test_cnavinode_dead_end_anti_sink_adds_return_edge_when_link_count_is_1(self) -> None:
+        # V0 (link_count=1) -> V1 (link_count=1, beco sem saida com CNaviNode apontando V0->V1 mao unica)
+        # O pos-processamento anti-sumidouro deve adicionar a meia-volta V1 -> V0 (0:1:0:0).
+        v0 = _pack_path_node(
+            0.0, 0.0, 10.0, link_id=0, area_id=0, node_id=0, path_width=16, link_count=1
+        )
+        v1 = _pack_path_node(
+            0.0, 40.0, 10.0, link_id=1, area_id=0, node_id=1, path_width=16, link_count=1
+        )
+        navi0 = _pack_navi_node(
+            0.0, 20.0, target_area=0, target_node=1, dir_x=0, dir_y=100,
+            lanes_to_target=1, lanes_from_target=0, tl_dir=0, tl_behavior=0,
+        )
+        blob = _build_full_nodes_dat(
+            [v0, v1], [], [navi0], [(0, 1), (0, 0)], [(0, 0), (0, 0)]
+        )
+        img_bytes = _build_img_v2([("nodes0.dat", blob)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "gta3.img"
+            out_path = Path(tmpdir) / "nav_graph.dat"
+            img_path.write_bytes(img_bytes)
+
+            stats = extract_nodes.extract_from_img(img_path, out_path)
+            self.assertEqual(stats["vehicle_sinks"], 0)
+
+            veh_edges: dict[int, list[str]] = {}
+            for line in out_path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split(",")
+                veh_edges[int(parts[1])] = [tok for tok in parts[8].split(";") if tok]
+
+            self.assertEqual(veh_edges[0], ["1:1:1:0"])
+            self.assertEqual(veh_edges[1], ["0:1:0:0"])
+
+    def test_cnavinode_clamps_tl_behavior_3_to_0(self) -> None:
+        # CNaviNode com tl_behavior=3 (bits 16..17 = 0b11) deve ser clamped para 0
+        # tanto no sentido O->T (tl_dir=1) quanto T->O (tl_dir=0).
+        v0 = _pack_path_node(
+            0.0, 0.0, 10.0, link_id=0, area_id=0, node_id=0, path_width=16, link_count=1
+        )
+        v1 = _pack_path_node(
+            0.0, 50.0, 10.0, link_id=1, area_id=0, node_id=1, path_width=16, link_count=1
+        )
+        v2 = _pack_path_node(
+            50.0, 50.0, 10.0, link_id=2, area_id=0, node_id=2, path_width=16, link_count=1
+        )
+        navi0 = _pack_navi_node(
+            0.0, 25.0, target_area=0, target_node=1, dir_x=0, dir_y=100,
+            lanes_to_target=1, lanes_from_target=1, tl_dir=1, tl_behavior=3,
+        )
+        navi1 = _pack_navi_node(
+            25.0, 50.0, target_area=0, target_node=1, dir_x=-100, dir_y=0,
+            lanes_to_target=1, lanes_from_target=1, tl_dir=0, tl_behavior=3,
+        )
+        blob = _build_full_nodes_dat(
+            [v0, v1, v2],
+            [],
+            [navi0, navi1],
+            [(0, 1), (0, 2), (0, 1)],
+            [(0, 0), (0, 1), (0, 1)],
+        )
+        img_bytes = _build_img_v2([("nodes0.dat", blob)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "gta3.img"
+            out_path = Path(tmpdir) / "nav_graph.dat"
+            img_path.write_bytes(img_bytes)
+
+            extract_nodes.extract_from_img(img_path, out_path)
+
+            veh_edges: dict[int, list[str]] = {}
+            for line in out_path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split(",")
+                veh_edges[int(parts[1])] = [tok for tok in parts[8].split(";") if tok]
+
+            self.assertEqual(veh_edges[0], ["1:1:0:0"])
+            self.assertTrue(veh_edges[0][0].endswith(":0"))
+            self.assertFalse(veh_edges[0][0].endswith(":3"))
+            self.assertIn("2:1:0:0", veh_edges[1])
+            self.assertFalse(any(tok.endswith(":3") for tok in veh_edges[1]))
 
 
 if __name__ == "__main__":

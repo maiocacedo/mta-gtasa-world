@@ -88,8 +88,10 @@ function getNextNode(nodeType, currentNodeId, prevNodeId, preferredHeading)
     return GtasaNavLogic.getNextNode(ensureGraphLoaded(), nodeType, currentNodeId, prevNodeId, preferredHeading)
 end
 
-function findPath(nodeType, startNodeId, goalNodeId, maxSteps)
-    return GtasaNavLogic.findPath(ensureGraphLoaded(), nodeType, startNodeId, goalNodeId, maxSteps)
+function findPath(nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)
+    return GtasaNavLogic.findPath(
+        ensureGraphLoaded(), nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay
+    )
 end
 
 if type(addEventHandler) == "function" and resourceRoot ~= nil then

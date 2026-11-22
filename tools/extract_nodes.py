@@ -26,6 +26,26 @@ DEFAULT_GTA_DIR = Path(
 
 
 @dataclass
+class RawNaviNode:
+    """Representa um CNaviNode de 14 bytes (<2h2H2bI) decodificado de nodes*.dat."""
+
+    global_id: int
+    area_id: int
+    navi_id: int
+    x: float
+    y: float
+    target_global_id: int
+    dir_x: int
+    dir_y: int
+    flags: int
+    path_width: int
+    lanes_to_target: int
+    lanes_from_target: int
+    tl_dir: int
+    tl_behavior: int
+
+
+@dataclass
 class RawPathNode:
     """Representa um CPathNode de 28 bytes decodificado de nodes*.dat."""
 
@@ -45,6 +65,8 @@ class RawPathNode:
     is_emergency: int
     lanes: int
     raw_targets: list[int] = field(default_factory=list)
+    raw_navi_links: list[int] = field(default_factory=list)
+    area_navi_nodes: dict[int, RawNaviNode] = field(default_factory=dict, repr=False)
 
 
 def _estimate_lanes(path_width: int) -> int:
@@ -103,6 +125,63 @@ def _decode_nodes_blob(blob: bytes) -> tuple[list[RawPathNode], list[RawPathNode
         target_global_id = ((target_area & 0xFFFF) << 16) | (target_node & 0xFFFF)
         links_table.append(target_global_id)
 
+    blob_area_id = 0
+    if total_nodes > 0:
+        (_, _, _, _, _, _, _, first_area_id, _, _, _, _) = struct.unpack_from(
+            "<2I3h4H2BI", blob, 20
+        )
+        blob_area_id = first_area_id
+
+    navi_offset = 20 + nodes_bytes_len
+    area_navi_map: dict[int, RawNaviNode] = {}
+    navi_valid = navi_nodes > 0
+    for idx in range(navi_nodes):
+        pos_x_raw, pos_y_raw, target_area, target_node, dir_x, dir_y, n_flags = (
+            struct.unpack_from("<2h2H2bI", blob, navi_offset + idx * 14)
+        )
+        if (
+            target_area >= 64
+            or (n_flags >> 19) != 0
+            or ((n_flags >> 15) & 0x01) != 0
+        ):
+            navi_valid = False
+            area_navi_map.clear()
+            break
+        n_gid = ((blob_area_id & 0xFFFF) << 16) | (idx & 0xFFFF)
+        t_gid = ((target_area & 0xFFFF) << 16) | (target_node & 0xFFFF)
+        area_navi_map[n_gid] = RawNaviNode(
+            global_id=n_gid,
+            area_id=blob_area_id,
+            navi_id=idx,
+            x=pos_x_raw / 8.0,
+            y=pos_y_raw / 8.0,
+            target_global_id=t_gid,
+            dir_x=dir_x,
+            dir_y=dir_y,
+            flags=n_flags,
+            path_width=n_flags & 0xFF,
+            lanes_to_target=(n_flags >> 8) & 0x07,
+            lanes_from_target=(n_flags >> 11) & 0x07,
+            tl_dir=(n_flags >> 14) & 0x01,
+            tl_behavior=(n_flags >> 16) & 0x03,
+        )
+
+    navi_links_offset = links_offset + links_bytes_len + 768
+    has_navi_links = (
+        navi_valid
+        and links_count > 0
+        and len(blob) >= navi_links_offset + (links_count * 2)
+    )
+    navi_links_table: list[int] = []
+    if has_navi_links:
+        for idx in range(links_count):
+            (raw_addr,) = struct.unpack_from("<H", blob, navi_links_offset + idx * 2)
+            navi_area = (raw_addr >> 10) & 0x3F
+            navi_node_id = raw_addr & 0x3FF
+            navi_links_table.append(
+                ((navi_area & 0xFFFF) << 16) | (navi_node_id & 0xFFFF)
+            )
+
     veh_out: list[RawPathNode] = []
     ped_out: list[RawPathNode] = []
 
@@ -136,7 +215,9 @@ def _decode_nodes_blob(blob: bytes) -> tuple[list[RawPathNode], list[RawPathNode
             speed_limit = _derive_speed_limit("V", raw_flags, path_width)
             lanes = _estimate_lanes(path_width)
             global_id = ((area_id & 0xFFFF) << 16) | (node_id & 0xFFFF)
-            targets = links_table[link_id : min(links_count, link_id + link_count)]
+            end_link = min(links_count, link_id + link_count)
+            targets = links_table[link_id:end_link]
+            navi_targets = navi_links_table[link_id:end_link] if has_navi_links else []
 
             veh_out.append(
                 RawPathNode(
@@ -156,6 +237,8 @@ def _decode_nodes_blob(blob: bytes) -> tuple[list[RawPathNode], list[RawPathNode
                     is_emergency=is_emergency,
                     lanes=lanes,
                     raw_targets=targets,
+                    raw_navi_links=navi_targets,
+                    area_navi_nodes=area_navi_map if has_navi_links else {},
                 )
             )
         elif idx < veh_nodes + ped_nodes:
@@ -215,6 +298,169 @@ def _resolve_and_deduplicate_neighbors(
             _add_edge(nid, target_id)
 
     return neighbors_map
+
+
+def _compute_scc_stats(adj_map: dict[int, list[int]]) -> dict[str, int]:
+    """Calcula componentes fortemente conexas (SCCs) via algoritmo de Tarjan iterativo."""
+    index_counter = 0
+    indices: dict[int, int] = {}
+    lowlink: dict[int, int] = {}
+    on_stack: set[int] = set()
+    tarjan_stack: list[int] = []
+    scc_sizes: list[int] = []
+
+    for start_node in sorted(adj_map):
+        if start_node in indices:
+            continue
+        call_stack: list[tuple[int, int]] = [(start_node, 0)]
+        indices[start_node] = index_counter
+        lowlink[start_node] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start_node)
+        on_stack.add(start_node)
+
+        while call_stack:
+            u, nbr_idx = call_stack[-1]
+            nbrs = adj_map.get(u, [])
+            if nbr_idx < len(nbrs):
+                call_stack[-1] = (u, nbr_idx + 1)
+                v = nbrs[nbr_idx]
+                if v not in indices:
+                    indices[v] = index_counter
+                    lowlink[v] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(v)
+                    on_stack.add(v)
+                    call_stack.append((v, 0))
+                elif v in on_stack:
+                    if indices[v] < lowlink[u]:
+                        lowlink[u] = indices[v]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent, _ = call_stack[-1]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+                if lowlink[u] == indices[u]:
+                    comp_size = 0
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.discard(w)
+                        comp_size += 1
+                        if w == u:
+                            break
+                    scc_sizes.append(comp_size)
+
+    largest = max(scc_sizes) if scc_sizes else 0
+    nontrivial = sum(1 for sz in scc_sizes if sz > 1)
+    return {
+        "total_sccs": len(scc_sizes),
+        "nontrivial_sccs": nontrivial,
+        "largest_scc_size": largest,
+    }
+
+
+def _resolve_vehicle_directed_edges(
+    veh_by_id: dict[int, RawPathNode]
+) -> tuple[dict[int, list[str]], dict[int, list[int]], int, int]:
+    """Resolve arestas direcionadas de veiculos usando CNaviNode + NaviLinks (com fallback legado)."""
+    navi_by_id: dict[int, RawNaviNode] = {}
+    for vnode in veh_by_id.values():
+        if vnode.area_navi_nodes:
+            navi_by_id.update(vnode.area_navi_nodes)
+
+    if not navi_by_id:
+        bidir_map = _resolve_and_deduplicate_neighbors(veh_by_id)
+        formatted_legacy = {
+            nid: [str(x) for x in nbrs] for nid, nbrs in bidir_map.items()
+        }
+        total_legacy_edges = sum(len(nbrs) for nbrs in bidir_map.values())
+        return formatted_legacy, bidir_map, total_legacy_edges, 0
+
+    edges_meta: dict[int, dict[int, tuple[int, int, int]]] = {
+        nid: {} for nid in veh_by_id
+    }
+    edges_order: dict[int, list[int]] = {nid: [] for nid in veh_by_id}
+    in_sources: dict[int, list[int]] = {nid: [] for nid in veh_by_id}
+
+    for aid in sorted(veh_by_id):
+        node_a = veh_by_id[aid]
+        if node_a.raw_navi_links and len(node_a.raw_navi_links) == len(
+            node_a.raw_targets
+        ):
+            for bid, nlid in zip(node_a.raw_targets, node_a.raw_navi_links):
+                if bid == aid or bid not in veh_by_id or bid in edges_meta[aid]:
+                    continue
+                navi = navi_by_id.get(nlid)
+                if navi is None:
+                    edges_meta[aid][bid] = (max(1, node_a.lanes), 0, 0)
+                    edges_order[aid].append(bid)
+                    in_sources[bid].append(aid)
+                    continue
+                node_b = veh_by_id[bid]
+                if bid == navi.target_global_id:
+                    is_a_to_target = True
+                elif aid == navi.target_global_id:
+                    is_a_to_target = False
+                else:
+                    dot = (node_b.x - node_a.x) * navi.dir_x + (
+                        node_b.y - node_a.y
+                    ) * navi.dir_y
+                    is_a_to_target = dot >= 0.0
+
+                valid_tl = navi.tl_behavior if navi.tl_behavior in (1, 2) else 0
+                if is_a_to_target:
+                    lanes_ab = navi.lanes_to_target
+                    lanes_ba = navi.lanes_from_target
+                    tl_ab = valid_tl if navi.tl_dir == 1 else 0
+                else:
+                    lanes_ab = navi.lanes_from_target
+                    lanes_ba = navi.lanes_to_target
+                    tl_ab = valid_tl if navi.tl_dir == 0 else 0
+
+                if lanes_ab > 0:
+                    one_way = 1 if lanes_ba == 0 else 0
+                    edges_meta[aid][bid] = (lanes_ab, one_way, tl_ab)
+                    edges_order[aid].append(bid)
+                    in_sources[bid].append(aid)
+        else:
+            for bid in node_a.raw_targets:
+                if bid != aid and bid in veh_by_id and bid not in edges_meta[aid]:
+                    edges_meta[aid][bid] = (max(1, node_a.lanes), 0, 0)
+                    edges_order[aid].append(bid)
+                    in_sources[bid].append(aid)
+
+    # Pos-processamento anti-sumidouro para becos (link_count == 1)
+    for bid in sorted(veh_by_id):
+        node_b = veh_by_id[bid]
+        if (
+            node_b.link_count == 1
+            and len(edges_order[bid]) == 0
+            and len(in_sources[bid]) > 0
+        ):
+            for aid in in_sources[bid]:
+                if aid not in edges_meta[bid]:
+                    edges_meta[bid][aid] = (1, 0, 0)
+                    edges_order[bid].append(aid)
+                    in_sources[aid].append(bid)
+
+    sinks = sum(
+        1
+        for nid in veh_by_id
+        if len(edges_order[nid]) == 0 and len(in_sources[nid]) > 0
+    )
+
+    formatted: dict[int, list[str]] = {}
+    total_edges = 0
+    for aid in sorted(veh_by_id):
+        tokens: list[str] = []
+        for bid in edges_order[aid]:
+            lanes_ab, one_way, tl_ab = edges_meta[aid][bid]
+            tokens.append(f"{bid}:{lanes_ab}:{one_way}:{tl_ab}")
+        formatted[aid] = tokens
+        total_edges += len(tokens)
+
+    return formatted, edges_order, total_edges, sinks
 
 
 def extract_from_img(img_path: str | Path, out_path: str | Path) -> dict[str, int]:
@@ -302,7 +548,10 @@ def extract_from_img(img_path: str | Path, out_path: str | Path) -> dict[str, in
             for pnode in ped_list:
                 ped_by_id[pnode.global_id] = pnode
 
-    veh_neighbors = _resolve_and_deduplicate_neighbors(veh_by_id)
+    veh_neighbors_str, veh_adj_map, total_veh_edges, veh_sinks = (
+        _resolve_vehicle_directed_edges(veh_by_id)
+    )
+    scc_stats = _compute_scc_stats(veh_adj_map)
     ped_neighbors = _resolve_and_deduplicate_neighbors(ped_by_id)
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -310,7 +559,7 @@ def extract_from_img(img_path: str | Path, out_path: str | Path) -> dict[str, in
 
     for nid in sorted(veh_by_id):
         n = veh_by_id[nid]
-        nbr_str = ";".join(str(x) for x in veh_neighbors[nid])
+        nbr_str = ";".join(veh_neighbors_str[nid])
         lines.append(
             f"V,{n.global_id},{n.x:.2f},{n.y:.2f},{n.z:.2f},{n.lanes},{n.speed_limit},{n.is_emergency},{nbr_str}"
         )
@@ -328,6 +577,11 @@ def extract_from_img(img_path: str | Path, out_path: str | Path) -> dict[str, in
         "files_extracted": matched_files,
         "vehicle_nodes": len(veh_by_id),
         "ped_nodes": len(ped_by_id),
+        "vehicle_edges": total_veh_edges,
+        "vehicle_sinks": veh_sinks,
+        "vehicle_sccs": scc_stats["total_sccs"],
+        "vehicle_nontrivial_sccs": scc_stats["nontrivial_sccs"],
+        "vehicle_largest_scc": scc_stats["largest_scc_size"],
     }
 
 
@@ -377,7 +631,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"extract_nodes.py: OK ({stats['files_extracted']} arquivos nodes*.dat, "
-        f"{stats['vehicle_nodes']} nos V, {stats['ped_nodes']} nos P -> '{args.output}')"
+        f"{stats['vehicle_nodes']} nos V, {stats['ped_nodes']} nos P, "
+        f"{stats['vehicle_edges']} arestas V, {stats['vehicle_sinks']} sinks, "
+        f"{stats['vehicle_nontrivial_sccs']} SCCs principais [maior={stats['vehicle_largest_scc']}] "
+        f"-> '{args.output}')"
     )
     return 0
 
