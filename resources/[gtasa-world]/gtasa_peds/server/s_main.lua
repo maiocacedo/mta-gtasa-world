@@ -1,6 +1,8 @@
 -- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals createPed destroyElement isElement getElementType getElementsByType
 -- luacheck: globals getElementPosition getElementHealth getElementSyncer getVehicleOccupant
+-- luacheck: globals getElementInterior getElementDimension getElementData setElementData
+-- luacheck: globals getPedOccupiedVehicle giveWeapon setPedWeaponSlot getSlotFromWeapon
 -- luacheck: globals isPedDead addEvent addEventHandler removeEventHandler triggerClientEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer outputDebugString
 -- luacheck: globals getResourceFromName getResourceState
@@ -17,18 +19,53 @@ end
 
 addEvent("gtasa:peds:reportGunfire", true)
 addEvent("gtasa:peds:requestWaypoints", true)
+addEvent("gtasa:peds:reportPedDamage", true)
 
 local activePeds = {}
 local lastGunfireByPlayer = {}
+local lastDamageReportByPlayer = {}
+local lastDamageReportByPair = {}
 local corpseTimers = {}
 local mainTickTimer = nil
 
 local cachedDensity = 1.0
 local cachedAngryChance = 0.35
+local cachedArmedChance = 0.12
 
 local WAYPOINT_BATCH_SIZE = 4
 local CORPSE_CLEANUP_MS = 10000
 local EXPLOSION_ALERT_RADIUS = 120
+local PLAYER_DAMAGE_THROTTLE_MS = 120
+local PAIR_DAMAGE_THROTTLE_MS = 300
+
+local VALID_DAMAGE_KINDS = {
+    melee = true,
+    gunfire = true,
+    explosion = true,
+    runover = true,
+}
+
+local function resolveWeaponSlot(weaponId)
+    if type(getSlotFromWeapon) == "function" then
+        local slot = getSlotFromWeapon(weaponId)
+        if type(slot) == "number" then
+            return slot
+        end
+    end
+    return GtasaPedsData.getWeaponSlot(weaponId)
+end
+
+local function clearPedFromDamageThrottle(ped)
+    for _, byPed in pairs(lastDamageReportByPair) do
+        byPed[ped] = nil
+    end
+end
+
+local function setPedHostileTarget(ped, targetPlayer)
+    if isElement(ped) and type(setElementData) == "function" then
+        setElementData(ped, "gtasa:hostileTarget", targetPlayer or false)
+    end
+end
 
 local function isResourceAvailable(resName)
     if type(exports) ~= "table" then
@@ -59,24 +96,28 @@ local function refreshConfig()
         if type(c) == "number" then
             cachedAngryChance = GtasaPedsLogic.clamp(c, 0, 1)
         end
+        local a = exports.gtasa_core:getConfig("armed_ped_chance", 0.12)
+        if type(a) == "number" then
+            cachedArmedChance = GtasaPedsLogic.clamp(a, 0, 1)
+        end
     end
 end
 
-local function sendSyncStateToPlayer(player, pedState)
+local function sendSyncStateToPlayer(player, pedState, nowMs)
     if not isElement(player) or not pedState or not isElement(pedState.ped) then
         return false
     end
-    local pkt = GtasaPedsLogic.buildSyncPacket(pedState)
+    local pkt = GtasaPedsLogic.buildSyncPacket(pedState, nowMs or getTickCount())
     return triggerClientEvent(player, "gtasa:pedSyncState", resourceRoot, pkt)
 end
 
-local function sendSyncStateToSyncer(pedState)
+local function sendSyncStateToSyncer(pedState, nowMs)
     if not pedState or not isElement(pedState.ped) then
         return false
     end
     local syncer = getElementSyncer(pedState.ped)
     if isElement(syncer) then
-        return sendSyncStateToPlayer(syncer, pedState)
+        return sendSyncStateToPlayer(syncer, pedState, nowMs)
     end
     return false
 end
@@ -163,6 +204,7 @@ local function despawnPed(ped, shouldDestroy)
         return false
     end
     activePeds[ped] = nil
+    clearPedFromDamageThrottle(ped)
     releasePedSlot(ped)
 
     if isElement(ped) then
@@ -187,7 +229,12 @@ local function transitionToWalk(pedState, notify)
     pedState.threatX = nil
     pedState.threatY = nil
     pedState.expiresAt = nil
+    pedState.combatStartedAt = nil
     pedState.syncSeq = (pedState.syncSeq or 0) + 1
+    setPedHostileTarget(pedState.ped, false)
+    if pedState.subtype == "armed" and isElement(pedState.ped) and type(setPedWeaponSlot) == "function" then
+        setPedWeaponSlot(pedState.ped, 0)
+    end
     ensureWalkWaypoints(pedState, true)
     if notify then
         sendSyncStateToSyncer(pedState)
@@ -362,7 +409,17 @@ local function spawnPedAtNode(node, clusterId)
     if isResourceAvailable("gtasa_core") then
         region = exports.gtasa_core:getRegionAt(node.x, node.y, node.z)
     end
-    local skin = GtasaPedsData.pickSkinForRegion(region)
+    local subtype = GtasaPedsLogic.rollSubtype(cachedArmedChance)
+    local skin
+    local weaponId = nil
+    local isFirearm = false
+    if subtype == "armed" then
+        skin = GtasaPedsData.pickArmedSkinForRegion(region)
+        weaponId, isFirearm = GtasaPedsLogic.pickArmedWeapon()
+    else
+        skin = GtasaPedsData.pickSkinForRegion(region)
+    end
+
     local wps, lastId, prevId = buildWaypointsFromNode(node, nil)
     local rot = 0
     if #wps >= 1 then
@@ -383,9 +440,21 @@ local function spawnPedAtNode(node, clusterId)
         return nil, false
     end
 
+    if subtype == "armed" and weaponId then
+        if type(giveWeapon) == "function" then
+            giveWeapon(ped, weaponId, 999, false)
+        end
+        if type(setPedWeaponSlot) == "function" then
+            setPedWeaponSlot(ped, 0)
+        end
+    end
+
     local pedState = {
         ped = ped,
         clusterId = clusterId,
+        subtype = subtype,
+        weaponId = weaponId,
+        isFirearm = isFirearm == true,
         temperament = GtasaPedsLogic.rollTemperament(cachedAngryChance),
         mode = "walk",
         waypoints = wps,
@@ -395,6 +464,7 @@ local function spawnPedAtNode(node, clusterId)
         threatX = nil,
         threatY = nil,
         expiresAt = nil,
+        combatStartedAt = nil,
         syncSeq = 1,
     }
     activePeds[ped] = pedState
@@ -427,15 +497,16 @@ local function updateActivePeds(playersPosList, nowMs)
         local pedState = toUpdate[i]
         local ped = pedState.ped
         if isElement(ped) then
-            if pedState.mode == "fight_melee" then
+            if pedState.mode == "fight_melee" or pedState.mode == "fight_gun" then
                 local px, py = getElementPosition(ped)
                 local target = pedState.target
                 local targetAlive = isElement(target) and not isPedDead(target)
-                local tx, ty = nil, nil
+                local dist = nil
                 if targetAlive then
-                    tx, ty = getElementPosition(target)
+                    local tx, ty = getElementPosition(target)
+                    dist = GtasaPedsLogic.dist2D(px, py, tx, ty)
                 end
-                if GtasaPedsLogic.shouldEndMelee(pedState, px, py, tx, ty, targetAlive, nowMs) then
+                if GtasaPedsLogic.shouldEndCombat(pedState, targetAlive, dist, nowMs) then
                     transitionToWalk(pedState, true)
                 end
             elseif pedState.mode == "flee" then
@@ -527,7 +598,7 @@ function isCivilianPed(ped)
     return ped ~= nil and activePeds[ped] ~= nil and isElement(ped)
 end
 
-function triggerPanicAt(x, y, _z, radius)
+local function triggerPanicAtInternal(x, y, _z, radius, excludePed)
     local ox = tonumber(x)
     local oy = tonumber(y)
     if type(ox) ~= "number" or ox ~= ox or type(oy) ~= "number" or oy ~= oy then
@@ -542,10 +613,10 @@ function triggerPanicAt(x, y, _z, radius)
     local affected = 0
 
     for ped, pedState in pairs(activePeds) do
-        if isElement(ped) and not isPedDead(ped) then
+        if ped ~= excludePed and isElement(ped) and not isPedDead(ped) then
             local px, py = getElementPosition(ped)
             local targetDist = nil
-            if pedState.mode == "fight_melee" and isElement(pedState.target) then
+            if (pedState.mode == "fight_melee" or pedState.mode == "fight_gun") and isElement(pedState.target) then
                 local tx, ty = getElementPosition(pedState.target)
                 targetDist = GtasaPedsLogic.dist2D(px, py, tx, ty)
             end
@@ -554,9 +625,11 @@ function triggerPanicAt(x, y, _z, radius)
                 pedState.target = nil
                 pedState.threatX = ox
                 pedState.threatY = oy
+                pedState.combatStartedAt = nil
                 pedState.expiresAt = nowMs + math.random(GtasaPedsData.PANIC_MIN_MS, GtasaPedsData.PANIC_MAX_MS)
                 pedState.syncSeq = (pedState.syncSeq or 0) + 1
-                sendSyncStateToSyncer(pedState)
+                setPedHostileTarget(ped, false)
+                sendSyncStateToSyncer(pedState, nowMs)
                 affected = affected + 1
             end
         end
@@ -565,10 +638,163 @@ function triggerPanicAt(x, y, _z, radius)
     return affected
 end
 
+function triggerPanicAt(x, y, z, radius)
+    return triggerPanicAtInternal(x, y, z, radius, nil)
+end
+
 -- ============================================================================
 -- Event Handlers & Lifecycle
 -- ============================================================================
 
+local function countActiveGunPedsForTarget(targetPlayer, excludePed)
+    local count = 0
+    for ped, pedState in pairs(activePeds) do
+        if ped ~= excludePed and isElement(ped) and not isPedDead(ped)
+            and pedState.mode == "fight_gun" and pedState.target == targetPlayer then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function validateRemoteClient()
+    local player = client
+    if not isElement(player) or getElementType(player) ~= "player" or isPedDead(player) then
+        return nil
+    end
+    if source ~= resourceRoot and source ~= player then
+        return nil
+    end
+    return player
+end
+
+local function handleReportPedDamage(ped, damageKind, weapon, loss)
+    local player = validateRemoteClient()
+    if not player then
+        return
+    end
+    if not isElement(ped) or getElementType(ped) ~= "ped" then
+        return
+    end
+    local pedState = activePeds[ped]
+    if not pedState or isPedDead(ped) or (getElementHealth(ped) or 0) <= 0 then
+        return
+    end
+    if type(damageKind) ~= "string" or not VALID_DAMAGE_KINDS[damageKind] then
+        return
+    end
+    if weapon ~= nil and (type(weapon) ~= "number" or not GtasaPedsLogic.isFinite(weapon)) then
+        return
+    end
+    if loss ~= nil and (type(loss) ~= "number" or not GtasaPedsLogic.isFinite(loss) or loss < 0) then
+        return
+    end
+    if getElementInterior(player) ~= getElementInterior(ped)
+        or getElementDimension(player) ~= getElementDimension(ped) then
+        return
+    end
+
+    local px, py, pz = getElementPosition(ped)
+    local ax, ay, az = getElementPosition(player)
+    local dist = GtasaPedsLogic.dist3D(ax, ay, az, px, py, pz)
+
+    if damageKind == "melee" then
+        if dist > 15.0 then
+            return
+        end
+    elseif damageKind == "runover" then
+        local veh = getPedOccupiedVehicle(player)
+        if not isElement(veh) or getVehicleOccupant(veh, 0) ~= player then
+            return
+        end
+        if dist > 25.0 then
+            return
+        end
+    else
+        if dist > 120.0 then
+            return
+        end
+    end
+
+    local nowMs = getTickCount()
+    local lastPlayerMs = lastDamageReportByPlayer[player]
+    if lastPlayerMs ~= nil and (nowMs - lastPlayerMs) < PLAYER_DAMAGE_THROTTLE_MS then
+        return
+    end
+    local byPed = lastDamageReportByPair[player]
+    local lastPairMs = byPed and byPed[ped]
+    if lastPairMs ~= nil and (nowMs - lastPairMs) < PAIR_DAMAGE_THROTTLE_MS then
+        return
+    end
+    lastDamageReportByPlayer[player] = nowMs
+    if not byPed then
+        byPed = {}
+        lastDamageReportByPair[player] = byPed
+    end
+    byPed[ped] = nowMs
+
+    local wasHostileToPlayer = (pedState.mode == "fight_melee" or pedState.mode == "fight_gun")
+        and pedState.target == player
+
+    local activeGunCount = countActiveGunPedsForTarget(player, ped)
+    local nextMode = GtasaPedsLogic.decideDamageReaction(pedState, player, damageKind, nil, activeGunCount)
+    if not nextMode then
+        return
+    end
+
+    pedState.x = px
+    pedState.y = py
+
+    if nextMode == "fight_gun" or nextMode == "fight_melee" then
+        if pedState.mode == nextMode and pedState.target == player then
+            pedState.expiresAt = nowMs + GtasaPedsData.COMBAT_TIMEOUT_MS
+            setPedHostileTarget(ped, player)
+        else
+            pedState.mode = nextMode
+            pedState.target = player
+            pedState.threatX = nil
+            pedState.threatY = nil
+            pedState.expiresAt = nowMs + GtasaPedsData.COMBAT_TIMEOUT_MS
+            pedState.combatStartedAt = nowMs
+            pedState.syncSeq = (pedState.syncSeq or 0) + 1
+            if pedState.subtype == "armed" and pedState.weaponId and type(setPedWeaponSlot) == "function" then
+                if nextMode == "fight_gun" or (nextMode == "fight_melee" and not pedState.isFirearm) then
+                    local slot = resolveWeaponSlot(pedState.weaponId)
+                    if slot and slot > 0 then
+                        setPedWeaponSlot(ped, slot)
+                    end
+                else
+                    setPedWeaponSlot(ped, 0)
+                end
+            end
+            setPedHostileTarget(ped, player)
+            sendSyncStateToSyncer(pedState, nowMs)
+        end
+    else
+        pedState.mode = "flee"
+        pedState.target = nil
+        pedState.threatX = ax
+        pedState.threatY = ay
+        pedState.expiresAt = nowMs + GtasaPedsData.CALM_FLEE_DURATION_MS
+        pedState.combatStartedAt = nil
+        pedState.syncSeq = (pedState.syncSeq or 0) + 1
+        setPedHostileTarget(ped, false)
+        sendSyncStateToSyncer(pedState, nowMs)
+    end
+
+    if damageKind == "runover" then
+        triggerPanicAtInternal(px, py, pz, GtasaPedsData.RUNOVER_PANIC_RADIUS, ped)
+    end
+
+    if isResourceAvailable("gtasa_police")
+        and not wasHostileToPlayer
+        and (damageKind == "melee" or damageKind == "gunfire" or damageKind == "runover") then
+        exports.gtasa_police:addCrime(player, "ped_assault")
+    end
+end
+
+-- Legacy server-side onPedDamage listener kept for mock backwards compatibility;
+-- in MTA:SA 1.6 production, damage flows through onClientPedDamage -> gtasa:peds:reportPedDamage.
 local function handlePedDamage(attacker, _weapon, _bodypart, _loss)
     local ped = source
     local pedState = activePeds[ped]
@@ -602,18 +828,27 @@ local function handlePedDamage(attacker, _weapon, _bodypart, _loss)
     local tx, ty = getElementPosition(effectiveAttacker)
     local nowMs = getTickCount()
 
-    local reaction = GtasaPedsLogic.decideDamageReaction(pedState, effectiveAttacker, false, nowMs, tx, ty, allowMelee)
-    if not reaction then
-        return
+    if pedState.temperament == "angry" and allowMelee then
+        pedState.mode = "fight_melee"
+        pedState.target = effectiveAttacker
+        pedState.threatX = nil
+        pedState.threatY = nil
+        pedState.expiresAt = nowMs + GtasaPedsData.COMBAT_TIMEOUT_MS
+        pedState.combatStartedAt = nowMs
+        if attackerType == "player" then
+            setPedHostileTarget(ped, effectiveAttacker)
+        end
+    else
+        pedState.mode = "flee"
+        pedState.target = nil
+        pedState.threatX = tx
+        pedState.threatY = ty
+        pedState.expiresAt = nowMs + GtasaPedsData.CALM_FLEE_DURATION_MS
+        pedState.combatStartedAt = nil
+        setPedHostileTarget(ped, false)
     end
-
-    pedState.mode = reaction.mode
-    pedState.target = reaction.target
-    pedState.threatX = reaction.threatX
-    pedState.threatY = reaction.threatY
-    pedState.expiresAt = reaction.expiresAt
     pedState.syncSeq = (pedState.syncSeq or 0) + 1
-    sendSyncStateToSyncer(pedState)
+    sendSyncStateToSyncer(pedState, nowMs)
 end
 
 local function handlePedWasted()
@@ -622,6 +857,7 @@ local function handlePedWasted()
         return
     end
     activePeds[ped] = nil
+    clearPedFromDamageThrottle(ped)
     releasePedSlot(ped)
 
     local timer
@@ -723,6 +959,7 @@ end
 
 local function handleElementDestroy()
     local ped = source
+    clearPedFromDamageThrottle(ped)
     if activePeds[ped] then
         activePeds[ped] = nil
         releasePedSlot(ped)
@@ -734,14 +971,20 @@ local function handleConfigChanged(key, newValue)
         cachedDensity = GtasaPedsLogic.clamp(newValue, 0, 1)
     elseif key == "angry_ped_chance" and type(newValue) == "number" then
         cachedAngryChance = GtasaPedsLogic.clamp(newValue, 0, 1)
+    elseif key == "armed_ped_chance" and type(newValue) == "number" then
+        cachedArmedChance = GtasaPedsLogic.clamp(newValue, 0, 1)
     end
 end
 
 local function handlePlayerQuit()
     local player = source
     lastGunfireByPlayer[player] = nil
+    lastDamageReportByPlayer[player] = nil
+    lastDamageReportByPair[player] = nil
     for ped, pedState in pairs(activePeds) do
-        if isElement(ped) and pedState.mode == "fight_melee" and pedState.target == player then
+        if isElement(ped)
+            and (pedState.mode == "fight_melee" or pedState.mode == "fight_gun")
+            and pedState.target == player then
             transitionToWalk(pedState, false)
             local syncer = getElementSyncer(ped)
             if isElement(syncer) and syncer ~= player then
@@ -773,12 +1016,15 @@ handleResourceStop = function()
     end
     activePeds = {}
     lastGunfireByPlayer = {}
+    lastDamageReportByPlayer = {}
+    lastDamageReportByPair = {}
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("onPedDamage", root, handlePedDamage)
         removeEventHandler("onPedWasted", root, handlePedWasted)
         removeEventHandler("gtasa:peds:reportGunfire", resourceRoot, handleReportGunfire)
         removeEventHandler("gtasa:peds:requestWaypoints", resourceRoot, handleRequestWaypoints)
+        removeEventHandler("gtasa:peds:reportPedDamage", resourceRoot, handleReportPedDamage)
         removeEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
         removeEventHandler("onElementStartSync", root, handleElementStartSync)
         removeEventHandler("onElementDestroy", root, handleElementDestroy)
@@ -795,6 +1041,7 @@ addEventHandler("onPedDamage", root, handlePedDamage)
 addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("gtasa:peds:reportGunfire", resourceRoot, handleReportGunfire)
 addEventHandler("gtasa:peds:requestWaypoints", resourceRoot, handleRequestWaypoints)
+addEventHandler("gtasa:peds:reportPedDamage", resourceRoot, handleReportPedDamage)
 addEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
 addEventHandler("onElementStartSync", root, handleElementStartSync)
 addEventHandler("onElementDestroy", root, handleElementDestroy)

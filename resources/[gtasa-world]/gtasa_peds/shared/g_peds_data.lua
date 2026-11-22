@@ -17,6 +17,16 @@ D.DEFAULT_PANIC_RADIUS = 45
 D.SERVER_TICK_MS = 1200
 D.SYNC_TICK_MS = 120
 
+D.MELEE_RETALIATE_CHANCE = 0.80
+D.RUNOVER_PANIC_RADIUS = 25.0
+D.RUNOVER_MIN_SPEED_KMH = 20.0
+D.RUNOVER_MIN_LOSS = 10.0
+D.GUN_SHOOT_RANGE = 32.0
+D.GUN_MAX_DIST = 65.0
+D.COMBAT_TIMEOUT_MS = 30000
+D.ARMED_DRAW_DELAY_MS = 900
+D.MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET = 2
+
 D.SKINS_BY_REGION = {
     LS = {
         7, 9, 10, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30,
@@ -36,11 +46,55 @@ D.SKINS_BY_REGION = {
     },
 }
 
+-- Verified gang/criminal ped skins from GTA:SA peds.ide (excluding 0, 74, 208, 280..288)
+D.ARMED_SKINS_BY_REGION = {
+    LS = {
+        21, 24, 25, 28, 29, 30, 47, 102, 103, 104, 105, 106, 107, 108, 109,
+        110, 114, 115, 116,
+    },
+    SF = {
+        117, 118, 120, 121, 122, 123, 173, 174, 175, 223, 247, 248, 250,
+    },
+    LV = {
+        111, 112, 113, 124, 125, 126, 127, 163, 164, 181, 183, 184,
+    },
+    COUNTRYSIDE = {
+        34, 100, 128, 161, 162, 200, 202, 254,
+    },
+}
+
+-- Weighted loadout for "armed" subtype: 45% melee (4/5), 30% Colt 45 (22),
+-- 20% Uzi/Tec-9 (28/32), 5% Shotgun (25).
+D.ARMED_WEAPON_WEIGHTS = {
+    { weaponId = 4, weight = 0.225, isFirearm = false, slot = 1 },
+    { weaponId = 5, weight = 0.225, isFirearm = false, slot = 1 },
+    { weaponId = 22, weight = 0.30, isFirearm = true, slot = 2 },
+    { weaponId = 28, weight = 0.10, isFirearm = true, slot = 4 },
+    { weaponId = 32, weight = 0.10, isFirearm = true, slot = 4 },
+    { weaponId = 25, weight = 0.05, isFirearm = true, slot = 3 },
+}
+
+D.WEAPON_SLOTS = {
+    [4] = 1,
+    [5] = 1,
+    [22] = 2,
+    [25] = 3,
+    [28] = 4,
+    [32] = 4,
+}
+
 function D.getSkinsForRegion(region)
     if type(region) == "string" and D.SKINS_BY_REGION[region] then
         return D.SKINS_BY_REGION[region]
     end
     return D.SKINS_BY_REGION.LS
+end
+
+function D.getArmedSkinsForRegion(region)
+    if type(region) == "string" and D.ARMED_SKINS_BY_REGION[region] then
+        return D.ARMED_SKINS_BY_REGION[region]
+    end
+    return D.ARMED_SKINS_BY_REGION.LS
 end
 
 function D.pickSkinForRegion(region, randVal)
@@ -56,6 +110,46 @@ function D.pickSkinForRegion(region, randVal)
     end
     local idx = math.floor(r * #list) + 1
     return list[idx]
+end
+
+function D.pickArmedSkinForRegion(region, randVal)
+    local list = D.getArmedSkinsForRegion(region)
+    local r = tonumber(randVal)
+    if r == nil then
+        r = math.random()
+    end
+    if r < 0 then
+        r = 0
+    elseif r >= 1 then
+        r = 0.999999
+    end
+    local idx = math.floor(r * #list) + 1
+    return list[idx]
+end
+
+function D.getWeaponSlot(weaponId)
+    local id = tonumber(weaponId)
+    if not id then
+        return 0
+    end
+    return D.WEAPON_SLOTS[math.floor(id)] or 0
+end
+
+function D.computePedGunSpread(dist)
+    local d = math.max(0, tonumber(dist) or 0)
+    return 0.9 + (0.04 * d)
+end
+
+function D.computeGunAimPoint(tx, ty, tz, seed, nowMs, dist)
+    local spread = D.computePedGunSpread(dist)
+    local s = tonumber(seed) or 1
+    local t = (tonumber(nowMs) or 0) * 0.001
+    local angle = (s * 2.399963) + (t * 3.17)
+    local radial = 0.35 + (0.65 * math.abs(math.sin((s * 1.73) + (t * 1.91))))
+    local ox = math.cos(angle) * spread * radial
+    local oy = math.sin(angle) * spread * radial
+    local oz = math.sin((s * 3.11) + (t * 2.41)) * (spread * 0.35)
+    return (tonumber(tx) or 0) + ox, (tonumber(ty) or 0) + oy, (tonumber(tz) or 0) + 0.45 + oz
 end
 
 -- Official MTA:SA rz heading convention:

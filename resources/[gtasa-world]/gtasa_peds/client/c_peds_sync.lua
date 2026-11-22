@@ -1,6 +1,8 @@
 -- luacheck: globals root resourceRoot localPlayer source
--- luacheck: globals isElement isElementSyncer isPedDead getElementPosition setElementRotation
--- luacheck: globals setPedControlState setPedCameraRotation addEvent addEventHandler removeEventHandler
+-- luacheck: globals isElement isElementSyncer isPedDead getElementType getElementPosition
+-- luacheck: globals getElementVelocity getVehicleOccupant setElementRotation
+-- luacheck: globals setPedControlState setPedCameraRotation setPedAimTarget processLineOfSight
+-- luacheck: globals addEvent addEventHandler removeEventHandler
 -- luacheck: globals triggerServerEvent getTickCount setTimer killTimer isTimer
 -- luacheck: globals GtasaPedsData
 
@@ -9,11 +11,14 @@ local syncedPeds = {}
 local syncTimer = nil
 local lastGunfireSentMs = -10000
 local lastWaypointRequestByPed = {}
+local lastDamageReportByPed = {}
 
 local WAYPOINT_REACH_DIST = 2.0
 local WAYPOINT_REQUEST_COOLDOWN_MS = 1000
+local DAMAGE_REPORT_COOLDOWN_MS = 300
 local MELEE_SPRINT_DIST = 2.5
 local MELEE_PUNCH_DIST = 2.2
+local SHOTGUN_SHOOT_RANGE = 18.0
 local EXPLOSION_ALERT_RADIUS = 120
 
 addEvent("gtasa:pedSyncState", true)
@@ -25,6 +30,7 @@ local function clearPedControls(ped)
     setPedControlState(ped, "forwards", false)
     setPedControlState(ped, "walk", false)
     setPedControlState(ped, "sprint", false)
+    setPedControlState(ped, "aim_weapon", false)
     setPedControlState(ped, "fire", false)
 end
 
@@ -88,6 +94,7 @@ local function updateWalkPed(ped, st, px, py, nowMs)
     setPedControlState(ped, "forwards", true)
     setPedControlState(ped, "walk", true)
     setPedControlState(ped, "sprint", false)
+    setPedControlState(ped, "aim_weapon", false)
     setPedControlState(ped, "fire", false)
 end
 
@@ -104,6 +111,7 @@ local function updateFleePed(ped, st, px, py)
     setPedControlState(ped, "forwards", true)
     setPedControlState(ped, "walk", false)
     setPedControlState(ped, "sprint", true)
+    setPedControlState(ped, "aim_weapon", false)
     setPedControlState(ped, "fire", false)
 end
 
@@ -120,6 +128,7 @@ local function updateMeleePed(ped, st, px, py)
     local dist = math.sqrt((dx * dx) + (dy * dy))
     local moving = dist >= MELEE_PUNCH_DIST
     applyPedMovementHeading(ped, st, dx, dy, moving)
+    setPedControlState(ped, "aim_weapon", false)
 
     if dist > MELEE_SPRINT_DIST then
         setPedControlState(ped, "forwards", true)
@@ -140,6 +149,86 @@ local function updateMeleePed(ped, st, px, py)
     end
 end
 
+local function updateGunPed(ped, st, px, py, pz, nowMs)
+    local target = st.target
+    if not isElement(target) or isPedDead(target) then
+        clearPedControls(ped)
+        return
+    end
+
+    local tx, ty, tz = getElementPosition(target)
+    local dx = tx - px
+    local dy = ty - py
+    local dist = math.sqrt((dx * dx) + (dy * dy))
+    local shootRange = (st.weaponId == 25) and SHOTGUN_SHOOT_RANGE or (Data.GUN_SHOOT_RANGE or 32.0)
+
+    local hasLOS = true
+    if type(processLineOfSight) == "function" then
+        local hit, _, _, _, hitElem = processLineOfSight(
+            px,
+            py,
+            (tonumber(pz) or 0) + 0.65,
+            tx,
+            ty,
+            (tonumber(tz) or 0) + 0.55,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            ped
+        )
+        hasLOS = (not hit) or (hitElem == target)
+    end
+
+    if dist > shootRange or not hasLOS then
+        st.burstTick = 0
+        applyPedMovementHeading(ped, st, dx, dy, true)
+        setPedControlState(ped, "aim_weapon", false)
+        setPedControlState(ped, "fire", false)
+        setPedControlState(ped, "forwards", true)
+        setPedControlState(ped, "walk", false)
+        setPedControlState(ped, "sprint", dist > 10.0)
+        return
+    end
+
+    local heading = Data.computeHeadingMTA(dx, dy)
+    if type(setPedCameraRotation) == "function" then
+        setPedCameraRotation(ped, Data.computePedCameraRotation(dx, dy))
+    end
+    setElementRotation(ped, 0, 0, heading)
+    st.rotInitialized = true
+
+    local ax, ay, az = Data.computeGunAimPoint(tx, ty, tz, st.aimSeed, nowMs, dist)
+    if type(setPedAimTarget) == "function" then
+        setPedAimTarget(ped, ax, ay, az)
+    end
+
+    setPedControlState(ped, "forwards", dist > 16.0)
+    setPedControlState(ped, "walk", false)
+    setPedControlState(ped, "sprint", false)
+    setPedControlState(ped, "aim_weapon", true)
+
+    local elapsed = nowMs - (st.localCombatStartedAt or nowMs)
+    local drawDelay = Data.ARMED_DRAW_DELAY_MS or 900
+    if elapsed < drawDelay then
+        setPedControlState(ped, "fire", false)
+        return
+    end
+
+    st.burstTick = (st.burstTick or 0) + 1
+    local isSmg = (st.weaponId == 28 or st.weaponId == 32)
+    local shouldFire
+    if isSmg then
+        shouldFire = ((st.burstTick - 1) % 5) < 3
+    else
+        shouldFire = ((st.burstTick - 1) % 2) == 0
+    end
+    setPedControlState(ped, "fire", shouldFire)
+end
+
 local function runClientSyncTick()
     if type(isElementSyncer) ~= "function" or type(setPedControlState) ~= "function" then
         return
@@ -149,15 +238,20 @@ local function runClientSyncTick()
 
     for ped, st in pairs(syncedPeds) do
         if not isElement(ped) or isPedDead(ped) then
+            if isElement(ped) then
+                clearPedControls(ped)
+            end
             table.insert(toRemove, ped)
         elseif isElementSyncer(ped) then
-            local px, py = getElementPosition(ped)
+            local px, py, pz = getElementPosition(ped)
             if st.mode == "walk" then
                 updateWalkPed(ped, st, px, py, nowMs)
             elseif st.mode == "flee" then
                 updateFleePed(ped, st, px, py)
             elseif st.mode == "fight_melee" then
                 updateMeleePed(ped, st, px, py)
+            elseif st.mode == "fight_gun" then
+                updateGunPed(ped, st, px, py, pz, nowMs)
             else
                 clearPedControls(ped)
             end
@@ -168,6 +262,7 @@ local function runClientSyncTick()
         local ped = toRemove[i]
         syncedPeds[ped] = nil
         lastWaypointRequestByPed[ped] = nil
+        lastDamageReportByPed[ped] = nil
     end
 end
 
@@ -254,15 +349,35 @@ local function handlePedSyncState(packet)
         clearPedControls(ped)
         syncedPeds[ped] = nil
         lastWaypointRequestByPed[ped] = nil
+        lastDamageReportByPed[ped] = nil
         return
     end
 
+    local prev = syncedPeds[ped]
     local mode = packet.mode or "walk"
     local waypoints = packet.waypoints or {}
     local wpIdx = 1
     if mode == "walk" and #waypoints > 0 then
         local px, py = getElementPosition(ped)
         wpIdx = selectWalkWaypointIndex(waypoints, px, py)
+    end
+
+    local nowMs = getTickCount()
+    local localCombatStartedAt = nil
+    local burstTick = 0
+    if mode == "fight_gun" then
+        if prev and prev.mode == "fight_gun" and prev.serverCombatStartedAt == packet.combatStartedAt then
+            localCombatStartedAt = prev.localCombatStartedAt
+            burstTick = prev.burstTick or 0
+        elseif type(packet.combatElapsedMs) == "number" then
+            localCombatStartedAt = nowMs - math.max(0, packet.combatElapsedMs)
+        elseif type(packet.combatStartedAt) == "number"
+            and packet.combatStartedAt <= nowMs
+            and (nowMs - packet.combatStartedAt) <= (Data.COMBAT_TIMEOUT_MS or 30000) then
+            localCombatStartedAt = packet.combatStartedAt
+        else
+            localCombatStartedAt = nowMs
+        end
     end
 
     syncedPeds[ped] = {
@@ -273,9 +388,64 @@ local function handlePedSyncState(packet)
         target = packet.target,
         threatX = packet.threatX,
         threatY = packet.threatY,
+        weaponId = packet.weaponId,
+        serverCombatStartedAt = packet.combatStartedAt,
+        localCombatStartedAt = localCombatStartedAt,
+        burstTick = burstTick,
+        aimSeed = (prev and prev.aimSeed) or ((math.floor(nowMs) % 997) + 1),
         seq = packet.seq or 1,
         punchPhase = false,
     }
+end
+
+local function handleClientPedDamage(attacker, weapon, _bodypart, loss)
+    local ped = source
+    if not isElement(ped) or getElementType(ped) ~= "ped" or isPedDead(ped) then
+        return
+    end
+    if not isElement(localPlayer) or isPedDead(localPlayer) then
+        return
+    end
+    local numLoss = tonumber(loss) or 0
+    if numLoss <= 0 then
+        return
+    end
+
+    local damageKind
+    local numWeapon = tonumber(weapon) or 0
+    if attacker == localPlayer then
+        if numWeapon >= 0 and numWeapon <= 15 then
+            damageKind = "melee"
+        elseif numWeapon == 51 then
+            damageKind = "explosion"
+        else
+            damageKind = "gunfire"
+        end
+    elseif isElement(attacker)
+        and getElementType(attacker) == "vehicle"
+        and getVehicleOccupant(attacker, 0) == localPlayer then
+        local vx, vy, vz = getElementVelocity(attacker)
+        vx = tonumber(vx) or 0
+        vy = tonumber(vy) or 0
+        vz = tonumber(vz) or 0
+        local speedKmh = math.sqrt((vx * vx) + (vy * vy) + (vz * vz)) * 180.0
+        local minSpeed = Data.RUNOVER_MIN_SPEED_KMH or 20.0
+        local minLoss = Data.RUNOVER_MIN_LOSS or 10.0
+        if speedKmh < minSpeed and numLoss < minLoss then
+            return
+        end
+        damageKind = "runover"
+    else
+        return
+    end
+
+    local nowMs = getTickCount()
+    local lastSent = lastDamageReportByPed[ped]
+    if lastSent ~= nil and (nowMs - lastSent) < DAMAGE_REPORT_COOLDOWN_MS then
+        return
+    end
+    lastDamageReportByPed[ped] = nowMs
+    triggerServerEvent("gtasa:peds:reportPedDamage", resourceRoot, ped, damageKind, numWeapon, numLoss)
 end
 
 local function notifyServerGunfire(alertType, ex, ey, ez)
@@ -325,6 +495,7 @@ local function handleClientElementDestroy()
     local ped = source
     syncedPeds[ped] = nil
     lastWaypointRequestByPed[ped] = nil
+    lastDamageReportByPed[ped] = nil
 end
 
 local handleClientResourceStop
@@ -338,9 +509,11 @@ handleClientResourceStop = function()
     end
     syncedPeds = {}
     lastWaypointRequestByPed = {}
+    lastDamageReportByPed = {}
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:pedSyncState", resourceRoot, handlePedSyncState)
+        removeEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
         if localPlayer then
             removeEventHandler("onClientPlayerWeaponFire", localPlayer, handleClientWeaponFire)
         end
@@ -353,6 +526,7 @@ end
 syncTimer = setTimer(runClientSyncTick, Data.SYNC_TICK_MS, 0)
 
 addEventHandler("gtasa:pedSyncState", resourceRoot, handlePedSyncState)
+addEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
 if localPlayer then
     addEventHandler("onClientPlayerWeaponFire", localPlayer, handleClientWeaponFire)
 end

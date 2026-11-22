@@ -472,8 +472,10 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
         loadWorldStack()
 
         local okPed = exports.gtasa_core:setConfig("angry_ped_chance", 1.0)
+        local okArmed = exports.gtasa_core:setConfig("armed_ped_chance", 0.0)
         local okDrv = exports.gtasa_core:setConfig("angry_driver_chance", 1.0)
         assert_true(okPed)
+        assert_true(okArmed)
         assert_true(okDrv)
 
         local player = mock.createPlayer("Brawler", "SER_BRL", { pos = { 2310, -1688, 13.5 } })
@@ -507,10 +509,11 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
 
         mock.setElementSyncer(civPed, player)
         mock.setElementSyncer(trafficDriver, player)
+        setElementPosition(civPed, 2315, -1688, 13.5)
 
-        -- Non-fatal melee hit on angry pedestrian
+        -- Non-fatal melee hit on angry pedestrian via gtasa:peds:reportPedDamage
         mock.clearClientEvents()
-        triggerEvent("onPedDamage", civPed, player, 0, 3, 15)
+        mock.triggerServerEvent(player, "gtasa:peds:reportPedDamage", resourceRoot, civPed, "melee", 0, 15)
 
         local pedSyncEvs = findClientEventsByName("gtasa:pedSyncState")
         local foundPedMelee = false
@@ -769,6 +772,90 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             assert_match(statusMsg, "Clusters: 1")
             assert_match(statusMsg, "Vehicles: 9/70")
             assert_match(statusMsg, "Nav: file")
+        end
+    )
+
+    it("7) Runover via reportPedDamage triggers 1-star ped_assault & 25m panic; self-defense skips kill_civilian",
+        function()
+            loadWorldStack()
+
+            exports.gtasa_core:setConfig("angry_ped_chance", 0.0)
+            exports.gtasa_core:setConfig("armed_ped_chance", 0.0)
+
+            local p1 = mock.createPlayer("Driver", "SER_DRV", { pos = { 2310, -1688, 13.5 } })
+            triggerEvent("onPlayerJoin", p1)
+            setElementPosition(p1, 2310, -1688, 13.5)
+            mock.advanceTime(1500)
+
+            local civPeds = {}
+            local allPeds = getElementsByType("ped")
+            for i = 1, #allPeds do
+                if exports.gtasa_peds:isCivilianPed(allPeds[i]) then
+                    civPeds[#civPeds + 1] = allPeds[i]
+                end
+            end
+            assert_true(#civPeds >= 3, "expected at least 3 civilian peds")
+            local victimPed = civPeds[1]
+            local bystanderNear = civPeds[2]
+            local bystanderFar = civPeds[3]
+
+            mock.setElementSyncer(victimPed, p1)
+            mock.setElementSyncer(bystanderNear, p1)
+            mock.setElementSyncer(bystanderFar, p1)
+
+            setElementPosition(victimPed, 2318, -1688, 13.5) -- 8m from p1
+            setElementPosition(bystanderNear, 2335, -1688, 13.5) -- 17m from victimPed (<= 25m panic radius)
+            setElementPosition(bystanderFar, 2360, -1688, 13.5) -- 42m from victimPed (> 25m panic radius)
+
+            local car = createVehicle(411, 2310, -1688, 13.5)
+            warpPedIntoVehicle(p1, car, 0)
+
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, victimPed, "runover", 50, 25)
+
+            assert_eq(exports.gtasa_police:getWantedLevel(p1), 1, "runover must trigger 1-star ped_assault")
+
+            local syncEvs = findClientEventsByName("gtasa:pedSyncState")
+            local nearPanicked = false
+            local farPanicked = false
+            for i = 1, #syncEvs do
+                local pkt = syncEvs[i].args[1]
+                if type(pkt) == "table" and pkt.ped == bystanderNear and pkt.mode == "flee" then
+                    nearPanicked = true
+                elseif type(pkt) == "table" and pkt.ped == bystanderFar and pkt.mode == "flee" then
+                    farPanicked = true
+                end
+            end
+            assert_true(nearPanicked, "civilian within 25m of runover must enter flee")
+            assert_false(farPanicked, "civilian outside 25m of runover must not panic")
+
+            -- Self-defense test: provoke an armed ped so gtasa:hostileTarget == p1, clear stars, then kill the ped
+            removePedFromVehicle(p1)
+            exports.gtasa_core:setConfig("armed_ped_chance", 1.0)
+            setElementPosition(p1, 1544, -1672, 13.5)
+            mock.advanceTime(2500)
+
+            local armedPed = nil
+            local freshPeds = getElementsByType("ped")
+            for i = 1, #freshPeds do
+                local p = freshPeds[i]
+                if exports.gtasa_peds:isCivilianPed(p) then
+                    armedPed = p
+                    break
+                end
+            end
+            assert_not_nil(armedPed, "expected spawned armed ped")
+            mock.setElementSyncer(armedPed, p1)
+            setElementPosition(armedPed, 1549, -1672, 13.5)
+
+            mock.advanceTime(500)
+            mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, armedPed, "melee", 0, 10)
+            exports.gtasa_police:clearWantedLevel(p1, "test_self_defense")
+            assert_eq(exports.gtasa_police:getWantedLevel(p1), 0)
+
+            -- Killing the hostile armed ped in self-defense must NOT trigger kill_civilian (stays 0*)
+            killPed(armedPed, p1, 24)
+            assert_eq(exports.gtasa_police:getWantedLevel(p1), 0, "self-defense kill must not trigger kill_civilian")
         end
     )
 end)

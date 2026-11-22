@@ -4,13 +4,30 @@ local M = GtasaPedsLogic
 
 local MAX_PEDS = (GtasaPedsData and GtasaPedsData.MAX_PEDS_PER_CLUSTER) or 35
 local DEFAULT_DESPAWN_RADIUS = (GtasaPedsData and GtasaPedsData.DESPAWN_RADIUS) or 190
-local MELEE_TIMEOUT_MS = (GtasaPedsData and GtasaPedsData.MELEE_TIMEOUT_MS) or 30000
 local MELEE_MAX_DIST = (GtasaPedsData and GtasaPedsData.MELEE_MAX_DIST) or 45
+local GUN_MAX_DIST = (GtasaPedsData and GtasaPedsData.GUN_MAX_DIST) or 65
 local MELEE_CLOSE_GUARD_DIST = (GtasaPedsData and GtasaPedsData.MELEE_CLOSE_GUARD_DIST) or 6
-local CALM_FLEE_DURATION_MS = (GtasaPedsData and GtasaPedsData.CALM_FLEE_DURATION_MS) or 20000
+local MELEE_RETALIATE_CHANCE = (GtasaPedsData and GtasaPedsData.MELEE_RETALIATE_CHANCE) or 0.80
+local DEFAULT_PANIC_RADIUS = (GtasaPedsData and GtasaPedsData.DEFAULT_PANIC_RADIUS) or 45
+local MAX_SIMULTANEOUS_GUN_PEDS = (GtasaPedsData and GtasaPedsData.MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET) or 2
 
 local function isFinite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function sampleRng(rng)
+    local val
+    if type(rng) == "function" then
+        val = tonumber(rng())
+    elseif type(rng) == "number" then
+        val = rng
+    else
+        val = math.random()
+    end
+    if not isFinite(val) then
+        val = math.random()
+    end
+    return val
 end
 
 M.isFinite = isFinite
@@ -33,6 +50,13 @@ function M.dist2D(x1, y1, x2, y2)
     local dx = (tonumber(x2) or 0) - (tonumber(x1) or 0)
     local dy = (tonumber(y2) or 0) - (tonumber(y1) or 0)
     return math.sqrt((dx * dx) + (dy * dy))
+end
+
+function M.dist3D(x1, y1, z1, x2, y2, z2)
+    local dx = (tonumber(x2) or 0) - (tonumber(x1) or 0)
+    local dy = (tonumber(y2) or 0) - (tonumber(y1) or 0)
+    local dz = (tonumber(z2) or 0) - (tonumber(z1) or 0)
+    return math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
 end
 
 function M.computeTargetCount(density)
@@ -65,6 +89,42 @@ function M.rollTemperament(angryPedChance, randVal)
     return "calm"
 end
 
+function M.rollSubtype(armedChance, rng)
+    local chance = tonumber(armedChance)
+    if not isFinite(chance) then
+        chance = 0.12
+    end
+    chance = M.clamp(chance, 0, 1)
+
+    local r = sampleRng(rng)
+    if r < chance then
+        return "armed"
+    end
+    return "civilian"
+end
+
+function M.pickArmedWeapon(rng)
+    local weights = (GtasaPedsData and GtasaPedsData.ARMED_WEAPON_WEIGHTS) or {
+        { weaponId = 4, weight = 0.225, isFirearm = false },
+        { weaponId = 5, weight = 0.225, isFirearm = false },
+        { weaponId = 22, weight = 0.30, isFirearm = true },
+        { weaponId = 28, weight = 0.10, isFirearm = true },
+        { weaponId = 32, weight = 0.10, isFirearm = true },
+        { weaponId = 25, weight = 0.05, isFirearm = true },
+    }
+    local r = M.clamp(sampleRng(rng), 0, 0.999999)
+    local acc = 0
+    for i = 1, #weights do
+        local entry = weights[i]
+        acc = acc + entry.weight
+        if r < acc then
+            return entry.weaponId, entry.isFirearm == true
+        end
+    end
+    local last = weights[#weights]
+    return last.weaponId, last.isFirearm == true
+end
+
 function M.shouldDespawn(pedX, pedY, playersPosList, despawnRadius)
     if type(playersPosList) ~= "table" or #playersPosList == 0 then
         return true
@@ -94,73 +154,78 @@ function M.shouldDespawn(pedX, pedY, playersPosList, despawnRadius)
     return true or not anyValidPlayer
 end
 
-local function resolveThreatCoords(pedState, attackerId, threatX, threatY)
-    local tx = tonumber(threatX)
-    local ty = tonumber(threatY)
-    if isFinite(tx) and isFinite(ty) then
-        return tx, ty
-    end
-    if type(attackerId) == "table" then
-        if type(attackerId.pos) == "table" then
-            local ax = tonumber(attackerId.pos[1])
-            local ay = tonumber(attackerId.pos[2])
-            if isFinite(ax) and isFinite(ay) then
-                return ax, ay
-            end
-        end
-        if isFinite(tonumber(attackerId.x)) and isFinite(tonumber(attackerId.y)) then
-            return tonumber(attackerId.x), tonumber(attackerId.y)
-        end
-    end
-    if type(pedState) == "table" then
-        return tonumber(pedState.x) or 0, tonumber(pedState.y) or 0
-    end
-    return 0, 0
-end
-
-function M.decideDamageReaction(pedState, attackerId, isFatal, nowMs, threatX, threatY, allowMelee)
-    if type(pedState) ~= "table" or isFatal == true or attackerId == nil or attackerId == false then
+function M.decideDamageReaction(pedState, attacker, damageKind, rng, activeGunCountForTarget)
+    if type(pedState) ~= "table" or pedState.dead == true or attacker == nil or attacker == false then
         return nil
     end
-    local now = tonumber(nowMs) or 0
-    if pedState.temperament == "angry" and allowMelee ~= false then
-        return {
-            mode = "fight_melee",
-            target = attackerId,
-            expiresAt = now + MELEE_TIMEOUT_MS,
-        }
+
+    if pedState.subtype == "armed" then
+        if pedState.isFirearm == true then
+            local activeCount = tonumber(activeGunCountForTarget) or 0
+            if activeCount < MAX_SIMULTANEOUS_GUN_PEDS then
+                return "fight_gun"
+            end
+            if damageKind == "gunfire" or damageKind == "explosion" then
+                return "flee"
+            end
+            return "fight_melee"
+        end
+        return "fight_melee"
     end
 
-    local tx, ty = resolveThreatCoords(pedState, attackerId, threatX, threatY)
-    return {
-        mode = "flee",
-        threatX = tx,
-        threatY = ty,
-        expiresAt = now + CALM_FLEE_DURATION_MS,
-    }
+    if damageKind == "melee" then
+        if pedState.temperament == "angry" then
+            return "fight_melee"
+        end
+        if sampleRng(rng) < MELEE_RETALIATE_CHANCE then
+            return "fight_melee"
+        end
+        return "flee"
+    elseif damageKind == "runover" then
+        if pedState.temperament == "angry" and sampleRng(rng) < 0.50 then
+            return "fight_melee"
+        end
+        return "flee"
+    end
+
+    return "flee"
 end
 
-function M.shouldEndMelee(pedState, pedX, pedY, targetX, targetY, targetAlive, nowMs)
-    if type(pedState) ~= "table" or pedState.mode ~= "fight_melee" or pedState.target == nil then
+function M.shouldEndCombat(pedState, targetAlive, dist, nowMs)
+    if type(pedState) ~= "table" or pedState.target == nil then
+        return true
+    end
+    if pedState.mode ~= "fight_melee" and pedState.mode ~= "fight_gun" then
         return true
     end
     if not targetAlive then
         return true
     end
     local now = tonumber(nowMs) or 0
-    if isFinite(tonumber(pedState.expiresAt)) and now >= pedState.expiresAt then
+    if isFinite(tonumber(pedState.expiresAt)) and now >= tonumber(pedState.expiresAt) then
         return true
     end
+    local maxDist = (pedState.mode == "fight_gun") and GUN_MAX_DIST or MELEE_MAX_DIST
+    local d = tonumber(dist)
+    if isFinite(d) and d > maxDist then
+        return true
+    end
+    return false
+end
+
+function M.shouldEndMelee(pedState, pedX, pedY, targetX, targetY, targetAlive, nowMs)
+    if type(pedState) ~= "table" or pedState.mode ~= "fight_melee" then
+        return true
+    end
+    local dist = nil
     local px = tonumber(pedX)
     local py = tonumber(pedY)
     local tx = tonumber(targetX)
     local ty = tonumber(targetY)
     if isFinite(px) and isFinite(py) and isFinite(tx) and isFinite(ty) then
-        if M.dist2D(px, py, tx, ty) > MELEE_MAX_DIST then
-            return true
-        end
+        dist = M.dist2D(px, py, tx, ty)
     end
-    return false
+    return M.shouldEndCombat(pedState, targetAlive, dist, nowMs)
 end
 
 function M.shouldEndFlee(pedState, nowMs)
@@ -175,15 +240,32 @@ function M.shouldEndFlee(pedState, nowMs)
     return now >= exp
 end
 
-function M.shouldPanicOnAlert(pedState, pedX, pedY, originX, originY, radius, targetDist)
+function M.shouldPanicOnAlert(pedState, a1, a2, a3, a4, a5, a6)
     if type(pedState) ~= "table" or pedState.dead then
         return false
     end
-    local px = tonumber(pedX)
-    local py = tonumber(pedY)
-    local ox = tonumber(originX)
-    local oy = tonumber(originY)
-    local r = tonumber(radius)
+    if pedState.mode == "fight_gun" then
+        return false
+    end
+    if pedState.subtype == "armed" and (pedState.mode == "fight_melee" or pedState.mode == "fight_gun") then
+        return false
+    end
+
+    if a3 == nil and a4 == nil then
+        local distToAlert = tonumber(a1)
+        local r = (a2 ~= nil) and tonumber(a2) or DEFAULT_PANIC_RADIUS
+        if not isFinite(distToAlert) or distToAlert < 0 or not isFinite(r) or r < 0 then
+            return false
+        end
+        return distToAlert <= r
+    end
+
+    local px = tonumber(a1)
+    local py = tonumber(a2)
+    local ox = tonumber(a3)
+    local oy = tonumber(a4)
+    local r = tonumber(a5)
+    local targetDist = a6
     if not isFinite(px) or not isFinite(py) or not isFinite(ox) or not isFinite(oy) or not isFinite(r) or r < 0 then
         return false
     end
@@ -225,7 +307,7 @@ function M.resolveAlertOrigin(alertType, clientX, clientY, clientZ, ex, ey, ez, 
     return cx, cy, cz
 end
 
-function M.buildSyncPacket(pedState)
+function M.buildSyncPacket(pedState, nowMs)
     if type(pedState) ~= "table" then
         return nil
     end
@@ -243,7 +325,7 @@ function M.buildSyncPacket(pedState)
             end
         end
     end
-    return {
+    local pkt = {
         ped = pedState.ped,
         mode = pedState.mode or "walk",
         waypoints = waypointsCopy,
@@ -252,6 +334,14 @@ function M.buildSyncPacket(pedState)
         threatY = pedState.threatY,
         seq = pedState.syncSeq or 1,
     }
+    if pedState.mode == "fight_gun" then
+        pkt.weaponId = pedState.weaponId
+        pkt.combatStartedAt = pedState.combatStartedAt
+        if type(nowMs) == "number" and type(pedState.combatStartedAt) == "number" then
+            pkt.combatElapsedMs = math.max(0, nowMs - pedState.combatStartedAt)
+        end
+    end
+    return pkt
 end
 
 return M

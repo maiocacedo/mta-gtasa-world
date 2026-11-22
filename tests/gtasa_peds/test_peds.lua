@@ -3,10 +3,14 @@
 -- luacheck: globals createElement createPed createVehicle warpPedIntoVehicle destroyElement isElement
 -- luacheck: globals getElementType getElementsByType getElementPosition setElementPosition getElementRotation
 -- luacheck: globals setElementRotation getElementHealth setElementHealth getElementModel
+-- luacheck: globals getElementVelocity setElementVelocity getElementInterior setElementInterior
+-- luacheck: globals getElementDimension setElementDimension getElementData setElementData
 -- luacheck: globals getElementSyncer setElementSyncer isPedDead killPed
+-- luacheck: globals giveWeapon getPedWeapon getPedWeaponSlot setPedWeaponSlot
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerEvent triggerClientEvent triggerServerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
 -- luacheck: globals localPlayer isElementSyncer setPedControlState setPedCameraRotation getPedCameraRotation
+-- luacheck: globals processLineOfSight setPedAimTarget
 -- luacheck: globals GtasaPedsData GtasaPedsLogic
 -- luacheck: globals getActivePedCount isCivilianPed triggerPanicAt
 
@@ -62,6 +66,7 @@ local function setupCoreAndNavMocks(opts)
     local config = {
         ped_density = opts.ped_density ~= nil and opts.ped_density or 1.0,
         angry_ped_chance = opts.angry_ped_chance ~= nil and opts.angry_ped_chance or 0.35,
+        armed_ped_chance = opts.armed_ped_chance ~= nil and opts.armed_ped_chance or 0.0,
     }
     local pedNodes = opts.pedNodes or makePedNodesRing(2495, -1688, 40, 120)
     local nodesById = {}
@@ -260,6 +265,15 @@ describe("gtasa_peds :: g_peds_data", function()
         assert_eq(Data.MELEE_CLOSE_GUARD_DIST, 6)
         assert_eq(Data.PANIC_MIN_MS, 15000)
         assert_eq(Data.PANIC_MAX_MS, 25000)
+        assert_near(Data.MELEE_RETALIATE_CHANCE, 0.80, 1e-6)
+        assert_near(Data.RUNOVER_PANIC_RADIUS, 25.0, 1e-6)
+        assert_near(Data.RUNOVER_MIN_SPEED_KMH, 20.0, 1e-6)
+        assert_near(Data.RUNOVER_MIN_LOSS, 10.0, 1e-6)
+        assert_near(Data.GUN_SHOOT_RANGE, 32.0, 1e-6)
+        assert_near(Data.GUN_MAX_DIST, 65.0, 1e-6)
+        assert_eq(Data.COMBAT_TIMEOUT_MS, 30000)
+        assert_eq(Data.ARMED_DRAW_DELAY_MS, 900)
+        assert_eq(Data.MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET, 2)
 
         local regions = { "LS", "SF", "LV", "COUNTRYSIDE" }
         for i = 1, #regions do
@@ -268,9 +282,38 @@ describe("gtasa_peds :: g_peds_data", function()
             assert_not_nil(list, "skins list missing for region " .. r)
             assert_true(#list >= 5, "expected at least 5 civilian skins for " .. r)
             for j = 1, #list do
-                assert_true(list[j] ~= 0 and list[j] < 265 or list[j] > 288, "skin must not be CJ or police")
+                assert_true(list[j] ~= 0 and (list[j] < 265 or list[j] > 288), "skin must not be CJ or police")
+            end
+
+            local armedList = Data.ARMED_SKINS_BY_REGION and Data.ARMED_SKINS_BY_REGION[r]
+            assert_not_nil(armedList, "armed skins list missing for region " .. r)
+            assert_true(#armedList >= 5, "expected at least 5 armed skins for " .. r)
+            for j = 1, #armedList do
+                local s = armedList[j]
+                assert_true(s ~= 0 and s ~= 74 and s ~= 208 and (s < 280 or s > 288), "invalid armed skin " .. s)
             end
         end
+
+        assert_not_nil(Data.ARMED_WEAPON_WEIGHTS)
+        local weightSum = 0
+        for i = 1, #Data.ARMED_WEAPON_WEIGHTS do
+            weightSum = weightSum + Data.ARMED_WEAPON_WEIGHTS[i].weight
+        end
+        assert_near(weightSum, 1.0, 1e-6)
+    end)
+
+    it("computes ped gun spread and aim point with distance scaling", function()
+        assert_near(Data.computePedGunSpread(0), 0.9, 1e-6)
+        assert_near(Data.computePedGunSpread(-10), 0.9, 1e-6)
+        assert_near(Data.computePedGunSpread(20), 1.7, 1e-6)
+
+        local spread = Data.computePedGunSpread(25)
+        local ax1, ay1, az1 = Data.computeGunAimPoint(100, 200, 10, 1, 1000, 25)
+        local ax2, ay2, _ = Data.computeGunAimPoint(100, 200, 10, 2, 1600, 25)
+        assert_true(math.abs(ax1 - 100) <= spread + 1e-4)
+        assert_true(math.abs(ay1 - 200) <= spread + 1e-4)
+        assert_true(math.abs(az1 - 10.45) <= spread + 1e-4)
+        assert_true(ax1 ~= ax2 or ay1 ~= ay2, "aim point must vary across seed/time")
     end)
 
     it("computes MTA heading convention accurately", function()
@@ -322,46 +365,105 @@ describe("gtasa_peds :: s_peds_logic", function()
         assert_true(Logic.shouldDespawn(0, 0, {}, 190))
     end)
 
-    it("decides damage reaction for angry, calm, fatal, and nil attacker", function()
-        local angryPed = { temperament = "angry", mode = "walk", x = 10, y = 20 }
-        local calmPed = { temperament = "calm", mode = "walk", x = 10, y = 20 }
+    it("rolls subtype and picks armed weapons according to weighted distribution", function()
+        assert_eq(Logic.rollSubtype(0.12, function() return 0.05 end), "armed")
+        assert_eq(Logic.rollSubtype(0.12, function() return 0.12 end), "civilian")
+        assert_eq(Logic.rollSubtype(0.0, function() return 0.0 end), "civilian")
+        assert_eq(Logic.rollSubtype(1.0, function() return 0.99 end), "armed")
 
-        assert_nil(Logic.decideDamageReaction(angryPed, "player1", true, 5000))
-        assert_nil(Logic.decideDamageReaction(angryPed, nil, false, 5000))
+        local w1, f1 = Logic.pickArmedWeapon(function() return 0.10 end)
+        assert_eq(w1, 4)
+        assert_false(f1)
 
-        local rAngry = Logic.decideDamageReaction(angryPed, "player1", false, 5000)
-        assert_not_nil(rAngry)
-        assert_eq(rAngry.mode, "fight_melee")
-        assert_eq(rAngry.target, "player1")
-        assert_eq(rAngry.expiresAt, 35000)
+        local w2, f2 = Logic.pickArmedWeapon(function() return 0.30 end)
+        assert_eq(w2, 5)
+        assert_false(f2)
 
-        local rCalm = Logic.decideDamageReaction(calmPed, "player1", false, 5000, 14, 24)
-        assert_not_nil(rCalm)
-        assert_eq(rCalm.mode, "flee")
-        assert_eq(rCalm.threatX, 14)
-        assert_eq(rCalm.threatY, 24)
-        assert_eq(rCalm.expiresAt, 25000)
+        local w3, f3 = Logic.pickArmedWeapon(function() return 0.60 end)
+        assert_eq(w3, 22)
+        assert_true(f3)
+
+        local w4, f4 = Logic.pickArmedWeapon(function() return 0.80 end)
+        assert_eq(w4, 28)
+        assert_true(f4)
+
+        local w5, f5 = Logic.pickArmedWeapon(function() return 0.90 end)
+        assert_eq(w5, 32)
+        assert_true(f5)
+
+        local w6, f6 = Logic.pickArmedWeapon(function() return 0.97 end)
+        assert_eq(w6, 25)
+        assert_true(f6)
     end)
 
-    it("detects melee termination conditions (dead target, timeout, > 45m)", function()
-        local pedState = { mode = "fight_melee", target = "p1", expiresAt = 35000 }
+    it("decides damage reaction for melee 80%, runover, armed melee/firearm, and 2-shooter cap", function()
+        local calmCiv = { subtype = "civilian", temperament = "calm", mode = "walk" }
+        local angryCiv = { subtype = "civilian", temperament = "angry", mode = "walk" }
+        local armedGun = { subtype = "armed", isFirearm = true, weaponId = 22, temperament = "calm" }
+        local armedBlade = { subtype = "armed", isFirearm = false, weaponId = 4, temperament = "calm" }
 
-        assert_false(Logic.shouldEndMelee(pedState, 0, 0, 10, 0, true, 10000))
-        assert_false(Logic.shouldEndMelee(pedState, 0, 0, 45, 0, true, 34999))
+        assert_nil(Logic.decideDamageReaction(nil, "player1", "melee"))
+        assert_nil(Logic.decideDamageReaction(calmCiv, nil, "melee"))
 
-        assert_true(Logic.shouldEndMelee(pedState, 0, 0, 10, 0, false, 10000))
-        assert_true(Logic.shouldEndMelee(pedState, 0, 0, 10, 0, true, 35000))
-        assert_true(Logic.shouldEndMelee(pedState, 0, 0, 45.1, 0, true, 10000))
+        -- Armed firearm respects MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET = 2
+        assert_eq(Logic.decideDamageReaction(armedGun, "p1", "melee", nil, 0), "fight_gun")
+        assert_eq(Logic.decideDamageReaction(armedGun, "p1", "gunfire", nil, 1), "fight_gun")
+        assert_eq(Logic.decideDamageReaction(armedGun, "p1", "melee", nil, 2), "fight_melee")
+        assert_eq(Logic.decideDamageReaction(armedGun, "p1", "gunfire", nil, 2), "flee")
+
+        -- Armed melee weapon (knife/bat) always enters fight_melee
+        assert_eq(Logic.decideDamageReaction(armedBlade, "p1", "melee", nil, 0), "fight_melee")
+        assert_eq(Logic.decideDamageReaction(armedBlade, "p1", "runover", nil, 3), "fight_melee")
+
+        -- Civilian melee: 80% retaliate for calm, 100% for angry
+        assert_eq(Logic.decideDamageReaction(calmCiv, "p1", "melee", function() return 0.79 end, 0), "fight_melee")
+        assert_eq(Logic.decideDamageReaction(calmCiv, "p1", "melee", function() return 0.80 end, 0), "flee")
+        assert_eq(Logic.decideDamageReaction(angryCiv, "p1", "melee", function() return 0.99 end, 0), "fight_melee")
+
+        -- Civilian runover: angry 50% fight_melee / 50% flee; calm always flee
+        assert_eq(Logic.decideDamageReaction(angryCiv, "p1", "runover", function() return 0.49 end, 0), "fight_melee")
+        assert_eq(Logic.decideDamageReaction(angryCiv, "p1", "runover", function() return 0.50 end, 0), "flee")
+        assert_eq(Logic.decideDamageReaction(calmCiv, "p1", "runover", function() return 0.10 end, 0), "flee")
+
+        -- Civilian gunfire / explosion -> flee
+        assert_eq(Logic.decideDamageReaction(calmCiv, "p1", "gunfire", function() return 0.0 end, 0), "flee")
+        assert_eq(Logic.decideDamageReaction(calmCiv, "p1", "explosion", function() return 0.0 end, 0), "flee")
     end)
 
-    it("checks panic alert radius and preserves close melee fights (< 6m)", function()
+    it("detects combat termination conditions for fight_melee (45m) and fight_gun (65m)", function()
+        local meleeState = { mode = "fight_melee", target = "p1", expiresAt = 35000 }
+        local gunState = { mode = "fight_gun", target = "p1", expiresAt = 35000 }
+
+        assert_false(Logic.shouldEndCombat(meleeState, true, 10, 10000))
+        assert_false(Logic.shouldEndCombat(meleeState, true, 45, 34999))
+        assert_true(Logic.shouldEndCombat(meleeState, false, 10, 10000))
+        assert_true(Logic.shouldEndCombat(meleeState, true, 10, 35000))
+        assert_true(Logic.shouldEndCombat(meleeState, true, 45.1, 10000))
+
+        assert_false(Logic.shouldEndCombat(gunState, true, 55, 10000))
+        assert_false(Logic.shouldEndCombat(gunState, true, 65, 34999))
+        assert_true(Logic.shouldEndCombat(gunState, true, 65.1, 10000))
+        assert_true(Logic.shouldEndCombat(gunState, false, 20, 10000))
+
+        -- Backwards-compatible shouldEndMelee alias
+        assert_false(Logic.shouldEndMelee(meleeState, 0, 0, 10, 0, true, 10000))
+        assert_true(Logic.shouldEndMelee(meleeState, 0, 0, 45.1, 0, true, 10000))
+    end)
+
+    it("checks panic alert radius and keeps fight_gun / armed combat peds immune", function()
         local walkPed = { temperament = "calm", mode = "walk" }
         assert_true(Logic.shouldPanicOnAlert(walkPed, 10, 10, 15, 10, 45, nil))
         assert_false(Logic.shouldPanicOnAlert(walkPed, 100, 10, 15, 10, 45, nil))
+        assert_true(Logic.shouldPanicOnAlert(walkPed, 15))
+        assert_false(Logic.shouldPanicOnAlert(walkPed, 50))
 
         local angryMeleeClose = { temperament = "angry", mode = "fight_melee" }
         assert_false(Logic.shouldPanicOnAlert(angryMeleeClose, 10, 10, 15, 10, 45, 5.9))
         assert_true(Logic.shouldPanicOnAlert(angryMeleeClose, 10, 10, 15, 10, 45, 6.0))
+
+        local gunPed = { subtype = "armed", mode = "fight_gun" }
+        assert_false(Logic.shouldPanicOnAlert(gunPed, 5))
+        assert_false(Logic.shouldPanicOnAlert(gunPed, 10, 10, 12, 10, 45, 20))
     end)
 end)
 
@@ -1011,6 +1113,153 @@ describe("gtasa_peds :: server/s_main integration", function()
         local _, pktSpoof = findLastClientEvent("gtasa:pedSyncState", pedSpoofTarget)
         assert_nil(pktSpoof, "spoofed explosion > 120m from client must not affect remote peds")
     end)
+
+    it("validates reportPedDamage (anti-spoof, distance, runover 25m panic, ped_assault, hostileTarget)", function()
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        setupCoreAndNavMocks({
+            ped_density = 1.0,
+            angry_ped_chance = 1.0,
+            armed_ped_chance = 0.0,
+            pedNodes = makePedNodesRing(2495, -1688, 3, 120),
+        })
+        local crimes = {}
+        mock.registerExport("gtasa_police", "addCrime", function(player, crimeType)
+            table.insert(crimes, { player = player, crime = crimeType })
+            return 1, true
+        end)
+        loadPedsMain()
+
+        mock.advanceTime(1200)
+        local peds = getElementsByType("ped")
+        assert_eq(#peds, 3)
+        local pedVictim, pedNear, pedFar = peds[1], peds[2], peds[3]
+        for i = 1, 3 do
+            mock.setElementSyncer(peds[i], p1)
+        end
+
+        -- 1) Rejects melee > 15m (pedVictim at 40m)
+        setElementPosition(pedVictim, 2495 + 40, -1688, 13.5)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, pedVictim, "melee", 0, 15)
+        local _, pktTooFar = findLastClientEvent("gtasa:pedSyncState", pedVictim)
+        assert_nil(pktTooFar, "melee > 15m must be rejected")
+        assert_eq(#crimes, 0)
+
+        -- 2) Valid melee <= 15m sets gtasa:hostileTarget and reports ped_assault
+        setElementPosition(pedVictim, 2495 + 5, -1688, 13.5)
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, pedVictim, "melee", 0, 15)
+        local _, pktMelee = findLastClientEvent("gtasa:pedSyncState", pedVictim)
+        assert_not_nil(pktMelee)
+        assert_eq(pktMelee.mode, "fight_melee")
+        assert_eq(getElementData(pedVictim, "gtasa:hostileTarget"), p1)
+        assert_eq(#crimes, 1)
+        assert_eq(crimes[1].crime, "ped_assault")
+
+        -- Timeout clears gtasa:hostileTarget to false
+        mock.advanceTime(30000)
+        assert_eq(getElementData(pedVictim, "gtasa:hostileTarget"), false)
+
+        -- 3) Runover requires player driving vehicle <= 25m, triggers 25m panic and ped_assault
+        setElementPosition(pedVictim, 2495 + 10, -1688, 13.5)
+        setElementPosition(pedNear, 2495 + 28, -1688, 13.5) -- 18m from pedVictim (<= 25m)
+        setElementPosition(pedFar, 2495 + 50, -1688, 13.5) -- 40m from pedVictim (> 25m)
+
+        mock.clearClientEvents()
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, pedVictim, "runover", 50, 20)
+        local _, pktNoVeh = findLastClientEvent("gtasa:pedSyncState", pedVictim)
+        assert_nil(pktNoVeh, "runover on foot must be rejected")
+
+        local veh = createVehicle(411, 2495, -1688, 13.5)
+        warpPedIntoVehicle(p1, veh, 0)
+        mock.clearClientEvents()
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, pedVictim, "runover", 50, 20)
+
+        local _, pktNearPanic = findLastClientEvent("gtasa:pedSyncState", pedNear)
+        assert_not_nil(pktNearPanic, "ped within 25m of runover must panic")
+        assert_eq(pktNearPanic.mode, "flee")
+
+        local _, pktFarWalk = findLastClientEvent("gtasa:pedSyncState", pedFar)
+        assert_nil(pktFarWalk, "ped > 25m from runover must not panic")
+        assert_eq(#crimes, 2)
+    end)
+
+    it("spawns armed peds with hidden weapon, draws on damage, enforces 2-gun cap, and cleans up", function()
+        local origRandom = math.random
+        -- luacheck: push ignore 122
+        math.random = function(m, n)
+            if m == nil and n == nil then
+                return 0.60 -- selects Colt 45 (22, firearm) in [0.45, 0.75)
+            end
+            return origRandom(m, n)
+        end
+        -- luacheck: pop
+
+        local p1 = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        setupCoreAndNavMocks({
+            ped_density = 1.0,
+            angry_ped_chance = 0.0,
+            armed_ped_chance = 1.0,
+            pedNodes = makePedNodesRing(2495, -1688, 3, 120),
+        })
+        loadPedsMain()
+        mock.advanceTime(1200)
+
+        -- luacheck: push ignore 122
+        math.random = origRandom
+        -- luacheck: pop
+
+        local peds = getElementsByType("ped")
+        assert_eq(#peds, 3)
+        for i = 1, 3 do
+            mock.setElementSyncer(peds[i], p1)
+            setElementPosition(peds[i], 2495 + (i * 3), -1688, 13.5)
+            -- Weapon 22 given in slot 2, but holstered in slot 0 while walking
+            assert_eq(getPedWeapon(peds[i], 2), 22)
+            assert_eq(getPedWeaponSlot(peds[i]), 0)
+        end
+
+        -- First 2 armed peds enter fight_gun and draw weapon into slot 2
+        mock.clearClientEvents()
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, peds[1], "melee", 0, 10)
+        mock.advanceTime(150)
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, peds[2], "melee", 0, 10)
+        mock.advanceTime(150)
+        mock.triggerServerEvent(p1, "gtasa:peds:reportPedDamage", resourceRoot, peds[3], "melee", 0, 10)
+
+        local _, pkt1 = findLastClientEvent("gtasa:pedSyncState", peds[1])
+        local _, pkt2 = findLastClientEvent("gtasa:pedSyncState", peds[2])
+        local _, pkt3 = findLastClientEvent("gtasa:pedSyncState", peds[3])
+        assert_not_nil(pkt1)
+        assert_eq(pkt1.mode, "fight_gun")
+        assert_eq(pkt1.weaponId, 22)
+        assert_not_nil(pkt1.combatStartedAt)
+        assert_eq(getPedWeaponSlot(peds[1]), 2)
+        assert_eq(getElementData(peds[1], "gtasa:hostileTarget"), p1)
+
+        assert_not_nil(pkt2)
+        assert_eq(pkt2.mode, "fight_gun")
+        assert_eq(getPedWeaponSlot(peds[2]), 2)
+
+        -- 3rd armed ped hits MAX_SIMULTANEOUS_GUN_PEDS_PER_TARGET = 2 cap -> enters fight_melee
+        assert_not_nil(pkt3)
+        assert_eq(pkt3.mode, "fight_melee")
+        assert_eq(getElementData(peds[3], "gtasa:hostileTarget"), p1)
+
+        -- Player quit resets fight_gun peds back to walk, holsters weapon, and clears hostileTarget
+        local syncer2 = mock.createPlayer("Syncer2", "SER_S2", { pos = { 2495, -1688, 13.5 } })
+        mock.setElementSyncer(peds[1], syncer2)
+        mock.clearClientEvents()
+        triggerEvent("onPlayerQuit", p1, "Quit")
+        local _, pktQuit = findLastClientEvent("gtasa:pedSyncState", peds[1])
+        assert_not_nil(pktQuit)
+        assert_eq(pktQuit.mode, "walk")
+        assert_eq(getPedWeaponSlot(peds[1]), 0)
+        assert_eq(getElementData(peds[1], "gtasa:hostileTarget"), false)
+
+        -- Killing an armed ped releases it from activePeds
+        killPed(peds[2], syncer2, 24)
+        assert_false(isCivilianPed(peds[2]))
+    end)
 end)
 
 describe("gtasa_peds :: client/c_peds_sync", function()
@@ -1234,5 +1483,137 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         mock.advanceTime(120)
         assert_near(getPedCameraRotation(ped), 90, 1e-4)
         assert_eq(setElemRotCalls, 1)
+    end)
+
+    it("reports onClientPedDamage on resourceRoot for melee, gunfire, and runover >=20km/h while filtering noise",
+        function()
+            loadPedsDataAndLogic()
+            dofile(PEDS_DIR .. "client/c_peds_sync.lua")
+
+            addEvent("gtasa:peds:reportPedDamage", true)
+            local reports = {}
+            addEventHandler("gtasa:peds:reportPedDamage", resourceRoot, function(ped, kind, weapon, loss)
+                table.insert(reports, { ped = ped, kind = kind, weapon = weapon, loss = loss })
+            end)
+
+            local ped1 = createPed(10, 5, 0, 0)
+            local ped2 = createPed(11, 8, 0, 0)
+            local otherPlayer = mock.createPlayer("Other", "SER_OTH", { pos = { 5, 0, 0 } })
+
+            -- 1) Ignore damage dealt by another player
+            triggerEvent("onClientPedDamage", ped1, otherPlayer, 0, 3, 15)
+            assert_eq(#reports, 0)
+
+            -- 2) Melee hit by localPlayer (weapon 0 <= 15) -> "melee"
+            triggerEvent("onClientPedDamage", ped1, _G.localPlayer, 0, 3, 12)
+            assert_eq(#reports, 1)
+            assert_eq(reports[1].ped, ped1)
+            assert_eq(reports[1].kind, "melee")
+            assert_eq(reports[1].weapon, 0)
+
+            -- Throttle 300ms per ped blocks immediate duplicate on ped1, but allows ped2
+            triggerEvent("onClientPedDamage", ped1, _G.localPlayer, 0, 3, 12)
+            assert_eq(#reports, 1)
+
+            -- 3) Gunfire by localPlayer on ped2 -> "gunfire"
+            triggerEvent("onClientPedDamage", ped2, _G.localPlayer, 24, 3, 35)
+            assert_eq(#reports, 2)
+            assert_eq(reports[2].ped, ped2)
+            assert_eq(reports[2].kind, "gunfire")
+            assert_eq(reports[2].weapon, 24)
+
+            -- 4) Runover by vehicle driven by localPlayer: < 20 km/h and loss < 10 is ignored
+            mock.advanceTime(350)
+            local veh = createVehicle(411, 5, 0, 0)
+            warpPedIntoVehicle(_G.localPlayer, veh, 0)
+            setElementVelocity(veh, 0.02, 0, 0) -- 3.6 km/h (< 20 km/h)
+            triggerEvent("onClientPedDamage", ped1, veh, 50, 3, 4) -- loss 4 < 10
+            assert_eq(#reports, 2, "low-speed bump (<20 km/h and loss <10) must be ignored")
+
+            -- Speed >= 20 km/h (0.15 * 180 = 27 km/h) triggers "runover" even with small loss
+            setElementVelocity(veh, 0.15, 0, 0)
+            triggerEvent("onClientPedDamage", ped1, veh, 50, 3, 4)
+            assert_eq(#reports, 3)
+            assert_eq(reports[3].kind, "runover")
+        end
+    )
+
+    it("controls fight_gun peds with LOS check, 900ms draw delay, aim spread, and SMG/pistol bursts", function()
+        loadPedsDataAndLogic()
+        dofile(PEDS_DIR .. "client/c_peds_sync.lua")
+
+        local ped = createPed(102, 0, 0, 0)
+        local target = mock.createPlayer("Target", "SER_TGT", { pos = { 0, 15, 0 } })
+        syncerMap[ped] = true
+
+        local losBlocked = true
+        local wallElem = createElement("object")
+        mock.setProcessLineOfSightHandler(function()
+            if losBlocked then
+                return true, 0, 7, 0, wallElem
+            end
+            return false
+        end)
+
+        triggerEvent("gtasa:pedSyncState", resourceRoot, {
+            ped = ped,
+            mode = "fight_gun",
+            target = target,
+            weaponId = 28, -- Uzi SMG (3 ticks ON / 2 ticks OFF)
+            combatStartedAt = getTickCount(),
+        })
+
+        -- 1) LOS blocked: advances toward target without aiming or firing
+        mock.advanceTime(120)
+        assert_false(controlHistory[ped].aim_weapon)
+        assert_false(controlHistory[ped].fire)
+        assert_true(controlHistory[ped].forwards)
+        assert_true(controlHistory[ped].sprint)
+
+        -- 2) Clear LOS, still within 900ms draw delay (at 240ms): aims with spread, does NOT fire yet
+        losBlocked = false
+        mock.advanceTime(120)
+        assert_true(controlHistory[ped].aim_weapon)
+        assert_false(controlHistory[ped].fire)
+        assert_not_nil(ped.aimTarget)
+
+        -- 3) Advance past 900ms draw delay -> SMG fires 3 ticks ON, 2 ticks OFF
+        mock.advanceTime(720) -- total 960ms >= 900ms (tick 1 after delay)
+        assert_true(controlHistory[ped].aim_weapon)
+        assert_true(controlHistory[ped].fire)
+
+        mock.advanceTime(120) -- tick 2 ON
+        assert_true(controlHistory[ped].fire)
+        mock.advanceTime(120) -- tick 3 ON
+        assert_true(controlHistory[ped].fire)
+        mock.advanceTime(120) -- tick 4 OFF
+        assert_false(controlHistory[ped].fire)
+        mock.advanceTime(120) -- tick 5 OFF
+        assert_false(controlHistory[ped].fire)
+        mock.advanceTime(120) -- tick 6 ON
+        assert_true(controlHistory[ped].fire)
+
+        -- Semi-auto pistol (weapon 22) alternates fire pulse ON/OFF after draw delay
+        local pedPistol = createPed(103, 0, 0, 0)
+        syncerMap[pedPistol] = true
+        triggerEvent("gtasa:pedSyncState", resourceRoot, {
+            ped = pedPistol,
+            mode = "fight_gun",
+            target = target,
+            weaponId = 22,
+            combatStartedAt = getTickCount(),
+        })
+        mock.advanceTime(960) -- >= 900ms draw delay -> tick 1 ON
+        assert_true(controlHistory[pedPistol].aim_weapon)
+        assert_true(controlHistory[pedPistol].fire)
+        mock.advanceTime(120) -- tick 2 OFF
+        assert_false(controlHistory[pedPistol].fire)
+        mock.advanceTime(120) -- tick 3 ON
+        assert_true(controlHistory[pedPistol].fire)
+
+        -- Despawn clears aim_weapon and fire
+        triggerEvent("gtasa:pedSyncState", resourceRoot, { ped = ped, mode = "despawn" })
+        assert_false(controlHistory[ped].aim_weapon)
+        assert_false(controlHistory[ped].fire)
     end)
 end)
