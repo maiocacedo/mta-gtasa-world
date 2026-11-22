@@ -2035,6 +2035,40 @@ describe("gtasa_police :: server adapter integration", function()
         end
         assert_true(sawV2c1IdleOnPedSyncer, "split-syncer: ped syncer (syncerB) must receive idle state for v2c1")
         assert_true(sawV2c1IdleOnVehSyncer, "split-syncer: veh syncer (target) must ALSO receive idle state for v2c1")
+
+        -- R3 handleElementStopSync: must NOT release surviving syncer in split-syncer or dismounted foot cops
+        -- Case 1: v2c0 loses ped sync from target while target still syncs veh2 -> NO release to target
+        mock.setElementSyncer(v2c0, syncerB)
+        mock.setElementSyncer(veh2, target)
+        mock.clearClientEvents()
+        triggerEvent("onElementStopSync", v2c0, target)
+        local stopPedEvts = mock.getClientEvents()
+        assert_eq(#stopPedEvts, 0, "stopSync on ped must NOT send release while oldSyncer still syncs occupied veh")
+
+        -- Case 2: veh2 loses vehicle sync from syncerB while syncerB still syncs v2c0 & v2c1 -> NO release for them
+        mock.setElementSyncer(veh2, target)
+        mock.clearClientEvents()
+        triggerEvent("onElementStopSync", veh2, syncerB)
+        local stopVehEvts = mock.getClientEvents()
+        assert_eq(#stopVehEvts, 0, "stopSync on veh must NOT send release for peds still synced by oldSyncer")
+
+        -- Case 3: veh1 (empty after dismount, v1c0/v1c1 on foot synced by target) stops sync on target -> NO release
+        mock.setElementSyncer(veh1, syncerB)
+        mock.clearClientEvents()
+        triggerEvent("onElementStopSync", veh1, target)
+        local stopEmptyVehEvts = mock.getClientEvents()
+        assert_eq(#stopEmptyVehEvts, 0, "stopSync on empty cruiser must NOT release foot cops still synced by target")
+
+        -- Case 4: when oldSyncer truly loses BOTH ped and vehicle sync -> DOES send release
+        mock.setElementSyncer(v2c0, target)
+        mock.setElementSyncer(veh2, target)
+        mock.clearClientEvents()
+        triggerEvent("onElementStopSync", v2c0, syncerB)
+        local trueReleaseEvts = mock.getClientEvents()
+        assert_eq(#trueReleaseEvts, 1)
+        assert_eq(trueReleaseEvts[1].target, syncerB)
+        assert_eq(trueReleaseEvts[1].args[1].ped, v2c0)
+        assert_eq(trueReleaseEvts[1].args[1].mode, "release")
     end)
 end)
 

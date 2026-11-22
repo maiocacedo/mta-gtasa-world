@@ -1891,6 +1891,10 @@ local function handleElementStopSync(oldSyncer)
     local elem = source
     local pedUnit = policePeds[elem]
     if pedUnit and isElement(elem) then
+        local occVeh = getPedOccupiedVehicle(elem)
+        if isElement(occVeh) and policeVehicles[occVeh] == pedUnit and getElementSyncer(occVeh) == oldSyncer then
+            return
+        end
         triggerClientEvent(oldSyncer, "gtasa:policeSyncState", resourceRoot, {
             ped = elem,
             mode = "release",
@@ -1902,7 +1906,7 @@ local function handleElementStopSync(oldSyncer)
     if vehUnit and type(vehUnit.peds) == "table" then
         for i = 1, #vehUnit.peds do
             local ped = vehUnit.peds[i]
-            if isElement(ped) then
+            if isElement(ped) and getElementSyncer(ped) ~= oldSyncer then
                 triggerClientEvent(oldSyncer, "gtasa:policeSyncState", resourceRoot, {
                     ped = ped,
                     mode = "release",
