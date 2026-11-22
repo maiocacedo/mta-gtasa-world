@@ -903,4 +903,130 @@ for i = 1, #M.STAT_PRESETS do
     M.STAT_PRESETS_BY_ID[M.STAT_PRESETS[i].id] = M.STAT_PRESETS[i]
 end
 
+-- ============================================================================
+-- Drive-By, Speedometer & First-Person Camera Catalogs + Pure Helpers (T9)
+-- ============================================================================
+
+M.DRIVEBY_DRIVER_WEAPONS = {
+    [22] = true,
+    [23] = true,
+    [24] = true,
+    [28] = true,
+    [29] = true,
+    [32] = true,
+}
+
+-- Excludes 27 (SPAZ-12) matching official MTA realdriveby.zip
+M.DRIVEBY_PASSENGER_WEAPONS = {
+    [22] = true,
+    [23] = true,
+    [24] = true,
+    [25] = true,
+    [26] = true,
+    [28] = true,
+    [29] = true,
+    [30] = true,
+    [31] = true,
+    [32] = true,
+    [33] = true,
+}
+
+M.DRIVEBY_SHOT_DELAY_MS = {
+    [22] = 300,
+    [23] = 300,
+    [24] = 800,
+    [26] = 700,
+}
+
+-- Tanks/armored, buses, bicycles, planes, helicopters, RC, boats, trains, trailers
+-- (fixes official realdriveby typo 570472 into separate 570 and 472)
+M.DRIVEBY_BLOCKED_VEHICLES = {
+    -- Tanks / Armored
+    [432] = true, [601] = true,
+    -- Buses
+    [431] = true, [437] = true,
+    -- Bicycles
+    [481] = true, [509] = true, [510] = true,
+    -- Planes & Helicopters
+    [592] = true, [553] = true, [577] = true, [488] = true, [497] = true,
+    [548] = true, [563] = true, [512] = true, [476] = true, [447] = true,
+    [425] = true, [519] = true, [520] = true, [460] = true, [417] = true,
+    [469] = true, [487] = true, [513] = true, [593] = true, [511] = true,
+    -- RC Vehicles
+    [441] = true, [464] = true, [501] = true, [465] = true, [564] = true,
+    -- Trains / Trams / Hovercraft
+    [538] = true, [449] = true, [537] = true, [539] = true, [570] = true,
+    [569] = true, [590] = true,
+    -- Boats
+    [472] = true, [473] = true, [493] = true, [595] = true, [484] = true,
+    [430] = true, [453] = true, [452] = true, [446] = true, [454] = true,
+    -- Trailers
+    [606] = true, [591] = true, [607] = true, [611] = true, [610] = true,
+    [435] = true, [608] = true, [584] = true, [450] = true,
+}
+
+-- Vehicles with turret or fixed weapon where first-person camera suspends
+M.FP_BLOCKED_VEHICLES = {
+    [432] = true,
+    [601] = true,
+    [407] = true,
+    [425] = true,
+    [520] = true,
+    [447] = true,
+    [476] = true,
+}
+
+function M.isWeaponAllowedForDriveby(weaponId, seat)
+    local wid = tonumber(weaponId)
+    if not wid or wid ~= math.floor(wid) then
+        return false
+    end
+    local s = tonumber(seat) or 0
+    if s == 0 then
+        return M.DRIVEBY_DRIVER_WEAPONS[wid] == true
+    end
+    return M.DRIVEBY_PASSENGER_WEAPONS[wid] == true
+end
+
+function M.isVehicleBlockedForDriveby(modelId)
+    local mid = tonumber(modelId)
+    if not mid then
+        return true
+    end
+    return M.DRIVEBY_BLOCKED_VEHICLES[math.floor(mid)] == true
+end
+
+function M.computeSpeedKmh(vx, vy, vz)
+    local x = tonumber(vx) or 0
+    local y = tonumber(vy) or 0
+    local z = tonumber(vz) or 0
+    return math.floor(math.sqrt(x * x + y * y + z * z) * 180.0 + 0.5)
+end
+
+function M.computeVehicleHealthRatio(health)
+    local h = tonumber(health) or 0
+    local ratio = (h - 250.0) / 750.0
+    if ratio < 0.0 then
+        return 0.0
+    elseif ratio > 1.0 then
+        return 1.0
+    end
+    return ratio
+end
+
+function M.normalizeAngle180(deg)
+    local d = tonumber(deg) or 0
+    return ((d + 180.0) % 360.0) - 180.0
+end
+
+function M.computeFirstPersonVehiclePitch(fpPitch, vehRotX)
+    local p = (tonumber(fpPitch) or 0) + M.normalizeAngle180(vehRotX)
+    if p < -55.0 then
+        return -55.0
+    elseif p > 65.0 then
+        return 65.0
+    end
+    return p
+end
+
 return M

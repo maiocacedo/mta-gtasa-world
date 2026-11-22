@@ -15,4 +15,8 @@
     <script src="server/s_main.lua" type="server" />
     <script src="client/c_freeroam_ui.lua" type="client" cache="false" />
     <script src="client/c_map_gps.lua" type="client" cache="false" />
+    <script src="client/c_qol_hud.lua" type="client" cache="false" />
+    <script src="client/c_superman.lua" type="client" cache="false" />
+    <script src="client/c_firstperson.lua" type="client" cache="false" />
+    <script src="client/c_driveby.lua" type="client" cache="false" />
 </meta>

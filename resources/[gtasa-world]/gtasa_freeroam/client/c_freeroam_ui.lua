@@ -17,6 +17,7 @@
 GtasaFreeroamClient = GtasaFreeroamClient or {}
 GtasaFreeroamClient.worldGravity = (GtasaFreeroamData and GtasaFreeroamData.DEFAULT_GRAVITY) or 0.008
 GtasaFreeroamClient.lbComboUsed = false
+GtasaFreeroamClient.lbDownTick = 0
 
 addEvent("gtasa:fr:statusData", true)
 addEvent("gtasa:fr:notify", true)
@@ -98,8 +99,8 @@ local padMenuOpen = false
 local padTabIdx = 1
 local padSelIdx = 1
 local padItems = {}
-local padLastStickMoveMs = 0
-local padLastComboMs = 0
+local padLastStickMoveMs = -1000
+local padLastComboMs = -1000
 
 local PAD_TAB_NAMES = {
     "Veiculos",
@@ -688,6 +689,26 @@ local function rebuildPadTabItems()
         end })
         table.insert(items, { label = "[CAOS] Alternar Carro Indestrutivel", run = function()
             triggerServerEvent("gtasa:fr:vehicleAction", resourceRoot, "toggle_proof")
+        end })
+        table.insert(items, { label = "[CAOS] Decolar / Parar Superman", run = function()
+            if type(GtasaFreeroamClient.toggleSuperman) == "function" then
+                GtasaFreeroamClient.toggleSuperman()
+            end
+        end })
+        table.insert(items, { label = "[CAOS] Superman (Duplo Pulo no Ar) ON/OFF", run = function()
+            if type(GtasaFreeroamClient.setSupermanDoubleJumpEnabled) == "function"
+                and type(GtasaFreeroamClient.isSupermanDoubleJumpEnabled) == "function" then
+                local nextVal = not GtasaFreeroamClient.isSupermanDoubleJumpEnabled()
+                GtasaFreeroamClient.setSupermanDoubleJumpEnabled(nextVal)
+                if isElement(uiRefs.supermanDoubleJumpCheck) then
+                    guiCheckBoxSetSelected(uiRefs.supermanDoubleJumpCheck, nextVal)
+                end
+            end
+        end })
+        table.insert(items, { label = "[CAMERA] Camera 1a Pessoa (F3) ON/OFF", run = function()
+            if type(GtasaFreeroamClient.toggleFirstPerson) == "function" then
+                GtasaFreeroamClient.toggleFirstPerson()
+            end
         end })
         for i = 1, #GtasaFreeroamData.GRAVITY_PRESETS do
             local gp = GtasaFreeroamData.GRAVITY_PRESETS[i]
@@ -1424,13 +1445,44 @@ local function buildChaosTab(tab)
         triggerServerEvent("gtasa:fr:vehicleAction", resourceRoot, "toggle_proof")
     end, false)
 
+    guiCreateLabel(348, 174, 300, 20, "Voo Superman & Camera 1a Pessoa:", false, tab)
+    uiRefs.supermanDoubleJumpCheck = guiCreateCheckBox(
+        348,
+        202,
+        300,
+        26,
+        "Superman (Duplo Pulo no Ar)",
+        false,
+        false,
+        tab
+    )
+    local btnSuperman = guiCreateButton(348, 234, 152, 30, "Decolar / Parar Superman", false, tab)
+    local btnFirstPerson = guiCreateButton(508, 234, 146, 30, "Camera 1a Pessoa (F3)", false, tab)
+
+    addEventHandler("onClientGUIClick", uiRefs.supermanDoubleJumpCheck, function()
+        if type(GtasaFreeroamClient.setSupermanDoubleJumpEnabled) == "function" then
+            GtasaFreeroamClient.setSupermanDoubleJumpEnabled(
+                guiCheckBoxGetSelected(uiRefs.supermanDoubleJumpCheck)
+            )
+        end
+    end, false)
+    addEventHandler("onClientGUIClick", btnSuperman, function()
+        if type(GtasaFreeroamClient.toggleSuperman) == "function" then
+            GtasaFreeroamClient.toggleSuperman()
+        end
+    end, false)
+    addEventHandler("onClientGUIClick", btnFirstPerson, function()
+        if type(GtasaFreeroamClient.toggleFirstPerson) == "function" then
+            GtasaFreeroamClient.toggleFirstPerson()
+        end
+    end, false)
+
     guiCreateLabel(
         12,
         292,
         640,
         45,
-        "Dica: Pressione [F1] para abrir/fechar este ModMenu, [M] para o Mapa de Localizacao + GPS Waypoint, "
-            .. "ou [F11] para o radar nativo do MTA.",
+        "Dica: [F1] ModMenu | [M] Mapa + GPS | [F3] Camera 1a Pessoa | [X / Mouse2 / LB] Drive-By | [F11] Radar.",
         false,
         tab
     )
@@ -1620,11 +1672,17 @@ end
 
 local function handlePadComboCheck()
     local now = getTickCount()
-    if (now - padLastComboMs) < 350 then
-        return false
-    end
     if type(getKeyState) == "function" then
-        if getKeyState("joy5") and getKeyState("joy6") then
+        local lbDown = getKeyState("joy5")
+        local rbDown = getKeyState("joy6")
+        local backDown = getKeyState("joy7")
+        if lbDown and (rbDown or backDown) then
+            GtasaFreeroamClient.lbComboUsed = true
+        end
+        if (now - padLastComboMs) < 350 then
+            return false
+        end
+        if lbDown and rbDown then
             padLastComboMs = now
             GtasaFreeroamClient.lbComboUsed = true
             togglePadMenu()
@@ -1635,7 +1693,7 @@ local function handlePadComboCheck()
             togglePadMenu()
             return true
         end
-        if getKeyState("joy5") and getKeyState("joy7") then
+        if lbDown and backDown then
             padLastComboMs = now
             GtasaFreeroamClient.lbComboUsed = true
             toggleInteractiveMap()
@@ -1726,7 +1784,9 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     -- Gamepad / Controller bindings (LB+RB or L3+R3 = ModMenu, LB+Back = Map)
     bindKey("joy5", "down", function()
         GtasaFreeroamClient.lbComboUsed = false
+        GtasaFreeroamClient.lbDownTick = getTickCount()
         if not handlePadComboCheck() and padMenuOpen then
+            GtasaFreeroamClient.lbComboUsed = true
             switchPadTab(-1)
         end
     end)

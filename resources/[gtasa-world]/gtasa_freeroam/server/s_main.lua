@@ -11,6 +11,7 @@
 -- luacheck: globals setVehiclePaintjob setVehiclePlateText getVehicleOverrideLights setVehicleOverrideLights
 -- luacheck: globals getVehicleEngineState setVehicleEngineState isVehicleLocked setVehicleLocked
 -- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getPedOccupiedVehicleSeat
+-- luacheck: globals isPedInVehicle isPedDead cancelEvent
 -- luacheck: globals getVehicleOccupants getPedStat setPedStat
 -- luacheck: globals getPlayerName getPlayerMoney setPlayerMoney setPlayerWantedLevel
 -- luacheck: globals giveWeapon takeAllWeapons addPedClothes removePedClothes getClothesByTypeIndex
@@ -47,6 +48,7 @@ local REMOTE_EVENTS = {
     "gtasa:fr:requestStatus",
     "gtasa:fr:setStat",
     "gtasa:fr:applyStatPreset",
+    "gtasa:fr:setSuperman",
 }
 
 for i = 1, #REMOTE_EVENTS do
@@ -124,6 +126,19 @@ local function setJetpack(player, enabled)
     return false
 end
 
+local function clearSupermanState(player)
+    if isElement(player) and getElementData(player, "gtasa:superman") == true then
+        setElementData(player, "gtasa:superman", false)
+    end
+end
+
+local function isPlayerInAnyVehicle(player)
+    if type(isPedInVehicle) == "function" and isPedInVehicle(player) == true then
+        return true
+    end
+    return isElement(getPedOccupiedVehicle(player))
+end
+
 local function applyGravityToPlayer(player, g)
     if isElement(player) and getElementType(player) == "player" then
         if type(setPedGravity) == "function" then
@@ -178,6 +193,7 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
     local movedVeh = nil
 
     if isElement(veh) and getPedOccupiedVehicleSeat(player) == 0 and targetInt == 0 then
+        clearSupermanState(player)
         movedVeh = veh
         local _, _, rz = getElementRotation(veh)
         local targetRot = tonumber(rotZ)
@@ -207,6 +223,9 @@ local function teleportPlayerSafely(player, x, y, z, interior, dimension, rotZ, 
             end
         end
     else
+        if targetInt ~= 0 then
+            clearSupermanState(player)
+        end
         if isElement(veh) then
             removePedFromVehicle(player)
         end
@@ -349,6 +368,8 @@ local function handleSpawnVehicle(modelId)
         notify(player, "Modelo de veiculo invalido.", 230, 80, 80)
         return
     end
+
+    clearSupermanState(player)
 
     local oldVeh = getPedOccupiedVehicle(player)
     if isElement(oldVeh) then
@@ -1038,6 +1059,51 @@ local function handleRequestStatus()
     pushStatusToPlayer(player)
 end
 
+local function handleSetSuperman(isFlying)
+    local player = validateRemote("setSuperman")
+    if not player then
+        return
+    end
+    if type(isPedDead) == "function" and isPedDead(player) then
+        setElementData(player, "gtasa:superman", false)
+        return
+    end
+
+    if isFlying == true then
+        if isPlayerInAnyVehicle(player) or (getElementInterior(player) or 0) ~= 0 then
+            setElementData(player, "gtasa:superman", false)
+            return
+        end
+        if hasJetpack(player) then
+            setJetpack(player, false)
+        end
+        setElementData(player, "gtasa:superman", true)
+    else
+        setElementData(player, "gtasa:superman", false)
+    end
+end
+
+local function handleVehicleStartEnter(enteringPlayer)
+    if isElement(enteringPlayer) and getElementData(enteringPlayer, "gtasa:superman") == true then
+        cancelEvent()
+    end
+end
+
+local function handlePlayerVehicleEnter()
+    if isElement(source) and getElementData(source, "gtasa:superman") == true then
+        removePedFromVehicle(source)
+        setElementData(source, "gtasa:superman", false)
+    end
+end
+
+local function handlePlayerStealthKill(targetPlayer)
+    local attackerFlying = isElement(source) and getElementData(source, "gtasa:superman") == true
+    local targetFlying = isElement(targetPlayer) and getElementData(targetPlayer, "gtasa:superman") == true
+    if attackerFlying or targetFlying then
+        cancelEvent()
+    end
+end
+
 local function handlePlayerJoin()
     applyGravityToPlayer(source, currentWorldGravity)
     outputChatBox(
@@ -1062,11 +1128,13 @@ end
 
 local function handlePlayerWasted()
     releaseGroundFreeze(source)
+    clearSupermanState(source)
 end
 
 local function handlePlayerQuit()
     local player = source
     releaseGroundFreeze(player)
+    clearSupermanState(player)
     rateLimiter.clearPlayer(player)
     local list = vehicleTracker.popAllForPlayer(player)
     for i = 1, #list do
@@ -1114,6 +1182,10 @@ local function handleResourceStop()
             destroyElement(all[i])
         end
     end
+    local players = getElementsByType("player")
+    for i = 1, #players do
+        clearSupermanState(players[i])
+    end
 end
 
 addEventHandler("gtasa:fr:spawnVehicle", root, handleSpawnVehicle)
@@ -1134,12 +1206,16 @@ addEventHandler("gtasa:fr:setChaos", root, handleSetChaos)
 addEventHandler("gtasa:fr:requestStatus", root, handleRequestStatus)
 addEventHandler("gtasa:fr:setStat", root, handleSetStat)
 addEventHandler("gtasa:fr:applyStatPreset", root, handleApplyStatPreset)
+addEventHandler("gtasa:fr:setSuperman", root, handleSetSuperman)
 
 addEventHandler("onPlayerJoin", root, handlePlayerJoin)
 addEventHandler("onPlayerResourceStart", root, handlePlayerResourceStart)
 addEventHandler("onPlayerSpawn", root, handlePlayerSpawn)
 addEventHandler("onPlayerWasted", root, handlePlayerWasted)
 addEventHandler("onPlayerQuit", root, handlePlayerQuit)
+addEventHandler("onVehicleStartEnter", root, handleVehicleStartEnter)
+addEventHandler("onPlayerVehicleEnter", root, handlePlayerVehicleEnter)
+addEventHandler("onPlayerStealthKill", root, handlePlayerStealthKill)
 addEventHandler("onElementDestroy", root, handleElementDestroy)
 addEventHandler("onElementDataChange", root, handleElementDataChange)
 addEventHandler("onResourceStop", resourceRoot, handleResourceStop)

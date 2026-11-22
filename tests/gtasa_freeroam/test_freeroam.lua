@@ -10,6 +10,8 @@
 -- luacheck: globals getVehicleColor setVehicleColor getVehicleHeadLightColor getVehicleUpgrades
 -- luacheck: globals getVehiclePaintjob getVehiclePlateText getVehicleOverrideLights getVehicleEngineState
 -- luacheck: globals isVehicleLocked getPedOccupiedVehicle warpPedIntoVehicle createVehicle
+-- luacheck: globals setElementInterior setPedWearingJetpack wasEventCancelled isPedDoingGangDriveby
+-- luacheck: globals getPedWeaponSlot getPedCameraRotation setPedControlState killPed
 -- luacheck: globals GtasaFreeroamData GtasaFreeroamLogic GtasaFreeroamClient exports os
 
 local runner = require("tests.harness.test_runner")
@@ -319,6 +321,69 @@ describe("gtasa_freeroam :: pure validators and FIFO vehicle tracker", function(
         assert_eq(pre.id, "cj_muscular")
         assert_true(pre.heal)
         assert_false(Logic.validateStatPreset("unknown_preset"))
+    end)
+
+    it("provides pure drive-by, speedometer, and first-person vehicle pitch helpers", function()
+        -- Drive-by weapon rules (driver vs passenger, excluding 27)
+        assert_true(Data.isWeaponAllowedForDriveby(28, 0))
+        assert_true(Data.isWeaponAllowedForDriveby(29, 0))
+        assert_true(Data.isWeaponAllowedForDriveby(22, 0))
+        assert_false(Data.isWeaponAllowedForDriveby(31, 0))
+        assert_false(Data.isWeaponAllowedForDriveby(25, 0))
+        assert_false(Data.isWeaponAllowedForDriveby(27, 0))
+
+        assert_true(Data.isWeaponAllowedForDriveby(31, 1))
+        assert_true(Data.isWeaponAllowedForDriveby(25, 1))
+        assert_true(Data.isWeaponAllowedForDriveby(26, 1))
+        assert_true(Data.isWeaponAllowedForDriveby(33, 1))
+        assert_false(Data.isWeaponAllowedForDriveby(27, 1), "SPAZ-12 (27) must be excluded from drive-by")
+        assert_false(Data.isWeaponAllowedForDriveby(34, 1))
+        assert_false(Data.isWeaponAllowedForDriveby(38, 1))
+
+        assert_eq(Data.DRIVEBY_SHOT_DELAY_MS[22], 300)
+        assert_eq(Data.DRIVEBY_SHOT_DELAY_MS[23], 300)
+        assert_eq(Data.DRIVEBY_SHOT_DELAY_MS[24], 800)
+        assert_eq(Data.DRIVEBY_SHOT_DELAY_MS[26], 700)
+
+        -- Drive-by blocked vehicles (typo 570472 fixed into 570 and 472)
+        assert_true(Data.isVehicleBlockedForDriveby(432))
+        assert_true(Data.isVehicleBlockedForDriveby(601))
+        assert_true(Data.isVehicleBlockedForDriveby(570))
+        assert_true(Data.isVehicleBlockedForDriveby(472))
+        assert_true(Data.isVehicleBlockedForDriveby(481))
+        assert_true(Data.isVehicleBlockedForDriveby(431))
+        assert_true(Data.isVehicleBlockedForDriveby(520))
+        assert_false(Data.isVehicleBlockedForDriveby(411))
+        assert_false(Data.isVehicleBlockedForDriveby(522))
+
+        -- First-person blocked turret/fixed-gun vehicles
+        assert_not_nil(Data.FP_BLOCKED_VEHICLES)
+        assert_true(Data.FP_BLOCKED_VEHICLES[432])
+        assert_true(Data.FP_BLOCKED_VEHICLES[601])
+        assert_true(Data.FP_BLOCKED_VEHICLES[407])
+        assert_true(Data.FP_BLOCKED_VEHICLES[425])
+        assert_true(Data.FP_BLOCKED_VEHICLES[520])
+        assert_true(Data.FP_BLOCKED_VEHICLES[447])
+        assert_true(Data.FP_BLOCKED_VEHICLES[476])
+
+        -- Speedometer & vehicle health ratio
+        assert_eq(Data.computeSpeedKmh(0, 0, 0), 0)
+        assert_eq(Data.computeSpeedKmh(1, 0, 0), 180)
+        assert_eq(Data.computeSpeedKmh(0.3, 0.4, 0), 90)
+        assert_near(Data.computeVehicleHealthRatio(1000), 1.0, 1e-6)
+        assert_near(Data.computeVehicleHealthRatio(625), 0.5, 1e-6)
+        assert_near(Data.computeVehicleHealthRatio(250), 0.0, 1e-6)
+        assert_near(Data.computeVehicleHealthRatio(100), 0.0, 1e-6)
+        assert_near(Data.computeVehicleHealthRatio(1500), 1.0, 1e-6)
+
+        -- Angle normalization and first-person vehicle pitch (vrx = 355 -> -5, no clamp lock!)
+        assert_near(Data.normalizeAngle180(0), 0, 1e-6)
+        assert_near(Data.normalizeAngle180(355), -5, 1e-6)
+        assert_near(Data.normalizeAngle180(185), -175, 1e-6)
+        assert_near(Data.computeFirstPersonVehiclePitch(0, 355), -5, 1e-6)
+        assert_near(Data.computeFirstPersonVehiclePitch(10, 355), 5, 1e-6)
+        assert_near(Data.computeFirstPersonVehiclePitch(40, 40), 65, 1e-6)
+        assert_near(Data.computeFirstPersonVehiclePitch(-40, 340), -55, 1e-6)
     end)
 end)
 
@@ -813,6 +878,65 @@ describe("gtasa_freeroam :: server s_main integration (MTA mock)", function()
         assert_eq(getPedStat(p1, 230), 1000)
         assert_eq(getElementHealth(p1), 200)
     end)
+
+    it("handles Superman server sync, jetpack removal, vehicle/stealth protections, and cleanup", function()
+        loadFreeroamServer()
+        local p1 = mock.createPlayer("Clark", "SER_SUP1", { pos = { 100, 100, 20 } })
+        local p2 = mock.createPlayer("Lois", "SER_SUP2", { pos = { 105, 100, 20 } })
+        local veh = createVehicle(411, 102, 100, 20)
+
+        -- Equip jetpack first; enabling Superman must strip jetpack and set gtasa:superman == true
+        setPedWearingJetpack(p1, true)
+        assert_true(isPedWearingJetpack(p1))
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_true(getElementData(p1, "gtasa:superman"))
+        assert_false(isPedWearingJetpack(p1), "Activating Superman must remove active jetpack")
+
+        -- onVehicleStartEnter must cancel entry while Superman is active
+        triggerEvent("onVehicleStartEnter", veh, p1, 0)
+        assert_true(wasEventCancelled(), "onVehicleStartEnter must cancel when player is in Superman mode")
+
+        -- onPlayerVehicleEnter fallback must eject player and clear superman
+        warpPedIntoVehicle(p1, veh, 0)
+        triggerEvent("onPlayerVehicleEnter", p1, veh, 0)
+        assert_false(getPedOccupiedVehicle(p1), "onPlayerVehicleEnter fallback must remove Superman from vehicle")
+        assert_false(getElementData(p1, "gtasa:superman"))
+
+        -- Re-enable Superman and verify onPlayerStealthKill cancels for both attacker and target
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_true(getElementData(p1, "gtasa:superman"))
+        triggerEvent("onPlayerStealthKill", p1, p2)
+        assert_true(wasEventCancelled(), "Stealth kill by Superman must be cancelled")
+        triggerEvent("onPlayerStealthKill", p2, p1)
+        assert_true(wasEventCancelled(), "Stealth kill targeting Superman must be cancelled")
+
+        -- handleSpawnVehicle must disable Superman before warping into vehicle
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:spawnVehicle", resourceRoot, 522)
+        assert_false(getElementData(p1, "gtasa:superman"))
+        assert_not_nil(getPedOccupiedVehicle(p1))
+
+        -- Reject enabling Superman while in vehicle
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_false(getElementData(p1, "gtasa:superman"), "Cannot activate Superman inside vehicle")
+
+        -- Reject enabling Superman while in interior ~= 0
+        _G.removePedFromVehicle(p1)
+        setElementInterior(p1, 1)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_false(getElementData(p1, "gtasa:superman"), "Cannot activate Superman in interior ~= 0")
+
+        -- onPlayerWasted clears Superman
+        setElementInterior(p1, 0)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_true(getElementData(p1, "gtasa:superman"))
+        killPed(p1)
+        assert_false(getElementData(p1, "gtasa:superman"), "onPlayerWasted must clear Superman state")
+    end)
 end)
 
 describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
@@ -830,7 +954,11 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         "dxDrawRectangle", "dxDrawImage", "dxDrawText", "dxDrawLine", "tocolor",
         "bindKey", "toggleControl", "setPlayerHudComponentVisible",
         "getKeyState", "getAnalogControlState", "getCursorPosition", "isCursorShowing",
-        "fileExists", "isPedInVehicle", "GtasaFreeroamData", "GtasaFreeroamClient",
+        "fileExists", "isPedInVehicle", "getCameraMatrix", "setCameraMatrix", "setCameraTarget",
+        "setGravity", "getVehicleName",
+        "getPedSimplestTask", "getPedAnimation", "getElementDistanceFromCentreOfMassToBaseOfModel",
+        "isElementStreamedIn", "getSlotFromWeapon",
+        "GtasaFreeroamData", "GtasaFreeroamClient",
     }
 
     local function installClientMocks()
@@ -842,9 +970,21 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
 
         local cursorCalls = {}
         local boundKeys = {}
+        local boundKeyLists = {}
+        local hudCalls = {}
+        local controlToggles = {}
+        local keyStates = {}
+        local analogStates = {}
+        local cameraMatrices = {}
+        local gravityCalls = 0
         local cursorState = { visible = false, toggleControls = false }
 
         _G.localPlayer = mock.createPlayer("ClientTester", "SER_CT1", { pos = { 2495, -1686, 13.8 } })
+        local origSetGravity = _G.setGravity
+        _G.setGravity = function(g)
+            gravityCalls = gravityCalls + 1
+            return origSetGravity(g)
+        end
         _G.showCursor = function(visible, toggleControls)
             cursorState.visible = (visible == true)
             cursorState.toggleControls = (toggleControls == true)
@@ -988,26 +1128,73 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
             return (a or 255) * 16777216 + (r or 0) * 65536 + (g or 0) * 256 + (b or 0)
         end
         _G.bindKey = function(key, keyState, fn)
-            boundKeys[key .. ":" .. keyState] = fn
+            local k = key .. ":" .. keyState
+            boundKeyLists[k] = boundKeyLists[k] or {}
+            table.insert(boundKeyLists[k], fn)
+            boundKeys[k] = function(...)
+                for i = 1, #boundKeyLists[k] do
+                    boundKeyLists[k][i](...)
+                end
+            end
             return true
         end
-        _G.toggleControl = function()
+        _G.toggleControl = function(ctrl, enabled)
+            controlToggles[ctrl] = enabled
             return true
         end
-        _G.setPlayerHudComponentVisible = function()
+        _G.setPlayerHudComponentVisible = function(comp, vis)
+            hudCalls[comp] = vis
             return true
         end
-        _G.getKeyState = function()
-            return false
+        _G.getKeyState = function(k)
+            return keyStates[k] == true
         end
-        _G.getAnalogControlState = function()
-            return 0
+        _G.getAnalogControlState = function(ctrl)
+            return analogStates[ctrl] or 0
         end
         _G.fileExists = function()
             return false
         end
-        _G.isPedInVehicle = function()
-            return false
+        _G.isPedInVehicle = function(ped)
+            return isElement(getPedOccupiedVehicle(ped))
+        end
+        _G.getCameraMatrix = function()
+            return 0, 0, 20, 0, 10, 20, 0, 70
+        end
+        _G.setCameraMatrix = function(x, y, z, lx, ly, lz)
+            table.insert(cameraMatrices, { x = x, y = y, z = z, lx = lx, ly = ly, lz = lz })
+            return true
+        end
+        _G.setCameraTarget = function(target)
+            _G.localPlayer.cameraTarget = target
+            return true
+        end
+        _G.getVehicleName = function(veh)
+            return "Veh_" .. tostring(getElementModel(veh))
+        end
+        _G.getPedSimplestTask = function(ped)
+            return ped._simplestTask or "TASK_SIMPLE_PLAYER_ON_FOOT"
+        end
+        _G.getPedAnimation = function(ped)
+            if ped and ped.animation then
+                return ped.animation.block, ped.animation.anim
+            end
+            return false, false
+        end
+        _G.getElementDistanceFromCentreOfMassToBaseOfModel = function()
+            return 1.0
+        end
+        _G.isElementStreamedIn = function()
+            return true
+        end
+        _G.getSlotFromWeapon = function(wid)
+            local map = {
+                [22] = 2, [23] = 2, [24] = 2,
+                [25] = 3, [26] = 3, [27] = 3,
+                [28] = 4, [29] = 4, [32] = 4,
+                [30] = 5, [31] = 5, [33] = 6, [34] = 6,
+            }
+            return map[wid] or 0
         end
 
         _G.GtasaFreeroamData = nil
@@ -1015,10 +1202,22 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         dofile(FR_DIR .. "shared/g_freeroam_data.lua")
         dofile(FR_DIR .. "client/c_freeroam_ui.lua")
         dofile(FR_DIR .. "client/c_map_gps.lua")
+        dofile(FR_DIR .. "client/c_qol_hud.lua")
+        dofile(FR_DIR .. "client/c_superman.lua")
+        dofile(FR_DIR .. "client/c_firstperson.lua")
+        dofile(FR_DIR .. "client/c_driveby.lua")
 
         return {
             cursorCalls = cursorCalls,
             boundKeys = boundKeys,
+            hudCalls = hudCalls,
+            controlToggles = controlToggles,
+            keyStates = keyStates,
+            analogStates = analogStates,
+            cameraMatrices = cameraMatrices,
+            getGravityCalls = function()
+                return gravityCalls
+            end,
         }
     end
 
@@ -1118,6 +1317,159 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         end
         env.boundKeys["F2:down"]()
         assert_false(GtasaFreeroamClient.isPadMenuOpen())
+    end)
+
+    it("manages speedometer on demand and toggles vehicle_name HUD component", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        local veh = createVehicle(411, 0, 0, 10)
+        warpPedIntoVehicle(_G.localPlayer, veh, 0)
+        setElementVelocity(veh, 0.5, 0, 0)
+
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, veh, 0)
+        assert_true(GtasaFreeroamClient.isSpeedometerActive())
+        assert_false(env.hudCalls["vehicle_name"])
+
+        triggerEvent("onClientRender", root)
+
+        triggerEvent("onClientPlayerVehicleExit", _G.localPlayer, veh, 0)
+        assert_false(GtasaFreeroamClient.isSpeedometerActive())
+        assert_true(env.hudCalls["vehicle_name"])
+    end)
+
+    it("runs Superman without setGravity, cancels only fall damage, and defaults double-jump OFF", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        assert_false(GtasaFreeroamClient.isSupermanDoubleJumpEnabled())
+        assert_false(GtasaFreeroamClient.isSupermanActive())
+
+        -- Toggle Superman ON, advance past takeoff delay, render several frames hovering
+        GtasaFreeroamClient.toggleSuperman(true)
+        mock.advanceTime(800)
+        assert_true(GtasaFreeroamClient.isSupermanActive())
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "superman")
+
+        setElementVelocity(_G.localPlayer, 0.5, 0.0, -0.3)
+        triggerEvent("onClientRender", root)
+        local _, _, vz = getElementVelocity(_G.localPlayer)
+        assert_near(vz, 0.0, 1e-6, "Hover must zero vz per-frame without calling setGravity(0)")
+        assert_eq(env.getGravityCalls(), 0, "Superman must NEVER call setGravity!")
+
+        -- Fall damage (weapon 54) is cancelled; gunfire (weapon 31) is NOT cancelled
+        triggerEvent("onClientPlayerDamage", _G.localPlayer, nil, 54, 3, 25)
+        assert_true(wasEventCancelled(), "Fall damage (weapon 54) must be cancelled while flying")
+        triggerEvent("onClientPlayerDamage", _G.localPlayer, nil, 31, 3, 25)
+        assert_false(wasEventCancelled(), "Police/player gunfire must NOT be cancelled by Superman")
+
+        GtasaFreeroamClient.toggleSuperman(false)
+        assert_false(GtasaFreeroamClient.isSupermanActive())
+        assert_eq(env.getGravityCalls(), 0)
+    end)
+
+    it("runs first-person camera F3 with arbiter suspension and normalized vehicle pitch", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        env.boundKeys["F3:down"]()
+        assert_true(GtasaFreeroamClient.isFirstPersonEnabled())
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "firstperson")
+
+        -- On foot with right stick analog input via special_control_right
+        env.analogStates["special_control_right"] = 0.5
+        triggerEvent("onClientPreRender", root, 100)
+        assert_true(#env.cameraMatrices >= 1)
+        env.analogStates["special_control_right"] = 0
+
+        -- Suspend when Map opens (Camera Arbiter: map > firstperson)
+        local countBefore = #env.cameraMatrices
+        GtasaFreeroamClient.toggleMap(true)
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "map")
+        triggerEvent("onClientPreRender", root, 16)
+        assert_eq(#env.cameraMatrices, countBefore, "First-person must suspend while map is open")
+        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+        GtasaFreeroamClient.toggleMap(false)
+
+        -- Suspend in blocked turret vehicle (Rhino 432)
+        local rhino = createVehicle(432, 0, 0, 10)
+        warpPedIntoVehicle(_G.localPlayer, rhino, 0)
+        countBefore = #env.cameraMatrices
+        triggerEvent("onClientPreRender", root, 16)
+        assert_eq(#env.cameraMatrices, countBefore, "First-person must suspend inside Rhino (432)")
+
+        -- Clean shutdown restores camera target
+        triggerEvent("onClientResourceStop", resourceRoot)
+        assert_false(GtasaFreeroamClient.isFirstPersonEnabled())
+        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+    end)
+
+    it("handles player drive-by with radio locks, LB-up combo safety, and instant-eject cleanup", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        local car = createVehicle(411, 0, 0, 10)
+        warpPedIntoVehicle(_G.localPlayer, car, 0)
+        _G.giveWeapon(_G.localPlayer, 28, 200, false) -- Micro Uzi (slot 4)
+        _G.giveWeapon(_G.localPlayer, 27, 50, false) -- SPAZ-12 (must be excluded)
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+
+        -- Toggle ON via 'x'
+        env.boundKeys["x:down"]()
+        assert_true(isPedDoingGangDriveby(_G.localPlayer))
+        assert_eq(getPedWeaponSlot(_G.localPlayer), 4)
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "driveby")
+        assert_false(env.controlToggles["radio_next"], "radio_next must be locked during drive-by")
+        assert_false(env.controlToggles["radio_previous"], "radio_previous must be locked during drive-by")
+        assert_false(env.controlToggles["vehicle_look_left"])
+        assert_false(env.controlToggles["vehicle_look_right"])
+        assert_false(env.controlToggles["vehicle_secondary_fire"])
+
+        -- onClientVehicleStartExit must immediately disable drive-by and unlock radio
+        triggerEvent("onClientVehicleStartExit", car, _G.localPlayer, 0)
+        assert_false(isPedDoingGangDriveby(_G.localPlayer))
+        assert_eq(getPedWeaponSlot(_G.localPlayer), 0)
+        assert_true(env.controlToggles["radio_next"])
+        assert_true(env.controlToggles["radio_previous"])
+
+        -- Re-enter vehicle and test LB+RB combo safety (joy5 up must NOT trigger drive-by after combo)
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+        env.keyStates["joy5"] = true
+        env.boundKeys["joy5:down"]()
+        env.keyStates["joy6"] = true
+        env.boundKeys["joy6:down"]()
+        assert_true(GtasaFreeroamClient.lbComboUsed)
+        assert_true(GtasaFreeroamClient.isPadMenuOpen())
+        -- Close pad menu, release joy5 while joy6 still held -> must NOT trigger drive-by
+        env.boundKeys["F2:down"]()
+        assert_false(GtasaFreeroamClient.isPadMenuOpen())
+        env.keyStates["joy5"] = false
+        env.boundKeys["joy5:up"]()
+        assert_false(isPedDoingGangDriveby(_G.localPlayer))
+        env.keyStates["joy6"] = false
+
+        -- Reverse order RB+LB also marks lbComboUsed and does NOT trigger drive-by on joy5 up
+        mock.advanceTime(500)
+        env.keyStates["joy6"] = true
+        env.boundKeys["joy6:down"]()
+        env.keyStates["joy5"] = true
+        env.boundKeys["joy5:down"]()
+        assert_true(GtasaFreeroamClient.lbComboUsed)
+        assert_true(GtasaFreeroamClient.isPadMenuOpen())
+        env.boundKeys["F2:down"]()
+        env.keyStates["joy6"] = false
+        env.keyStates["joy5"] = false
+        env.boundKeys["joy5:up"]()
+        assert_false(isPedDoingGangDriveby(_G.localPlayer))
+
+        -- Clean tap of joy5 (< 400ms, no combo) MUST toggle drive-by ON
+        mock.advanceTime(500)
+        env.keyStates["joy5"] = true
+        env.boundKeys["joy5:down"]()
+        mock.advanceTime(120)
+        env.keyStates["joy5"] = false
+        env.boundKeys["joy5:up"]()
+        assert_true(isPedDoingGangDriveby(_G.localPlayer))
     end)
 end)
 
