@@ -547,59 +547,56 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
         assert_true(foundDriverMelee, "angry carjacked driver must enter fight_melee targeting player")
     end)
 
-    it("4) Busted bail never goes negative, Wasted respawns at hospital, and /salvar persists SQLite", function()
+    it("4) Police dismounts <22m instead of Busted, Wasted fee clamps at $0, and /salvar persists SQLite", function()
+        -- luacheck: push globals getPedOccupiedVehicle
         loadWorldStack()
 
         local p1 = mock.createPlayer("CJ", "SER_CJ1", { accountName = "cj_coop" })
         triggerEvent("onPlayerJoin", p1)
 
-        -- Busted with balance ($150) < bail ($200 for 2*) -> clamped to $0, respawn at LSPD
-        setPlayerMoney(p1, 150)
+        -- Police pursuit at 2*: cruiser < 22m from stopped/foot player dismounts server-side instead of Busted
+        setPlayerMoney(p1, 50)
         setElementPosition(p1, 2495, -1688, 13.5)
-        exports.gtasa_police:setWantedLevel(p1, 2, "test_busted")
+        exports.gtasa_police:setWantedLevel(p1, 2, "test_dismount")
         mock.advanceTime(500)
 
         local cop = nil
+        local copVeh = nil
         local allPeds = getElementsByType("ped")
         for i = 1, #allPeds do
             if exports.gtasa_police:isPolicePed(allPeds[i]) then
                 cop = allPeds[i]
-                break
+                copVeh = getPedOccupiedVehicle(cop)
+                if isElement(copVeh) then
+                    break
+                end
             end
         end
-        assert_not_nil(cop, "expected spawned police ped for Busted")
+        assert_not_nil(cop, "expected spawned police ped")
+        assert_not_nil(copVeh, "expected police ped to spawn inside cruiser")
 
-        setElementPosition(cop, 2496, -1688, 13.5)
+        setElementPosition(copVeh, 2505, -1688, 13.5) -- 10m from p1 (< 22m dismount range)
+        setElementPosition(cop, 2505, -1688, 13.5)
         mock.setElementSyncer(cop, p1)
-
-        -- Report LOS across 2500ms (refreshing before LOS_EXPIRE_MS = 2000ms)
-        mock.triggerServerEvent(p1, "gtasa:police:reportLOS", resourceRoot, cop, p1, true)
-        mock.advanceTime(1000)
-        mock.triggerServerEvent(p1, "gtasa:police:reportLOS", resourceRoot, cop, p1, true)
-        mock.advanceTime(1000)
-        mock.triggerServerEvent(p1, "gtasa:police:reportLOS", resourceRoot, cop, p1, true)
         mock.advanceTime(500)
 
-        assert_eq(exports.gtasa_police:getWantedLevel(p1), 0)
-        assert_eq(getPlayerMoney(p1), 0, "bail fee must never produce negative balance")
+        assert_eq(getPedOccupiedVehicle(cop), false, "police ped must dismount server-side when target is <22m on foot")
+        assert_eq(exports.gtasa_police:getWantedLevel(p1), 2, "player must remain wanted in combat (no Busted)")
 
-        -- Wait 3000ms for Busted respawn at LSPD Pershing Square (1552.5, -1675.6, 16.2)
-        mock.advanceTime(3000)
-        local bx, by = getElementPosition(p1)
-        assert_true(dist2D(bx, by, 1552.5, -1675.6) < 5.0, "player must respawn at nearest police station")
-
-        -- Wasted near Grove Street -> $100 hospital fee, weapons cleared, respawn at LS hospital
-        exports.gtasa_core:adjustPlayerMoney(p1, 500)
+        -- Wasted with balance ($50) < $100 hospital fee -> clamped to $0 (never negative!), respawn at LS hospital
         giveWeapon(p1, 22, 50, true)
         setElementPosition(p1, 2495, -1688, 13.5)
         killPed(p1)
         mock.advanceTime(3000)
 
-        assert_eq(getPlayerMoney(p1), 400)
+        assert_eq(exports.gtasa_police:getWantedLevel(p1), 0)
+        assert_eq(getPlayerMoney(p1), 0, "hospital fee must never produce negative balance")
         assert_eq(getPedWeapon(p1, 2), 0, "weapons cleared on wasted when keep_weapons_on_wasted=false")
         local hx, hy = getElementPosition(p1)
         local nearestHosp = exports.gtasa_world:getNearestHospital(2495, -1688, 13.5)
         assert_true(dist2D(hx, hy, nearestHosp.x, nearestHosp.y) < 5.0, "player must respawn at nearest hospital")
+        exports.gtasa_core:adjustPlayerMoney(p1, 400)
+        -- luacheck: pop
 
         -- Buy Desert Eagle ($800) at Ammu-Nation LS
         exports.gtasa_core:adjustPlayerMoney(p1, 2000) -- $2400

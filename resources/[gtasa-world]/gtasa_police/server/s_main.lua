@@ -1,8 +1,10 @@
 -- luacheck: globals root resourceRoot resource exports source client
--- luacheck: globals isElement getElementType getElementsByType getElementPosition getElementRotation
+-- luacheck: globals isElement getElementType getElementsByType getElementPosition setElementPosition
+-- luacheck: globals getElementRotation setElementRotation getElementModel getElementHealth isVehicleBlown
 -- luacheck: globals getElementVelocity getElementInterior getElementDimension getElementSyncer isPedDead
--- luacheck: globals createVehicle createPed destroyElement giveWeapon
--- luacheck: globals warpPedIntoVehicle getPedOccupiedVehicle getVehicleOccupants getVehicleOccupant
+-- luacheck: globals getElementData createVehicle createPed destroyElement giveWeapon
+-- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getPedOccupiedVehicleSeat
+-- luacheck: globals getVehicleOccupants getVehicleOccupant setPedDoingGangDriveby
 -- luacheck: globals toggleVehicleRespawn getVehicleMaxPassengers
 -- luacheck: globals setPlayerWantedLevel getPlayerWantedLevel
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerClientEvent
@@ -25,9 +27,12 @@ end
 addEvent("gtasa:police:reportLOS", true)
 addEvent("gtasa:police:reportPublicShot", true)
 addEvent("gtasa:police:reportVehicleDamage", true)
+addEvent("gtasa:police:reportPedAssault", true)
 
 local SPAWN_Z_OFFSET = 0.5
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
+local PED_ASSAULT_THROTTLE_MS = 400
+local ENTER_LOCK_DURATION_MS = 3000
 
 local config = {
     enable_army_rhino = true,
@@ -48,6 +53,7 @@ local losReports = {}            -- [targetPlayer][copPed] = { hasLOS = bool, re
 local losThrottle = {}           -- [clientPlayer][copPed][targetPlayer] = lastMs
 local shotThrottle = {}          -- [clientPlayer] = lastMs
 local vehicleDamageThrottle = {} -- [clientPlayer][vehElem] = lastMs
+local pedAssaultThrottle = {}    -- [clientPlayer][pedElem] = lastMs
 local corpseTimers = {}          -- [timer] = true
 local wreckTimers = {}           -- [vehElem] = timer
 local tickTimer = nil
@@ -141,7 +147,8 @@ local function computeInterceptWaypoints(startNodeId, targetX, targetY, targetZ)
         "vehicle",
         startNodeId,
         goalNode.id,
-        GtasaPoliceData.INTERCEPT_MAX_STEPS
+        GtasaPoliceData.INTERCEPT_MAX_STEPS,
+        true
     )
     if type(pathIds) ~= "table" then
         return waypoints
@@ -246,7 +253,15 @@ local function sendPedSyncState(unit, ped, fallbackPlayer)
         return false
     end
     local syncer = getElementSyncer(ped)
-    if not isElement(syncer) and isElement(fallbackPlayer) then
+    if not isElement(syncer) or getElementType(syncer) ~= "player" then
+        local occVeh = getPedOccupiedVehicle(ped)
+        if isElement(occVeh) and policeVehicles[occVeh] == unit then
+            syncer = getElementSyncer(occVeh)
+        elseif isElement(unit.vehicle) and policeVehicles[unit.vehicle] == unit then
+            syncer = getElementSyncer(unit.vehicle)
+        end
+    end
+    if (not isElement(syncer) or getElementType(syncer) ~= "player") and isElement(fallbackPlayer) then
         syncer = fallbackPlayer
     end
     if not isElement(syncer) or getElementType(syncer) ~= "player" then
@@ -270,6 +285,9 @@ local function clearCopFromLosMaps(cop)
         byCop[cop] = nil
     end
     for _, byCop in pairs(losThrottle) do
+        byCop[cop] = nil
+    end
+    for _, byCop in pairs(pedAssaultThrottle) do
         byCop[cop] = nil
     end
 end
@@ -312,6 +330,118 @@ local function hasPlayerOccupant(veh)
         end
     end
     return false
+end
+
+local function dismountPedsFromVehicle(unit, veh, nowMs, fallbackTarget)
+    if not unit or not isElement(veh) or type(unit.peds) ~= "table" then
+        return false
+    end
+    local vx, vy, vz = getElementPosition(veh)
+    local _, _, rz = getElementRotation(veh)
+    local tx, ty = nil, nil
+    local refTarget = isElement(unit.target) and unit.target or fallbackTarget
+    if isElement(refTarget) then
+        tx, ty = getElementPosition(refTarget)
+    end
+
+    local anyDismounted = false
+    for i = 1, #unit.peds do
+        local ped = unit.peds[i]
+        if isElement(ped) and not isPedDead(ped) and getPedOccupiedVehicle(ped) == veh then
+            local seat = (type(getPedOccupiedVehicleSeat) == "function" and getPedOccupiedVehicleSeat(ped)) or (i - 1)
+            if type(setPedDoingGangDriveby) == "function" then
+                setPedDoingGangDriveby(ped, false)
+            end
+            local outX, outY, outZ, heading = GtasaPoliceData.computeDismountTransform(vx, vy, vz, rz, seat, tx, ty)
+            removePedFromVehicle(ped)
+            setElementPosition(ped, outX, outY, outZ)
+            setElementRotation(ped, 0, 0, heading)
+            anyDismounted = true
+        end
+    end
+    if anyDismounted then
+        unit.dismountedAt = nowMs
+    end
+    return anyDismounted
+end
+
+local function dismountUnitPeds(unit, nowMs)
+    if not unit or not isElement(unit.vehicle) then
+        return false
+    end
+    return dismountPedsFromVehicle(unit, unit.vehicle, nowMs, unit.target)
+end
+
+local function reboardUnitPeds(unit, nowMs)
+    if not unit or unit.despawning or not unit.dismountedAt then
+        return false
+    end
+    local veh = unit.vehicle
+    if not isElement(veh) or policeVehicles[veh] ~= unit then
+        return false
+    end
+    if type(isVehicleBlown) == "function" and isVehicleBlown(veh) then
+        return false
+    end
+    if type(getElementHealth) == "function" and (getElementHealth(veh) or 0) <= 250 then
+        return false
+    end
+    local rx, ry = getElementRotation(veh)
+    if GtasaPoliceData.isVehicleFlipped(rx, ry) then
+        return false
+    end
+    if unit.enterLockUntil and nowMs < unit.enterLockUntil then
+        return false
+    end
+    if hasPlayerOccupant(veh) then
+        return false
+    end
+    if not isElement(unit.target) or isPedDead(unit.target) then
+        return false
+    end
+
+    local vx, vy = getElementPosition(veh)
+    local tx, ty = getElementPosition(unit.target)
+    local distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
+    local vehModel = (type(getElementModel) == "function" and getElementModel(veh)) or 596
+    if not GtasaPoliceLogic.shouldUnitReboard(vehModel, distToTarget, unit.dismountedAt, nowMs) then
+        return false
+    end
+
+    local apiMaxPass = (type(getVehicleMaxPassengers) == "function") and getVehicleMaxPassengers(veh) or nil
+    local seatCap = GtasaPoliceData.getVehicleSeatCapacity(vehModel, apiMaxPass)
+    local anyReboarded = false
+
+    for i = 1, #unit.peds do
+        local ped = unit.peds[i]
+        if isElement(ped) and not isPedDead(ped) and getPedOccupiedVehicle(ped) ~= veh then
+            local px, py = getElementPosition(ped)
+            if GtasaPoliceData.dist2D(px, py, vx, vy) <= GtasaPoliceData.REBOARD_MAX_VEH_DIST then
+                local freeSeat = nil
+                for s = 0, seatCap - 1 do
+                    if not isElement(getVehicleOccupant(veh, s)) then
+                        freeSeat = s
+                        break
+                    end
+                end
+                if freeSeat ~= nil then
+                    if type(setPedDoingGangDriveby) == "function" then
+                        setPedDoingGangDriveby(ped, false)
+                    end
+                    if warpPedIntoVehicle(ped, veh, freeSeat) then
+                        anyReboarded = true
+                    end
+                end
+            end
+        end
+    end
+
+    if anyReboarded then
+        if isElement(getVehicleOccupant(veh, 0)) then
+            unit.dismountedAt = nil
+        end
+    end
+    return anyReboarded
 end
 
 local function despawnUnit(unit, forceDestroyVeh)
@@ -510,7 +640,6 @@ local function cleanupOrphanUnits(excludePlayer, isQuit)
     end
 
     if isQuit then
-        -- Also clean up empty stolen vehicles if no players remain nearby
         local stolenSnap = {}
         for veh, _ in pairs(stolenPoliceVehicles) do
             stolenSnap[#stolenSnap + 1] = veh
@@ -765,7 +894,7 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
                     peds[#peds + 1] = ped
                     local weapons = profile.weapons or {}
                     for wIdx = 1, #weapons do
-                        local isPrimary = (wIdx == 1)
+                        local isPrimary = (wIdx == #weapons)
                         giveWeapon(ped, weapons[wIdx], 999, isPrimary)
                     end
                 else
@@ -824,41 +953,6 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
     return unit
 end
 
-local function checkPlayerSightAndNearestCop(player, nowMs)
-    local px, py, pz = getElementPosition(player)
-    local pInt = getElementInterior(player)
-    local pDim = getElementDimension(player)
-    local playerLos = losReports[player]
-
-    local nearestAnyDist = nil
-    local nearestVisibleDist = nil
-
-    for cop, _ in pairs(policePeds) do
-        if isElement(cop) and not isPedDead(cop) then
-            if getElementInterior(cop) == pInt and getElementDimension(cop) == pDim then
-                local cx, cy, cz = getElementPosition(cop)
-                local d = GtasaPoliceData.dist3D(px, py, pz, cx, cy, cz)
-                local rep = playerLos and playerLos[cop]
-                local hasLOS = false
-                if rep and (nowMs - rep.reportedAt) <= GtasaPoliceData.LOS_EXPIRE_MS then
-                    hasLOS = (rep.hasLOS == true)
-                end
-                if nearestAnyDist == nil or d < nearestAnyDist then
-                    nearestAnyDist = d
-                end
-                if hasLOS and (nearestVisibleDist == nil or d < nearestVisibleDist) then
-                    nearestVisibleDist = d
-                end
-            end
-        end
-    end
-
-    if nearestVisibleDist ~= nil then
-        return nearestVisibleDist, true
-    end
-    return nearestAnyDist, false
-end
-
 local function computePlayerSpeedKmh(player)
     local veh = getPedOccupiedVehicle(player)
     local target = isElement(veh) and veh or player
@@ -889,36 +983,16 @@ local function policeTick()
     local nowMs = getTickCount()
     local wantedPlayers, _ = collectLiveWantedPlayers(false)
 
-    -- 1. Update Busted progress and escape decay for all live wanted players
+    -- 1. Update escape decay for all live wanted players (Busted removed: fight or flee!)
     for i = 1, #wantedPlayers do
         local p = wantedPlayers[i]
         if isElement(p) and GtasaPoliceLogic.getWantedLevel(policeState, p) >= 1 then
-            local speedKmh = computePlayerSpeedKmh(p)
-            local nearestCopDist, nearestHasLOS = checkPlayerSightAndNearestCop(p, nowMs)
-
-            local busted, bail = GtasaPoliceLogic.updateBustedProgress(
-                policeState,
-                p,
-                speedKmh,
-                nearestCopDist,
-                nearestHasLOS,
-                GtasaPoliceData.SERVER_TICK_MS
-            )
-
-            if busted then
-                clearWantedLevel(p, "busted")
-                if isResourceAvailable("gtasa_world") then
-                    exports.gtasa_world:triggerBustedRespawn(p, bail)
-                end
-            else
-                -- Sighting timestamps are updated authoritatively in handleReportLOS on hasLOS == true
-                local decayed, newStars = GtasaPoliceLogic.updateEscapeDecay(policeState, p, false, nowMs)
-                if decayed then
-                    setPlayerWantedLevel(p, newStars)
-                    if newStars == 0 then
-                        losReports[p] = nil
-                        outputChatBox("[Policia] Voce despistou a policia!", p, 100, 220, 120)
-                    end
+            local decayed, newStars = GtasaPoliceLogic.updateEscapeDecay(policeState, p, false, nowMs)
+            if decayed then
+                setPlayerWantedLevel(p, newStars)
+                if newStars == 0 then
+                    losReports[p] = nil
+                    outputChatBox("[Policia] Voce despistou a policia!", p, 100, 220, 120)
                 end
             end
         end
@@ -934,8 +1008,8 @@ local function policeTick()
     -- Compute spatial clusters for exterior wanted players
     local clusters = computeWantedClusters(extWantedPlayers, extWantedPosList)
 
-    -- 3. Update active police units: B6 hysteresis (>190m from ALL players, idle mode when no wanted targets),
-    --    B3 clusterId re-binding, B2 eligibleTargets refresh, M5 vehicle-only waypoint refresh
+    -- 3. Update active police units: B6 hysteresis, B3 clusterId re-binding, B2 eligibleTargets refresh,
+    --    server-side dismount/reboard, and M5 vehicle-only waypoint refresh
     local unitSnapshot = {}
     for _, unit in pairs(activeUnits) do
         unitSnapshot[#unitSnapshot + 1] = unit
@@ -1010,6 +1084,52 @@ local function policeTick()
                             unit.intercept = (curTargetStars >= 3)
                             needSync = true
                         end
+
+                        -- Server-side Dismount & Reboard evaluation
+                        local veh = unit.vehicle
+                        if isElement(veh) and policeVehicles[veh] == unit and isElement(unit.target) then
+                            local hasOccupiedCop = false
+                            local hasFootCop = false
+                            for pIdx = 1, #unit.peds do
+                                local ped = unit.peds[pIdx]
+                                if getPedOccupiedVehicle(ped) == veh then
+                                    hasOccupiedCop = true
+                                else
+                                    hasFootCop = true
+                                end
+                            end
+
+                            if hasOccupiedCop then
+                                local vx, vy = getElementPosition(veh)
+                                local rx, ry = getElementRotation(veh)
+                                local cvx, cvy, cvz = getElementVelocity(veh)
+                                local copSpd = GtasaPoliceLogic.computeVehicleSpeedKmh(cvx, cvy, cvz)
+                                local tx, ty = getElementPosition(unit.target)
+                                local distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
+                                local targetInVeh = isElement(getPedOccupiedVehicle(unit.target))
+                                local targetSpd = computePlayerSpeedKmh(unit.target)
+                                local flipped = GtasaPoliceData.isVehicleFlipped(rx, ry)
+                                local vehModel = (type(getElementModel) == "function" and getElementModel(veh)) or 596
+
+                                if GtasaPoliceLogic.shouldUnitDismount(
+                                    vehModel,
+                                    distToTarget,
+                                    copSpd,
+                                    targetInVeh,
+                                    targetSpd,
+                                    flipped
+                                ) then
+                                    if dismountUnitPeds(unit, nowMs) then
+                                        needSync = true
+                                    end
+                                end
+                            elseif hasFootCop and unit.dismountedAt then
+                                if reboardUnitPeds(unit, nowMs) then
+                                    needSync = true
+                                end
+                            end
+                        end
+
                         if unit.intercept
                             and isElement(unit.vehicle)
                             and isResourceAvailable("gtasa_nav")
@@ -1251,15 +1371,26 @@ local function handleConfigChanged(key, newValue)
     end
 end
 
+local function handleVehicleStartEnter(enteringPlayer)
+    local veh = source
+    local unit = policeVehicles[veh]
+    if unit and isElement(enteringPlayer) and getElementType(enteringPlayer) == "player" then
+        unit.enterLockUntil = getTickCount() + ENTER_LOCK_DURATION_MS
+    end
+end
+
 local function handlePlayerVehicleEnter(vehicle, seat, jacked)
     local player = source
     if not isElement(player) or getElementType(player) ~= "player" or not isElement(vehicle) then
         return
     end
 
-    -- B5: Unlink stolen police vehicle immediately on seat 0 enter and keep unit anchored on foot cops
+    local nowMs = getTickCount()
+
+    -- B5 + I2: On seat 0 theft, immediately dismount any remaining police peds inside and unlink vehicle
     local polUnit = policeVehicles[vehicle]
     if seat == 0 and polUnit then
+        dismountPedsFromVehicle(polUnit, vehicle, nowMs, player)
         policeVehicles[vehicle] = nil
         vehicleLastAttacker[vehicle] = nil
         polUnit.vehicle = nil
@@ -1272,12 +1403,11 @@ local function handlePlayerVehicleEnter(vehicle, seat, jacked)
             if #polUnit.peds == 0 then
                 despawnUnit(polUnit)
             else
-                sendUnitSyncState(polUnit, polUnit.target)
+                sendUnitSyncState(polUnit, isElement(polUnit.target) and polUnit.target or player)
             end
         end
     end
 
-    local nowMs = getTickCount()
     local occupants = collectVehiclePlayerOccupants(vehicle)
     local elevated, newStars = GtasaPoliceLogic.applyVehicleAccompliceOnEnter(
         policeState,
@@ -1325,16 +1455,72 @@ local function handlePedDamage(attacker)
         return
     end
     local player = resolveEffectivePlayer(attacker)
-    if player then
-        local occVeh = getPedOccupiedVehicle(ped)
-        if isElement(occVeh) and policeVehicles[occVeh] then
+    if not player then
+        return
+    end
+    local unit = policePeds[ped]
+    local occVeh = getPedOccupiedVehicle(ped)
+    local isCopVeh = isElement(occVeh) and policeVehicles[occVeh] ~= nil
+    if unit or isCopVeh then
+        if isCopVeh then
             vehicleLastAttacker[occVeh] = {
                 player = player,
                 atMs = getTickCount(),
             }
         end
+        addCrime(player, "police_assault")
+        return
+    end
+    if isResourceAvailable("gtasa_peds")
+        and exports.gtasa_peds:isCivilianPed(ped)
+        and GtasaPoliceLogic.getWantedLevel(policeState, player) == 0 then
         addCrime(player, "ped_assault")
     end
+end
+
+local function handleReportPedAssault(ped, _weapon)
+    local player = client
+    if not isElement(player) or getElementType(player) ~= "player" or isPedDead(player) then
+        return
+    end
+    if not isElement(ped) or getElementType(ped) ~= "ped" or isPedDead(ped) then
+        return
+    end
+    local unit = policePeds[ped]
+    if not unit or unit.despawning then
+        return
+    end
+    if getElementInterior(player) ~= getElementInterior(ped)
+        or getElementDimension(player) ~= getElementDimension(ped) then
+        return
+    end
+
+    local px, py, pz = getElementPosition(player)
+    local cx, cy, cz = getElementPosition(ped)
+    if GtasaPoliceData.dist3D(px, py, pz, cx, cy, cz) > GtasaPoliceData.MAX_LOS_DISTANCE then
+        return
+    end
+
+    local nowMs = getTickCount()
+    local byPed = pedAssaultThrottle[player]
+    if not byPed then
+        byPed = {}
+        pedAssaultThrottle[player] = byPed
+    end
+    local prevTs = byPed[ped]
+    if prevTs ~= nil and (nowMs - prevTs) < PED_ASSAULT_THROTTLE_MS then
+        return
+    end
+    byPed[ped] = nowMs
+
+    local occVeh = getPedOccupiedVehicle(ped)
+    if isElement(occVeh) and policeVehicles[occVeh] then
+        vehicleLastAttacker[occVeh] = {
+            player = player,
+            atMs = nowMs,
+        }
+    end
+    addCrime(player, "police_assault")
 end
 
 local function handlePedWasted(_totalAmmo, killer)
@@ -1392,6 +1578,12 @@ local function handlePedWasted(_totalAmmo, killer)
         end
     else
         if player then
+            local hostileTarget = (type(getElementData) == "function")
+                and getElementData(ped, "gtasa:hostileTarget")
+                or nil
+            if hostileTarget == killer or hostileTarget == player then
+                return
+            end
             addCrime(player, "kill_civilian")
         end
     end
@@ -1457,10 +1649,8 @@ local function handleVehicleExplode()
         safeReleasePoliceSlot("vehicle", veh)
     end
 
-    -- B1: Schedule exploded wreck cleanup so hulls never leak
     scheduleWreckCleanup(veh)
 
-    -- M1: Only attribute destroy_police_vehicle when a recent attacker/shooter exists
     if offender then
         addCrime(offender, "destroy_police_vehicle")
     end
@@ -1481,19 +1671,61 @@ local function handlePlayerQuit()
     clearTargetFromLosThrottle(player)
     shotThrottle[player] = nil
     vehicleDamageThrottle[player] = nil
+    pedAssaultThrottle[player] = nil
     lastPlayerShotAt[player] = nil
     cleanupOrphanUnits(player, true)
 end
 
 local function handleElementStartSync(newSyncer)
-    local ped = source
-    local unit = policePeds[ped]
-    if not unit or not isElement(ped) or isPedDead(ped) then
+    local elem = source
+    local pedUnit = policePeds[elem]
+    if pedUnit and isElement(elem) and not isPedDead(elem) then
+        local syncer = isElement(newSyncer) and newSyncer or getElementSyncer(elem)
+        if isElement(syncer) and getElementType(syncer) == "player" then
+            triggerClientEvent(syncer, "gtasa:policeSyncState", resourceRoot, buildPedSyncPayload(pedUnit, elem))
+        end
         return
     end
-    local syncer = isElement(newSyncer) and newSyncer or getElementSyncer(ped)
-    if isElement(syncer) and getElementType(syncer) == "player" then
-        triggerClientEvent(syncer, "gtasa:policeSyncState", resourceRoot, buildPedSyncPayload(unit, ped))
+
+    local vehUnit = policeVehicles[elem]
+    if vehUnit and not vehUnit.despawning and type(vehUnit.peds) == "table" then
+        local syncer = isElement(newSyncer) and newSyncer or getElementSyncer(elem)
+        if isElement(syncer) and getElementType(syncer) == "player" then
+            for i = 1, #vehUnit.peds do
+                local ped = vehUnit.peds[i]
+                if isElement(ped) and not isPedDead(ped) then
+                    triggerClientEvent(syncer, "gtasa:policeSyncState", resourceRoot, buildPedSyncPayload(vehUnit, ped))
+                end
+            end
+        end
+    end
+end
+
+local function handleElementStopSync(oldSyncer)
+    if not isElement(oldSyncer) or getElementType(oldSyncer) ~= "player" then
+        return
+    end
+    local elem = source
+    local pedUnit = policePeds[elem]
+    if pedUnit and isElement(elem) then
+        triggerClientEvent(oldSyncer, "gtasa:policeSyncState", resourceRoot, {
+            ped = elem,
+            mode = "release",
+        })
+        return
+    end
+
+    local vehUnit = policeVehicles[elem]
+    if vehUnit and type(vehUnit.peds) == "table" then
+        for i = 1, #vehUnit.peds do
+            local ped = vehUnit.peds[i]
+            if isElement(ped) then
+                triggerClientEvent(oldSyncer, "gtasa:policeSyncState", resourceRoot, {
+                    ped = ped,
+                    mode = "release",
+                })
+            end
+        end
     end
 end
 
@@ -1504,6 +1736,9 @@ local function handleElementDestroy()
     vehicleDamageThrottle[elem] = nil
     for _, byVeh in pairs(vehicleDamageThrottle) do
         byVeh[elem] = nil
+    end
+    for _, byPed in pairs(pedAssaultThrottle) do
+        byPed[elem] = nil
     end
 
     local wreckTimer = wreckTimers[elem]
@@ -1570,8 +1805,11 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     if not isElement(copPed) or not unit or unit.despawning or isPedDead(copPed) then
         return
     end
-    if getElementSyncer(copPed) ~= sender then
-        outputDebugString("[gtasa_police] reportLOS rejeitado: client ~= syncer do policial.", 2)
+    local occVeh = getPedOccupiedVehicle(copPed)
+    local pedSyncer = getElementSyncer(copPed)
+    local vehSyncer = (isElement(occVeh) and policeVehicles[occVeh] == unit) and getElementSyncer(occVeh) or nil
+    if pedSyncer ~= sender and vehSyncer ~= sender then
+        outputDebugString("[gtasa_police] reportLOS rejeitado: client ~= syncer do policial/viatura.", 2)
         return
     end
     if not isElement(targetPlayer) or getElementType(targetPlayer) ~= "player" or isPedDead(targetPlayer) then
@@ -1580,7 +1818,6 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     if GtasaPoliceLogic.getWantedLevel(policeState, targetPlayer) < 1 then
         return
     end
-    -- B4: Validate targetPlayer belongs to this unit's eligibleTargets
     if not isTargetEligibleForUnit(unit, targetPlayer) then
         outputDebugString("[gtasa_police] reportLOS rejeitado: alvo fora de eligibleTargets da unidade.", 2)
         return
@@ -1603,7 +1840,6 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     end
     byTarget[targetPlayer] = nowMs
 
-    -- B4: Validate 3D distance <= 120m and matching interior/dimension when hasLOS == true
     local visible = (hasLOS == true)
     if visible then
         local sameSpace = (getElementInterior(copPed) == getElementInterior(targetPlayer))
@@ -1731,7 +1967,6 @@ handleResourceStop = function()
     end
     corpseTimers = {}
 
-    -- B1: Clean up all pending wreck timers and destroy pending exploded hulls
     local pendingWrecks = {}
     for veh, timer in pairs(wreckTimers) do
         if isTimer(timer) then
@@ -1746,7 +1981,6 @@ handleResourceStop = function()
         end
     end
 
-    -- B5: Clean up tracked stolen police vehicles
     local stolenSnap = {}
     for veh, _ in pairs(stolenPoliceVehicles) do
         stolenSnap[#stolenSnap + 1] = veh
@@ -1766,7 +2000,6 @@ handleResourceStop = function()
         despawnUnit(snapshot[i], true)
     end
 
-    -- M4: Reset HUD wanted stars for all connected players on resource stop
     local players = getElementsByType("player")
     for i = 1, #players do
         local p = players[i]
@@ -1785,6 +2018,7 @@ handleResourceStop = function()
     losThrottle = {}
     shotThrottle = {}
     vehicleDamageThrottle = {}
+    pedAssaultThrottle = {}
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:onStoreRobberyStarted", root, handleStoreRobberyStarted)
@@ -1792,16 +2026,19 @@ handleResourceStop = function()
         removeEventHandler("gtasa:onPlayerWastedHandled", root, handlePlayerWastedHandled)
         removeEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
         removeEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
+        removeEventHandler("onVehicleStartEnter", root, handleVehicleStartEnter)
         removeEventHandler("onPlayerVehicleEnter", root, handlePlayerVehicleEnter)
         removeEventHandler("onPedDamage", root, handlePedDamage)
         removeEventHandler("onPedWasted", root, handlePedWasted)
         removeEventHandler("onVehicleExplode", root, handleVehicleExplode)
         removeEventHandler("onPlayerQuit", root, handlePlayerQuit)
         removeEventHandler("onElementStartSync", root, handleElementStartSync)
+        removeEventHandler("onElementStopSync", root, handleElementStopSync)
         removeEventHandler("onElementDestroy", root, handleElementDestroy)
         removeEventHandler("gtasa:police:reportLOS", resourceRoot, handleReportLOS)
         removeEventHandler("gtasa:police:reportPublicShot", resourceRoot, handleReportPublicShot)
         removeEventHandler("gtasa:police:reportVehicleDamage", resourceRoot, handleReportVehicleDamage)
+        removeEventHandler("gtasa:police:reportPedAssault", resourceRoot, handleReportPedAssault)
         removeEventHandler("onResourceStop", resourceRoot, handleResourceStop)
     end
 end
@@ -1818,16 +2055,19 @@ addEventHandler("gtasa:onPayNSprayUsed", root, handlePayNSprayUsed)
 addEventHandler("gtasa:onPlayerWastedHandled", root, handlePlayerWastedHandled)
 addEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
 addEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
+addEventHandler("onVehicleStartEnter", root, handleVehicleStartEnter)
 addEventHandler("onPlayerVehicleEnter", root, handlePlayerVehicleEnter)
 addEventHandler("onPedDamage", root, handlePedDamage)
 addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("onVehicleExplode", root, handleVehicleExplode)
 addEventHandler("onPlayerQuit", root, handlePlayerQuit)
 addEventHandler("onElementStartSync", root, handleElementStartSync)
+addEventHandler("onElementStopSync", root, handleElementStopSync)
 addEventHandler("onElementDestroy", root, handleElementDestroy)
 addEventHandler("gtasa:police:reportLOS", resourceRoot, handleReportLOS)
 addEventHandler("gtasa:police:reportPublicShot", resourceRoot, handleReportPublicShot)
 addEventHandler("gtasa:police:reportVehicleDamage", resourceRoot, handleReportVehicleDamage)
+addEventHandler("gtasa:police:reportPedAssault", resourceRoot, handleReportPedAssault)
 addEventHandler("onResourceStop", resourceRoot, handleResourceStop, false)
 
 startPoliceSystem()

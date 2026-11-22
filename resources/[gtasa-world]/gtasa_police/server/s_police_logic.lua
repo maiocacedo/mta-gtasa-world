@@ -1,5 +1,5 @@
 -- luacheck: globals GtasaPoliceLogic GtasaPoliceData
--- Pure Lua 5.1.5 wanted, crime, accomplice, Busted, decay, and escalation logic
+-- Pure Lua 5.1.5 wanted, crime, accomplice, dismount/reboard, decay, and escalation logic
 GtasaPoliceLogic = GtasaPoliceLogic or {}
 local M = GtasaPoliceLogic
 
@@ -20,7 +20,6 @@ local function ensurePlayerRecord(state, playerId, nowMs)
             copKills = 0,
             vehKills = 0,
             lastSeenMs = tonumber(nowMs) or 0,
-            bustedProgressMs = 0,
             crimeCooldowns = {},
         }
         state.players[playerId] = rec
@@ -139,7 +138,6 @@ local function collectUniqueOccupants(occupantIds)
     if type(occupantIds) ~= "table" then
         return list
     end
-    -- Iterate both array indices (1..#t) and hash/seat keys (e.g. seat 0 in MTA)
     for i = 1, #occupantIds do
         local occ = occupantIds[i]
         if occ ~= nil and not seen[occ] then
@@ -215,38 +213,49 @@ function M.propagateCrimeToVehicleOccupants(state, offenderId, occupantIds, nowM
     return affected
 end
 
-function M.updateBustedProgress(state, playerId, speedKmh, nearestCopDist, hasLOS, dtMs)
+function M.shouldUnitDismount(vehModel, distToTarget, copVehSpeedKmh, targetInVeh, targetSpeedKmh, isVehFlipped)
     local Data = getData()
-    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false, 0, 0
+    local model = tonumber(vehModel) or 0
+    if model == 432 then
+        return false
     end
-    local rec = state.players[playerId]
-    if not rec or (rec.stars or 0) < 1 then
-        return false, 0, 0
+    local copSpd = tonumber(copVehSpeedKmh) or 0
+    if isVehFlipped == true then
+        return copSpd < 5.0
     end
-
-    local dt = math.max(0, tonumber(dtMs) or 0)
-    local spd = tonumber(speedKmh)
-    local dist = tonumber(nearestCopDist)
-
-    if spd ~= nil
-        and isFinite(spd)
-        and spd < Data.BUSTED_MAX_SPEED_KMH
-        and dist ~= nil
-        and isFinite(dist)
-        and dist < Data.BUSTED_MAX_DIST
-        and hasLOS == true then
-        rec.bustedProgressMs = (rec.bustedProgressMs or 0) + dt
-        if rec.bustedProgressMs >= Data.BUSTED_DURATION_MS then
-            local bailAmount = rec.stars * Data.BAIL_PER_STAR
-            rec.bustedProgressMs = 0
-            return true, bailAmount, Data.BUSTED_DURATION_MS
-        end
-        return false, 0, rec.bustedProgressMs
+    local dist = tonumber(distToTarget)
+    if not dist or not isFinite(dist) or dist > Data.DISMOUNT_DIST then
+        return false
     end
+    if copSpd > Data.DISMOUNT_VEH_MAX_SPEED_KMH then
+        return false
+    end
+    if targetInVeh == true then
+        local tSpd = tonumber(targetSpeedKmh) or 0
+        return tSpd < Data.DISMOUNT_TARGET_MAX_SPEED_KMH
+    end
+    return true
+end
 
-    rec.bustedProgressMs = 0
-    return false, 0, 0
+function M.shouldUnitReboard(vehModel, distToTarget, dismountedAtMs, nowMs)
+    local Data = getData()
+    local model = tonumber(vehModel) or 0
+    if model == 432 then
+        return false
+    end
+    local dismountedAt = tonumber(dismountedAtMs)
+    local now = tonumber(nowMs)
+    if not dismountedAt or not now or not isFinite(dismountedAt) or not isFinite(now) then
+        return false
+    end
+    if (now - dismountedAt) < Data.REBOARD_COOLDOWN_MS then
+        return false
+    end
+    local dist = tonumber(distToTarget)
+    if not dist or not isFinite(dist) then
+        return false
+    end
+    return dist > Data.REBOARD_DIST
 end
 
 function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs)
@@ -275,7 +284,6 @@ function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs)
         end
         rec.stars = newStars
         rec.lastSeenMs = now
-        rec.bustedProgressMs = 0
         return true, newStars
     end
 

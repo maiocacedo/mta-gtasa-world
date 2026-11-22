@@ -6,11 +6,6 @@ local M = GtasaPoliceData
 M.MIN_WANTED = 0
 M.MAX_WANTED = 6
 
-M.BUSTED_MAX_DIST = 3.5
-M.BUSTED_MAX_SPEED_KMH = 5.0
-M.BUSTED_DURATION_MS = 2500
-M.BAIL_PER_STAR = 100
-
 M.SPAWN_MIN_RADIUS = 80
 M.SPAWN_MAX_RADIUS = 160
 M.DESPAWN_RADIUS = 190
@@ -18,9 +13,43 @@ M.CLUSTER_RADIUS = 200
 M.MIN_SPAWN_SEPARATION = 14
 M.POLICE_PRIORITY = 10
 
+-- Dismount & Reboard constants
 M.DISMOUNT_DIST = 22.0
-M.SHOOT_RANGE = 24.0
+M.DISMOUNT_TARGET_MAX_SPEED_KMH = 10.0
+M.DISMOUNT_VEH_MAX_SPEED_KMH = 28.0
+M.DISMOUNT_LATERAL_OFFSET = 1.9
+M.REBOARD_DIST = 42.0
+M.REBOARD_MAX_VEH_DIST = 26.0
+M.REBOARD_COOLDOWN_MS = 4500
+
+-- Combat, Drive-By & Rhino constants
+M.SHOOT_RANGE = 35.0
 M.MELEE_RANGE = 2.6
+M.DRIVEBY_RANGE = 38.0
+M.DRIVEBY_SPREAD_XY = 1.35
+M.DRIVEBY_SPREAD_Z = 0.45
+
+M.RHINO_MIN_FIRE_DIST = 14.0
+M.RHINO_MAX_FIRE_DIST = 68.0
+M.RHINO_FIRE_COOLDOWN_MS = 5200
+M.RHINO_MAX_AIM_ERROR_DEG = 12.0
+M.RHINO_TURRET_STEP_DEG = 18.0
+M.RHINO_TURRET_YAW_SIGN = 1
+
+M.FIRST_SHOT_DELAY_MS = 800
+M.BURST_ON_MS = 480
+M.BURST_CYCLE_MS = 1430
+M.GROUND_NORMAL_Z_THRESHOLD = 0.75
+
+-- 3D Obstacle Avoidance constants
+M.OBSTACLE_RAY_START_DIST = 3.2
+M.OBSTACLE_RAY_CENTER_DIST = 11.5
+M.OBSTACLE_RAY_SIDE_DIST = 9.5
+M.OBSTACLE_FEELER_DEG = 25.0
+M.POLICE_STUCK_MS = 1400
+M.POLICE_REVERSE_DURATION_MS = 1350
+
+-- Timing & distances
 M.LOS_REPORT_THROTTLE_MS = 500
 M.LOS_EXPIRE_MS = 2000
 M.PUBLIC_SHOT_WITNESS_RADIUS = 65.0
@@ -60,6 +89,10 @@ M.CRIMES = {
     ped_assault = {
         minStars = 1,
         cooldownMs = 5000,
+    },
+    police_assault = {
+        minStars = 2,
+        cooldownMs = 1000,
     },
     rob_restaurant = {
         minStars = 2,
@@ -172,7 +205,7 @@ M.ESCALATION = {
         vehicleModels = { 470, 433 },
         rhinoModel = 432,
         pedSkin = 287,
-        weapons = { 31 },
+        weapons = { 29, 31 },
         decayMs = 150000,
     },
 }
@@ -211,6 +244,24 @@ function M.dist3D(x1, y1, z1, x2, y2, z2)
     local dy = (tonumber(y2) or 0) - (tonumber(y1) or 0)
     local dz = (tonumber(z2) or 0) - (tonumber(z1) or 0)
     return math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+end
+
+function M.normalizeAngle180(deg)
+    local d = tonumber(deg) or 0
+    if not isFinite(d) then
+        return 0
+    end
+    local norm = ((d + 180) % 360) - 180
+    if norm == 0 then
+        return 0
+    end
+    return norm
+end
+
+function M.isVehicleFlipped(rx, ry)
+    local normRx = M.normalizeAngle180(rx or 0)
+    local normRy = M.normalizeAngle180(ry or 0)
+    return math.abs(normRx) > 110 or math.abs(normRy) > 110
 end
 
 -- MTA:SA heading convention:
@@ -278,8 +329,6 @@ function M.getVehicleSeatCapacity(modelId, maxPassengersFromApi)
     return fromTable or fromApi or 2
 end
 
--- Skips initial waypoints that are within reachDist or behind the vehicle's forward heading vector.
--- MTA heading: 0 deg = North (0, +1), 90 deg = West (-1, 0), 180 deg = South (0, -1), 270 deg = East (+1, 0)
 function M.computeInitialWaypointIndex(waypoints, curX, curY, curRotZ, reachDist)
     if type(waypoints) ~= "table" or #waypoints == 0 then
         return 1
@@ -313,6 +362,258 @@ function M.computeInitialWaypointIndex(waypoints, curX, curY, curRotZ, reachDist
         end
     end
     return idx
+end
+
+function M.computeDismountTransform(vx, vy, vz, rz, seat, tx, ty)
+    local x = tonumber(vx) or 0
+    local y = tonumber(vy) or 0
+    local z = tonumber(vz) or 0
+    local rotZ = tonumber(rz) or 0
+    local s = math.max(0, math.floor(tonumber(seat) or 0))
+
+    local rad = math.rad(rotZ)
+    local fwdX = -math.sin(rad)
+    local fwdY = math.cos(rad)
+    local rightX = math.cos(rad)
+    local rightY = math.sin(rad)
+
+    local sideSign = ((s % 2) == 0) and -1.0 or 1.0
+    local latOffset = sideSign * (M.DISMOUNT_LATERAL_OFFSET or 1.9)
+    local longOffset = (s <= 1) and 0.45 or -0.85
+
+    local outX = x + (rightX * latOffset) + (fwdX * longOffset)
+    local outY = y + (rightY * latOffset) + (fwdY * longOffset)
+    local outZ = z + 0.30
+
+    local heading = (rotZ % 360)
+    if tx ~= nil and ty ~= nil then
+        local targetX = tonumber(tx) or outX
+        local targetY = tonumber(ty) or outY
+        heading = M.computeHeadingMTA(targetX - outX, targetY - outY)
+    end
+    return outX, outY, outZ, heading
+end
+
+function M.computePursuitTargetPoint(vx, vy, rz, vcx, vcy, tx, ty, rzt, vtx, vty)
+    local xC = tonumber(vx) or 0
+    local yC = tonumber(vy) or 0
+    local rotC = tonumber(rz) or 0
+    local velCX = tonumber(vcx) or 0
+    local velCY = tonumber(vcy) or 0
+    local xT = tonumber(tx) or 0
+    local yT = tonumber(ty) or 0
+    local rotT = tonumber(rzt) or 0
+    local velTX = tonumber(vtx) or 0
+    local velTY = tonumber(vty) or 0
+
+    local d = M.dist2D(xC, yC, xT, yT)
+    local speedTKmh = math.sqrt((velTX * velTX) + (velTY * velTY)) * 180.0
+    local speedCKmh = math.sqrt((velCX * velCX) + (velCY * velCY)) * 180.0
+
+    local radT = math.rad(rotT)
+    local fwdTX = -math.sin(radT)
+    local fwdTY = math.cos(radT)
+    local rightTX = math.cos(radT)
+    local rightTY = math.sin(radT)
+
+    local radC = math.rad(rotC)
+    local fwdCX = -math.sin(radC)
+    local fwdCY = math.cos(radC)
+    local dotFwd = (fwdCX * fwdTX) + (fwdCY * fwdTY)
+
+    if d <= 12.0 and speedTKmh >= 15.0 and dotFwd > 0.35 then
+        local relRight = ((xC - xT) * rightTX) + ((yC - yT) * rightTY)
+        local side = (relRight >= 0) and 1.0 or -1.0
+        local pitX = xT + (fwdTX * -1.6) + (rightTX * (side * 0.65))
+        local pitY = yT + (fwdTY * -1.6) + (rightTY * (side * 0.65))
+        return pitX, pitY, "pit"
+    end
+
+    if d > 16.0 and d <= 55.0 then
+        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 15.0), 0.15, 1.10)
+        local aimX = xT + (velTX * 50.0) * dtLead
+        local aimY = yT + (velTY * 50.0) * dtLead
+        return aimX, aimY, "lead"
+    end
+
+    if d <= 16.0 and speedTKmh >= 10.0 then
+        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 20.0), 0.0, 0.35)
+        local aimX = xT + (velTX * 50.0) * dtLead
+        local aimY = yT + (velTY * 50.0) * dtLead
+        return aimX, aimY, "ram"
+    end
+
+    return xT, yT, "direct"
+end
+
+function M.computeScaledSpread(dist, targetInVeh)
+    local d = tonumber(dist) or 0
+    if not isFinite(d) or d < 0 then
+        d = 0
+    end
+    local base = 0.8 + (0.04 * d)
+    if targetInVeh then
+        base = base * 1.5
+    end
+    return base
+end
+
+function M.computeDrivebyAimPoint(tx, ty, tz, seat, nowMs, spreadRadius)
+    local x = tonumber(tx) or 0
+    local y = tonumber(ty) or 0
+    local z = tonumber(tz) or 0
+    local s = tonumber(seat) or 0
+    local t = tonumber(nowMs) or 0
+
+    local baseXY = M.DRIVEBY_SPREAD_XY or 1.35
+    local baseZ = M.DRIVEBY_SPREAD_Z or 0.45
+    local xySpread = baseXY
+    local zSpread = baseZ
+    if type(spreadRadius) == "number" and isFinite(spreadRadius) and spreadRadius >= 0 then
+        xySpread = spreadRadius
+        if baseXY > 0 then
+            zSpread = baseZ * (spreadRadius / baseXY)
+        end
+    end
+
+    local phase = s * 1.9
+    local aimX = x + math.sin((0.0065 * t) + phase) * xySpread
+    local aimY = y + math.cos((0.0083 * t) + phase) * xySpread
+    local aimZ = z + 0.35 + math.sin(0.0051 * t) * zSpread
+    return aimX, aimY, aimZ
+end
+
+function M.getMaxSimultaneousShooters(stars)
+    return math.min(6, math.max(2, (tonumber(stars) or 1) + 1))
+end
+
+function M.computeRhinoTurretAngles(vx, vy, vz, rx, ry, rz, tx, ty, tz, curYawRad, _curPitchRad, maxStepDeg)
+    local xV = tonumber(vx) or 0
+    local yV = tonumber(vy) or 0
+    local zV = tonumber(vz) or 0
+    local normRx = M.normalizeAngle180(rx or 0)
+    local normRy = M.normalizeAngle180(ry or 0)
+    local rotZ = tonumber(rz) or 0
+    local xT = tonumber(tx) or 0
+    local yT = tonumber(ty) or 0
+    local zT = tonumber(tz) or 0
+    local curYaw = tonumber(curYawRad) or 0
+    local stepLimitDeg = tonumber(maxStepDeg) or M.RHINO_TURRET_STEP_DEG or 18.0
+    local yawSign = M.RHINO_TURRET_YAW_SIGN or 1
+
+    local worldHeading = M.computeHeadingMTA(xT - xV, yT - yV)
+    local targetYawDeg = M.angleDiffDeg(rotZ, worldHeading) * yawSign
+    local curYawDeg = math.deg(curYaw)
+    local deltaYawDeg = M.angleDiffDeg(curYawDeg, targetYawDeg)
+    local stepDeg = M.clamp(deltaYawDeg, -stepLimitDeg, stepLimitDeg)
+    local nextYawDeg = M.angleDiffDeg(0, curYawDeg + stepDeg)
+    local nextYawRad = math.rad(nextYawDeg)
+    local aimErrorDeg = math.abs(deltaYawDeg - stepDeg)
+
+    local zTurret = zV + 1.15
+    local zAim = zT + 0.45
+    local d2D = math.max(1.0, M.dist2D(xV, yV, xT, yT))
+    local d3D = M.dist3D(xV, yV, zV, xT, yT, zT)
+
+    local rawPitch = math.atan2(zAim - zTurret, d2D)
+    rawPitch = rawPitch - math.rad((normRx * math.cos(nextYawRad)) + (normRy * math.sin(nextYawRad)))
+    local nextPitchRad = M.clamp(rawPitch, -0.20, 0.45)
+
+    return nextYawRad, nextPitchRad, aimErrorDeg, d3D
+end
+
+function M.computePoliceObstacleAvoidance(
+    baseSteer,
+    baseTargetKmh,
+    centerHit,
+    leftHit,
+    rightHit,
+    speedKmh,
+    stuckMs,
+    isReversing,
+    reverseSteer,
+    isRammingClose
+)
+    local steer = M.clamp(tonumber(baseSteer) or 0, -1.0, 1.0)
+    local targetKmh = tonumber(baseTargetKmh) or 105.0
+    local spd = tonumber(speedKmh) or 0
+    local stuck = tonumber(stuckMs) or 0
+
+    if isReversing == true then
+        local revSteer = tonumber(reverseSteer) or ((steer >= 0) and -0.9 or 0.9)
+        return {
+            mode = "reverse",
+            steer = revSteer,
+            targetKmh = 0,
+            startReverse = false,
+            reverseDurationMs = M.POLICE_REVERSE_DURATION_MS,
+        }
+    end
+
+    if stuck >= (M.POLICE_STUCK_MS or 1400) and spd < 3.5 then
+        local revSteer
+        if leftHit and not rightHit then
+            revSteer = 0.9
+        elseif rightHit and not leftHit then
+            revSteer = -0.9
+        else
+            revSteer = (steer >= 0) and -0.9 or 0.9
+        end
+        return {
+            mode = "reverse",
+            steer = revSteer,
+            targetKmh = 0,
+            startReverse = true,
+            reverseDurationMs = M.POLICE_REVERSE_DURATION_MS,
+        }
+    end
+
+    if not centerHit then
+        if not isRammingClose then
+            if leftHit and not rightHit then
+                steer = M.clamp(steer - 0.35, -1.0, 1.0)
+            elseif rightHit and not leftHit then
+                steer = M.clamp(steer + 0.35, -1.0, 1.0)
+            end
+        end
+        return {
+            mode = "drive",
+            steer = steer,
+            targetKmh = targetKmh,
+            startReverse = false,
+        }
+    end
+
+    if not leftHit and rightHit then
+        return {
+            mode = "avoid",
+            steer = 0.85,
+            targetKmh = math.min(targetKmh, 48.0),
+            startReverse = false,
+        }
+    elseif leftHit and not rightHit then
+        return {
+            mode = "avoid",
+            steer = -0.85,
+            targetKmh = math.min(targetKmh, 48.0),
+            startReverse = false,
+        }
+    elseif not leftHit and not rightHit then
+        local avoidSteer = (steer < -0.05) and -0.85 or 0.85
+        return {
+            mode = "avoid",
+            steer = avoidSteer,
+            targetKmh = math.min(targetKmh, 48.0),
+            startReverse = false,
+        }
+    end
+
+    return {
+        mode = "brake",
+        steer = steer,
+        targetKmh = 0,
+        startReverse = false,
+    }
 end
 
 return M

@@ -9,15 +9,24 @@
 -- luacheck: globals getPedOccupiedVehicleSeat getVehicleOccupants getVehicleOccupant
 -- luacheck: globals getPlayerWantedLevel setPlayerWantedLevel
 -- luacheck: globals toggleVehicleRespawn getVehicleMaxPassengers
+-- luacheck: globals getElementHealth setElementHealth isVehicleBlown getElementData setElementData
+-- luacheck: globals giveWeapon getPedWeapon getPedWeaponSlot setPedWeaponSlot getPedTotalAmmo
+-- luacheck: globals setPedDoingGangDriveby isPedDoingGangDriveby setVehicleTurretPosition getVehicleTurretPosition
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerEvent triggerClientEvent triggerServerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
--- luacheck: globals isElementSyncer setPedControlState setPedAnalogControlState setPedAimTarget isLineOfSightClear
+-- luacheck: globals isElementSyncer setPedControlState setPedAnalogControlState setPedAimTarget
+-- luacheck: globals isLineOfSightClear processLineOfSight
 -- luacheck: globals GtasaPoliceData GtasaPoliceLogic GtasaPoolLogic
 -- luacheck: globals getWantedLevel setWantedLevel addCrime clearWantedLevel
 -- luacheck: globals isPolicePed isPoliceVehicle getActivePoliceCount
 -- Strict Lua 5.1.5 TDD Suite for gtasa_police
 
+local runner = require("tests.harness.test_runner")
 local mock = require("tests.harness.mta_mock")
+if not _G.__RUN_TESTS_ACTIVE then
+    runner.installGlobals()
+    mock.installGlobals()
+end
 
 local POLICE_DIR = "resources/[gtasa-world]/gtasa_police/"
 local DATA_PATH = POLICE_DIR .. "shared/g_police_data.lua"
@@ -101,7 +110,6 @@ local function installMocks(opts)
     local releaseCalls = {}
     local evictEvents = {}
     local findPathCalls = {}
-    local bustedCalls = {}
     local poolVehSlots = {}
     local poolPedSlots = {}
 
@@ -317,12 +325,13 @@ local function installMocks(opts)
         return best
     end)
 
-    mock.registerExport("gtasa_nav", "findPath", function(nodeType, startId, goalId, maxSteps)
+    mock.registerExport("gtasa_nav", "findPath", function(nodeType, startId, goalId, maxSteps, allowWrongWay)
         findPathCalls[#findPathCalls + 1] = {
             nodeType = nodeType,
             startId = startId,
             goalId = goalId,
             maxSteps = maxSteps,
+            allowWrongWay = allowWrongWay,
         }
         if nodesById[startId] and nodesById[goalId] then
             if startId == goalId then
@@ -333,14 +342,6 @@ local function installMocks(opts)
         return {}
     end)
 
-    mock.registerExport("gtasa_world", "triggerBustedRespawn", function(player, bailAmount)
-        bustedCalls[#bustedCalls + 1] = {
-            player = player,
-            bailAmount = bailAmount,
-        }
-        return true
-    end)
-
     return {
         cfg = cfg,
         poolMgr = poolMgr,
@@ -348,7 +349,6 @@ local function installMocks(opts)
         releaseCalls = releaseCalls,
         evictEvents = evictEvents,
         findPathCalls = findPathCalls,
-        bustedCalls = bustedCalls,
         countVehSlots = function()
             if poolMgr then
                 return poolMgr.getPoolUsage().vehicles.police
@@ -550,7 +550,7 @@ describe("gtasa_police :: shared data & pure logic", function()
         local p6WithRhino = Logic.getEscalationProfile(6, "LV", true)
         assert_eq(p6WithRhino.maxVehicles, 12)
         assert_eq(p6WithRhino.pedSkin, 287)
-        assert_eq(p6WithRhino.weapons, { 31 })
+        assert_eq(p6WithRhino.weapons, { 29, 31 })
         assert_eq(p6WithRhino.vehicleModels, { 470, 433, 432 })
 
         local p6NoRhino = Logic.getEscalationProfile(6, "LV", false)
@@ -575,40 +575,180 @@ describe("gtasa_police :: shared data & pure logic", function()
         assert_eq(Logic.getWantedLevel(st, "passC"), 4)
     end)
 
-    it("handles Busted accumulation, bail calculation, and resets on speed/distance/LOS break", function()
-        local _, Logic = loadLogicModule()
-        local st = Logic.createState()
-        Logic.setWantedLevel(st, "p1", 3, 1000)
+    it("normalizes angles to [-180, 180] and detects flipped vehicles accurately (355 deg upright, 200 deg flipped)",
+        function()
+            local Data = loadDataModule()
+            assert_nil(Data.BUSTED_MAX_DIST)
+            assert_nil(Data.BUSTED_DURATION_MS)
+            assert_nil(Data.BAIL_PER_STAR)
 
-        -- 4 ticks of 500ms = 2000ms (not yet busted)
-        for _ = 1, 4 do
-            local trig, bail = Logic.updateBustedProgress(st, "p1", 2.0, 2.5, true, 500)
-            assert_false(trig)
-            assert_eq(bail, 0)
+            assert_near(Data.normalizeAngle180(0), 0, 1e-6)
+            assert_near(Data.normalizeAngle180(355), -5, 1e-6)
+            assert_near(Data.normalizeAngle180(200), -160, 1e-6)
+            assert_near(Data.normalizeAngle180(-10), -10, 1e-6)
+
+            -- rx=355 (-5 deg) is upright! rx=200 (-160 deg) is flipped!
+            assert_false(Data.isVehicleFlipped(355, 2))
+            assert_false(Data.isVehicleFlipped(10, 350))
+            assert_true(Data.isVehicleFlipped(200, 0))
+            assert_true(Data.isVehicleFlipped(0, 175))
+            assert_true(Data.isVehicleFlipped(0, 240))
         end
+    )
 
-        -- Speed >= 5.0 km/h resets timer!
-        local trigFast = Logic.updateBustedProgress(st, "p1", 5.1, 2.0, true, 500)
-        assert_false(trigFast)
-        assert_eq(st.players["p1"].bustedProgressMs, 0)
+    it("computes dismount lateral/longitudinal transforms per seat (0..3) without overlapping vehicle hull", function()
+        local Data = loadDataModule()
+        -- Vehicle at (100, 200, 10) facing North (rz = 0: Fwd=(0,1), Right=(1,0)), target at (100, 220)
+        local x0, y0, z0, h0 = Data.computeDismountTransform(100, 200, 10, 0, 0, 100, 220)
+        local x1, y1, z1, h1 = Data.computeDismountTransform(100, 200, 10, 0, 1, 100, 220)
+        local x2, y2, z2, _ = Data.computeDismountTransform(100, 200, 10, 0, 2, 100, 220)
+        local x3, y3, z3, _ = Data.computeDismountTransform(100, 200, 10, 0, 3, 100, 220)
 
-        -- Distance >= 3.5m resets timer!
-        Logic.updateBustedProgress(st, "p1", 1.0, 2.0, true, 1500)
-        assert_eq(st.players["p1"].bustedProgressMs, 1500)
-        Logic.updateBustedProgress(st, "p1", 1.0, 3.6, true, 500)
-        assert_eq(st.players["p1"].bustedProgressMs, 0)
+        -- Seat 0 (front-left): x = 100 - 1.9, y = 200 + 0.45, z = 10.30
+        assert_near(x0, 98.1, 1e-4)
+        assert_near(y0, 200.45, 1e-4)
+        assert_near(z0, 10.30, 1e-4)
+        assert_true(h0 >= 0 and h0 < 360)
 
-        -- LOS false resets timer!
-        Logic.updateBustedProgress(st, "p1", 1.0, 2.0, true, 2000)
-        Logic.updateBustedProgress(st, "p1", 1.0, 2.0, false, 500)
-        assert_eq(st.players["p1"].bustedProgressMs, 0)
+        -- Seat 1 (front-right): x = 100 + 1.9, y = 200 + 0.45, z = 10.30
+        assert_near(x1, 101.9, 1e-4)
+        assert_near(y1, 200.45, 1e-4)
+        assert_near(z1, 10.30, 1e-4)
+        assert_true(h1 >= 0 and h1 < 360)
 
-        -- Continuous 2500ms triggers Busted with bail = 3 * 100 = 300
-        Logic.updateBustedProgress(st, "p1", 0.0, 2.0, true, 2000)
-        local trigOk, bailAmt = Logic.updateBustedProgress(st, "p1", 4.9, 3.4, true, 500)
-        assert_true(trigOk)
-        assert_eq(bailAmt, 300)
+        -- Seat 2 (rear-left) & Seat 3 (rear-right): y = 200 - 0.85
+        assert_near(x2, 98.1, 1e-4)
+        assert_near(y2, 199.15, 1e-4)
+        assert_near(z2, 10.30, 1e-4)
+        assert_near(x3, 101.9, 1e-4)
+        assert_near(y3, 199.15, 1e-4)
+        assert_near(z3, 10.30, 1e-4)
     end)
+
+    it("evaluates shouldUnitDismount and shouldUnitReboard for foot/slow/fast target, flipped cruiser, and Rhino",
+        function()
+            local _, Logic = loadLogicModule()
+
+            -- Rhino (432) NEVER dismounts or reboards
+            assert_false(Logic.shouldUnitDismount(432, 5.0, 0.0, false, 0.0, false))
+            assert_false(Logic.shouldUnitDismount(432, 5.0, 0.0, false, 0.0, true))
+            assert_false(Logic.shouldUnitReboard(432, 80.0, 1000, 10000))
+
+            -- Flipped cruiser dismounts when speed < 5.0 km/h even if far from target
+            assert_true(Logic.shouldUnitDismount(596, 90.0, 2.0, true, 80.0, true))
+            assert_false(Logic.shouldUnitDismount(596, 90.0, 12.0, true, 80.0, true))
+
+            -- Foot target <= 22m and cruiser speed <= 28 km/h -> dismounts
+            assert_true(Logic.shouldUnitDismount(596, 18.0, 20.0, false, 0.0, false))
+            assert_false(Logic.shouldUnitDismount(596, 25.0, 10.0, false, 0.0, false))
+            assert_false(Logic.shouldUnitDismount(596, 15.0, 35.0, false, 0.0, false))
+
+            -- Target in vehicle: dismounts only if targetSpeedKmh < 10.0 km/h
+            assert_true(Logic.shouldUnitDismount(596, 16.0, 15.0, true, 6.0, false))
+            assert_false(Logic.shouldUnitDismount(596, 16.0, 15.0, true, 14.0, false))
+
+            -- Reboard: requires >= 4500ms cooldown AND dist > 42.0m
+            assert_false(Logic.shouldUnitReboard(596, 60.0, 1000, 4000)) -- only 3000ms (< 4500ms)
+            assert_false(Logic.shouldUnitReboard(596, 35.0, 1000, 6000)) -- dist <= 42m
+            assert_true(Logic.shouldUnitReboard(596, 48.0, 1000, 5600))
+        end
+    )
+
+    it("computes predictive pursuit lead point (16..55m) and rear-quarter PIT target (<=12m)", function()
+        local Data = loadDataModule()
+
+        -- Lead point at 30m: target at (100, 130) moving North (vty = 0.2 -> 36 km/h)
+        local leadX, leadY = Data.computePursuitTargetPoint(100, 100, 0, 0, 0.25, 100, 130, 0, 0, 0.2)
+        assert_near(leadX, 100, 1e-4)
+        assert_true(leadY > 131.0, "predictive lead point must project ahead of moving target")
+
+        -- Rear-quarter PIT at <= 12m: cruiser at (101.5, 100) chasing target at (100, 108) both facing North (rz=0)
+        local pitX, pitY = Data.computePursuitTargetPoint(101.5, 100, 0, 0, 0.3, 100, 108, 0, 0, 0.25)
+        -- Cruiser is on target's right side (+X), so PIT aims at rear (-1.6Y) and right (+0.65X)
+        assert_near(pitX, 100.65, 1e-4)
+        assert_near(pitY, 106.4, 1e-4)
+    end)
+
+    it("computes scaled spread, oscillating drive-by aim point, and simultaneous shooter cap (2..6)", function()
+        local Data = loadDataModule()
+
+        -- Spread: 0.8 + 0.04 * dist (x1.5 if targetInVeh)
+        assert_near(Data.computeScaledSpread(10, false), 1.2, 1e-6)
+        assert_near(Data.computeScaledSpread(10, true), 1.8, 1e-6)
+        assert_near(Data.computeScaledSpread(25, false), 1.8, 1e-6)
+        assert_near(Data.computeScaledSpread(25, true), 2.7, 1e-6)
+
+        -- Shooter cap: min(6, max(2, stars + 1))
+        assert_eq(Data.getMaxSimultaneousShooters(1), 2)
+        assert_eq(Data.getMaxSimultaneousShooters(2), 3)
+        assert_eq(Data.getMaxSimultaneousShooters(3), 4)
+        assert_eq(Data.getMaxSimultaneousShooters(4), 5)
+        assert_eq(Data.getMaxSimultaneousShooters(5), 6)
+        assert_eq(Data.getMaxSimultaneousShooters(6), 6)
+
+        -- Drive-by aim point oscillates around target proportionally to spreadRadius
+        local ax1, ay1, az1 = Data.computeDrivebyAimPoint(100, 200, 10, 1, 500, 1.35)
+        local ax2, ay2, _ = Data.computeDrivebyAimPoint(100, 200, 10, 1, 500, 2.70)
+        assert_true(math.abs(ax1 - 100) <= 1.36 and math.abs(ay1 - 200) <= 1.36)
+        assert_true(az1 >= 9.89 and az1 <= 10.81)
+        assert_near(ax2 - 100, (ax1 - 100) * 2.0, 1e-4)
+        assert_near(ay2 - 200, (ay1 - 200) * 2.0, 1e-4)
+    end)
+
+    it("computes Rhino turret yaw/pitch in radians with 0..360 tilt normalization, step clamping, and pitch bounds",
+        function()
+            local Data = loadDataModule()
+
+            -- Target due West (90 deg MTA) of Rhino at (100, 100, 10) facing North (rz = 0), distance 30m:
+            -- First tick from curYaw = 0 clamps to 18 deg (0.314159 rad) with aimErrorDeg = 72 deg
+            local yaw1, pitch1, err1, dist1 = Data.computeRhinoTurretAngles(
+                100, 100, 10,
+                355, 0, 0, -- rx = 355 deg -> normalized to -5 deg (NOT +355!)
+                70, 100, 10,
+                0, 0, 18.0
+            )
+            assert_near(yaw1, math.rad(18.0), 1e-4)
+            assert_near(err1, 72.0, 1e-4)
+            assert_near(dist1, 30.0, 1e-4)
+            -- Because rx = 355 -> -5 deg nose down, pitch compensation raises pitch (> 0, not clamped to -0.20!)
+            assert_true(pitch1 > 0.0 and pitch1 <= 0.45)
+
+            -- Extreme high/low targets clamp pitch within [-0.20, 0.45]
+            local _, pitchHigh = Data.computeRhinoTurretAngles(100, 100, 10, 0, 0, 0, 100, 120, 50, 0, 0, 18.0)
+            local _, pitchLow = Data.computeRhinoTurretAngles(100, 100, 50, 0, 0, 0, 100, 120, 10, 0, 0, 18.0)
+            assert_near(pitchHigh, 0.45, 1e-4)
+            assert_near(pitchLow, -0.20, 1e-4)
+        end
+    )
+
+    it("computes police obstacle avoidance (lateral contour, 1350ms reverse after 1400ms stuck, ramming preserved)",
+        function()
+            local Data = loadDataModule()
+
+            -- Center hit + right hit -> contour left (+0.85)
+            local avLeft = Data.computePoliceObstacleAvoidance(0.0, 125.0, true, false, true, 60.0, 0, false, 0, false)
+            assert_eq(avLeft.mode, "avoid")
+            assert_near(avLeft.steer, 0.85, 1e-4)
+            assert_near(avLeft.targetKmh, 48.0, 1e-4)
+
+            -- Center hit + left hit -> contour right (-0.85)
+            local avRight = Data.computePoliceObstacleAvoidance(0.0, 125.0, true, true, false, 60.0, 0, false, 0, false)
+            assert_eq(avRight.mode, "avoid")
+            assert_near(avRight.steer, -0.85, 1e-4)
+
+            -- Stuck >= 1400ms at speed < 3.5 km/h -> triggers 1350ms reverse maneuver
+            local avRev = Data.computePoliceObstacleAvoidance(0.2, 125.0, true, true, false, 1.0, 1450, false, 0, false)
+            assert_eq(avRev.mode, "reverse")
+            assert_true(avRev.startReverse)
+            assert_near(avRev.steer, 0.9, 1e-4)
+
+            -- Free center in close ramming -> preserves full baseSteer and baseTargetKmh without feeler deflection
+            local avRam = Data.computePoliceObstacleAvoidance(0.1, 140.0, false, true, false, 110.0, 0, false, 0, true)
+            assert_eq(avRam.mode, "drive")
+            assert_near(avRam.steer, 0.1, 1e-4)
+            assert_near(avRam.targetKmh, 140.0, 1e-4)
+        end
+    )
 
     it("decays stars after 45s (1*), 75s (2*), 150s (3*+) without LOS and resets on sighting", function()
         local _, Logic = loadLogicModule()
@@ -773,6 +913,15 @@ describe("gtasa_police :: server adapter integration", function()
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 4)
         assert_true(#env.findPathCalls > 0)
+        assert_true(env.findPathCalls[1].allowWrongWay == true)
+
+        -- Verify primary active weapon at 3* is MP5 (29, slot 4)
+        for _, ped in ipairs(getElementsByType("ped")) do
+            if isPolicePed(ped) then
+                assert_eq(getPedWeaponSlot(ped), 4)
+                assert_eq(getPedWeapon(ped, 4), 29)
+            end
+        end
 
         -- Escalate to 6* with enable_army_rhino = false -> NO Rhino (432)
         clearWantedLevel(p, "reset")
@@ -840,57 +989,69 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(env.poolMgr.getPoolUsage("cluster_1").peds.police, 4)
     end)
 
-    it("triggers Busted after 2500ms of close slow LOS and resets on acceleration or distance", function()
-        local env = installMocks()
-        loadServerMain()
+    it("dismounts police peds server-side (<22m foot/slow target or flipped cruiser) and reboards safely (>42m)",
+        function()
+            installMocks()
+            loadServerMain()
 
-        local p = mock.createPlayer("Suspect", "SERS", { pos = { 2495, -1688, 13.5 } })
-        local bystander = mock.createPlayer("Spoofer", "SERSP", { pos = { 2500, -1688, 13.5 } })
-        setWantedLevel(p, 2, "test")
-        mock.advanceTime(500)
+            local p = mock.createPlayer("Suspect", "SERS", { pos = { 2495, -1688, 13.5 } })
+            setWantedLevel(p, 2, "test")
+            mock.advanceTime(500)
 
-        -- Grab one spawned police ped, move close to suspect, set syncer
-        local cop = nil
-        for _, ped in ipairs(getElementsByType("ped")) do
-            if isPolicePed(ped) then
-                cop = ped
-                break
+            -- Grab one spawned police cruiser and its occupants
+            local cruiser = nil
+            for _, veh in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(veh) then
+                    cruiser = veh
+                    break
+                end
             end
-        end
-        assert_not_nil(cop)
-        removePedFromVehicle(cop)
-        setElementPosition(cop, 2497.0, -1688.0, 13.5) -- 2.0m away (< 3.5m)
-        mock.setElementSyncer(cop, p)
+            assert_not_nil(cruiser)
+            local cop0 = getVehicleOccupant(cruiser, 0)
+            local cop1 = getVehicleOccupant(cruiser, 1)
+            assert_not_nil(cop0)
+            assert_not_nil(cop1)
 
-        -- Spoofed report from non-syncer MUST be rejected
-        mock.triggerServerEvent(bystander, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
-        mock.advanceTime(2500)
-        assert_eq(#env.bustedCalls, 0)
-        assert_eq(getWantedLevel(p), 2)
-
-        -- Real syncer reports LOS for 2000ms (4 ticks), then player accelerates >= 5 km/h -> resets!
-        for _ = 1, 4 do
-            mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
+            -- Position cruiser 12m from on-foot player with slow speed -> policeTick dismounts both cops!
+            setElementPosition(cruiser, 2507.0, -1688.0, 13.5)
+            setElementVelocity(cruiser, 0, 0, 0)
             mock.advanceTime(500)
-        end
-        assert_eq(#env.bustedCalls, 0)
-        setElementVelocity(p, 0.05, 0, 0) -- 0.05 * 180 = 9.0 km/h (>= 5 km/h)
-        mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
-        mock.advanceTime(500)
-        assert_eq(#env.bustedCalls, 0)
 
-        -- Now player stops (< 5 km/h) and stays within 3.5m with LOS for 2500ms -> BUSTED!
-        setElementVelocity(p, 0, 0, 0)
-        for _ = 1, 5 do
-            mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
+            assert_false(isElement(getPedOccupiedVehicle(cop0)))
+            assert_false(isElement(getPedOccupiedVehicle(cop1)))
+            local c0x, c0y = getElementPosition(cop0)
+            local c1x, c1y = getElementPosition(cop1)
+            assert_true(math.abs(c0x - c1x) > 1.0 or math.abs(c0y - c1y) > 1.0, "dismounted cops must not overlap")
+            assert_eq(getWantedLevel(p), 2)
+
+            -- Player flees > 42m away; before 4500ms cooldown, cops stay on foot
+            setElementPosition(p, 2565.0, -1688.0, 13.5)
+            mock.advanceTime(2000)
+            assert_false(isElement(getPedOccupiedVehicle(cop0)))
+
+            -- If player starts entering the cruiser (onVehicleStartEnter), enterLockUntil blocks reboard for 3000ms
+            mock.advanceTime(2000) -- 4000ms elapsed
+            triggerEvent("onVehicleStartEnter", cruiser, p, 0, nil, 0)
+            mock.advanceTime(1000) -- 5000ms elapsed (>= 4500ms cooldown, but within 3000ms enterLockUntil!)
+            assert_false(isElement(getPedOccupiedVehicle(cop0)))
+
+            -- After 3000ms enterLockUntil expires (and health > 250, upright), cops reboard cruiser!
+            mock.advanceTime(2500)
+            assert_eq(getPedOccupiedVehicle(cop0), cruiser)
+            assert_eq(getPedOccupiedVehicle(cop1), cruiser)
+
+            -- If cruiser flips upside down (rx = 200 -> -160 deg) at low speed, cops dismount immediately even >50m!
+            setElementRotation(cruiser, 200, 0, 0)
+            setElementVelocity(cruiser, 0, 0, 0)
             mock.advanceTime(500)
+            assert_false(isElement(getPedOccupiedVehicle(cop0)))
+            assert_false(isElement(getPedOccupiedVehicle(cop1)))
+
+            -- And cops must NEVER reboard a flipped cruiser!
+            mock.advanceTime(5000)
+            assert_false(isElement(getPedOccupiedVehicle(cop0)))
         end
-        assert_eq(#env.bustedCalls, 1)
-        assert_eq(env.bustedCalls[1].player, p)
-        assert_eq(env.bustedCalls[1].bailAmount, 200)
-        assert_eq(getWantedLevel(p), 0)
-        assert_eq(getPlayerWantedLevel(p), 0)
-    end)
+    )
 
     it("decays stars via server tick (45s/75s/150s) and resets decay timer on Syncer LOS sighting", function()
         installMocks()
@@ -1090,8 +1251,8 @@ describe("gtasa_police :: server adapter integration", function()
         _G.toggleVehicleRespawn = nil
     end)
 
-    it("[B2] distributes targets round-robin, syncs multi-target, tracks accomplice LOS/Busted/decay", function()
-        local env = installMocks()
+    it("[B2] distributes targets round-robin, syncs multi-target, tracks accomplice LOS/decay and dismounts", function()
+        installMocks()
         loadServerMain()
 
         local pA = mock.createPlayer("DriverCoop", "SERB2A", { pos = { 2495, -1688, 13.5 } })
@@ -1140,42 +1301,39 @@ describe("gtasa_police :: server adapter integration", function()
         assert_true(sawTargetB)
         assert_true(sawMultiTargets)
 
-        -- Grab one cop, position next to car (< 3.5m), report LOS for BOTH pA and pB (same tick!)
-        local cop = nil
-        for _, ped in ipairs(getElementsByType("ped")) do
-            if isPolicePed(ped) then
-                cop = ped
+        -- Grab one cruiser and its cop, move next to stopped car (< 22m), report LOS for BOTH pA and pB
+        local cruiser = nil
+        for _, v in ipairs(getElementsByType("vehicle")) do
+            if isPoliceVehicle(v) then
+                cruiser = v
                 break
             end
         end
+        assert_not_nil(cruiser)
+        local cop = getVehicleOccupant(cruiser, 0)
         assert_not_nil(cop)
-        removePedFromVehicle(cop)
-        setElementPosition(cop, 2497.0, -1688.0, 13.5)
-        mock.setElementSyncer(cop, pA)
+        mock.setElementSyncer(cruiser, pA)
 
-        -- Advance 100s, periodically sighting B (with A also sighted at same tick) -> B does NOT decay at 150s!
+        -- Advance 100s, sighting both A and B via vehicle syncer -> neither decays at 150s!
+        setElementPosition(cruiser, 2525.0, -1688.0, 13.5)
+        setElementPosition(cop, 2525.0, -1688.0, 13.5)
         mock.advanceTime(100000)
         mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, cop, pA, true)
         mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, cop, pB, true)
-        mock.advanceTime(60000) -- 160s total since start, but only 60s since last LOS for B
+        mock.advanceTime(60000) -- 160s total since start, but only 60s since last LOS for A and B
+        assert_eq(getWantedLevel(pA), 3)
         assert_eq(getWantedLevel(pB), 3)
 
-        -- Keep car stopped (< 5 km/h) with cop < 3.5m reporting LOS for B for 2500ms -> B gets Busted!
+        -- When car stops (< 10 km/h) and cruiser is < 22m away, cops dismount to engage (never Busted!)
         setElementVelocity(car, 0, 0, 0)
-        for _ = 1, 5 do
+        setElementPosition(cruiser, 2505.0, -1688.0, 13.5)
+        setElementVelocity(cruiser, 0, 0, 0)
+        for _ = 1, 6 do
             mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, cop, pB, true)
             mock.advanceTime(500)
         end
-        local bBusted = false
-        for i = 1, #env.bustedCalls do
-            if env.bustedCalls[i].player == pB then
-                bBusted = true
-                assert_eq(env.bustedCalls[i].bailAmount, 300)
-                break
-            end
-        end
-        assert_true(bBusted)
-        assert_eq(getWantedLevel(pB), 0)
+        assert_false(isElement(getPedOccupiedVehicle(cop)), "cop must dismount near stopped car")
+        assert_eq(getWantedLevel(pB), 3, "accomplice must remain wanted in combat (no Busted)")
     end)
 
     it("[B3] rebinds unit clusterId when coop wanted players separate >200m so neither starves", function()
@@ -1297,17 +1455,21 @@ describe("gtasa_police :: server adapter integration", function()
         end
         assert_not_nil(stolenVeh)
 
-        -- Eject cop driver and player steals police cruiser (seat 0)
+        -- Eject cop driver and player steals police cruiser (seat 0) while copPass is still in seat 1
         local copDriver = getVehicleOccupant(stolenVeh, 0)
+        local copPass = getVehicleOccupant(stolenVeh, 1)
         assert_not_nil(copDriver)
+        assert_not_nil(copPass)
         removePedFromVehicle(copDriver)
         warpPedIntoVehicle(p, stolenVeh, 0)
         triggerEvent("onPlayerVehicleEnter", p, stolenVeh, 0, copDriver)
 
-        -- Immediately unlinked: not police vehicle, vehicle slot released
+        -- Immediately unlinked AND remaining cop passenger dismounted server-side!
         assert_false(isPoliceVehicle(stolenVeh))
+        assert_false(isElement(getPedOccupiedVehicle(copPass)), "remaining cop passenger must dismount on theft")
         assert_eq(env.countVehSlots(), 1)
         assert_true(isPolicePed(copDriver))
+        assert_true(isPolicePed(copPass))
 
         -- Player drives stolen cruiser > 190m away -> foot cops despawn cleanly!
         clearWantedLevel(p, "escape")
@@ -1650,6 +1812,67 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(getPlayerWantedLevel(p1), 0)
         assert_eq(getPlayerWantedLevel(p2), 0)
     end)
+
+    it("handles onElementStopSync release, reportPedAssault (2*), and gtasa:hostileTarget self-defense", function()
+        installMocks()
+        loadServerMain()
+
+        local p1 = mock.createPlayer("Fighter", "SERF1", { pos = { 2495, -1688, 13.5 } })
+        local p2 = mock.createPlayer("OldSyncer", "SEROS", { pos = { 2500, -1688, 13.5 } })
+
+        -- 1) Self-defense: killing an armed civilian who has gtasa:hostileTarget == p1 does NOT add kill_civilian
+        local armedHostile = createPed(28, 2498, -1688, 13.5)
+        setElementData(armedHostile, "gtasa:hostileTarget", p1)
+        killPed(armedHostile, p1, 22)
+        assert_eq(getWantedLevel(p1), 0)
+
+        -- Killing an innocent civilian without gtasa:hostileTarget raises wanted to 2* (kill_civilian)
+        local innocentCiv = createPed(20, 2499, -1688, 13.5)
+        killPed(innocentCiv, p1, 22)
+        assert_eq(getWantedLevel(p1), 2)
+        clearWantedLevel(p1, "reset")
+
+        -- 2) Spawn 1* police, then assault police ped via gtasa:police:reportPedAssault -> raises to 2*!
+        setWantedLevel(p1, 1, "test")
+        mock.advanceTime(500)
+
+        local cruiser = nil
+        for _, v in ipairs(getElementsByType("vehicle")) do
+            if isPoliceVehicle(v) then
+                cruiser = v
+                break
+            end
+        end
+        assert_not_nil(cruiser)
+        local cop = getVehicleOccupant(cruiser, 0)
+        assert_not_nil(cop)
+        setElementPosition(cruiser, 2505, -1688, 13.5)
+        setElementPosition(cop, 2505, -1688, 13.5)
+
+        -- Spoofed reportPedAssault on non-police ped must be ignored
+        local nonCop = createPed(21, 2502, -1688, 13.5)
+        mock.triggerServerEvent(p1, "gtasa:police:reportPedAssault", resourceRoot, nonCop, 22)
+        assert_eq(getWantedLevel(p1), 1)
+
+        -- Valid reportPedAssault on police ped raises to 2* (police_assault) and records vehicleLastAttacker
+        mock.triggerServerEvent(p1, "gtasa:police:reportPedAssault", resourceRoot, cop, 22)
+        assert_eq(getWantedLevel(p1), 2)
+
+        -- 3) onElementStopSync on police vehicle or ped sends mode = "release" to oldSyncer
+        mock.clearClientEvents()
+        triggerEvent("onElementStopSync", cruiser, p2)
+        local evts = mock.getClientEvents()
+        local sawRelease = false
+        for i = 1, #evts do
+            if evts[i].name == "gtasa:policeSyncState"
+                and evts[i].target == p2
+                and evts[i].args[1].mode == "release" then
+                sawRelease = true
+                break
+            end
+        end
+        assert_true(sawRelease)
+    end)
 end)
 
 -- ============================================================================
@@ -1673,87 +1896,255 @@ describe("gtasa_police :: client Syncer controller", function()
         _G.localPlayer = nil
     end)
 
-    it("controls Syncer-owned police peds, dismounts near foot target, aims/fires at 2*+, and reports LOS", function()
-        local controls = {}
-        local analogControls = {}
-        local syncerMap = {}
-        local losReturn = true
+    it("controls Syncer-owned police peds, brakes near foot target, delays 800ms before burst fire, and reports LOS",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+            local losReturn = true
 
-        _G.localPlayer = mock.createPlayer("LocalSync", "SERL", { pos = { 100, 100, 13.5 } })
-        _G.isElementSyncer = function(el)
-            return syncerMap[el] == true
-        end
-        _G.setPedControlState = function(ped, ctrl, val)
-            controls[ped] = controls[ped] or {}
-            controls[ped][ctrl] = val
-        end
-        _G.setPedAnalogControlState = function(ped, ctrl, val)
-            analogControls[ped] = analogControls[ped] or {}
-            analogControls[ped][ctrl] = val
-        end
-        _G.setPedAimTarget = function()
-            return true
-        end
-        _G.isLineOfSightClear = function()
-            return losReturn
-        end
-
-        addEvent("gtasa:police:reportLOS", true)
-        addEvent("gtasa:police:reportPublicShot", true)
-        addEvent("gtasa:police:reportVehicleDamage", true)
-
-        GtasaPoliceData = nil
-        dofile(DATA_PATH)
-        dofile(CLIENT_PATH)
-
-        local suspect = mock.createPlayer("Target", "SERT", { pos = { 100, 110, 13.5 } })
-        local copDriver = createPed(280, 100, 100, 13.5)
-        local copNonSync = createPed(280, 100, 102, 13.5)
-        local patrolVeh = createVehicle(596, 100, 100, 13.5)
-        warpPedIntoVehicle(copDriver, patrolVeh, 0)
-
-        syncerMap[copDriver] = true
-        syncerMap[copNonSync] = false
-
-        -- Cop in vehicle < 22m from foot target should trigger enter_exit to dismount
-        triggerEvent("gtasa:policeSyncState", resourceRoot, {
-            ped = copDriver,
-            vehicle = patrolVeh,
-            target = suspect,
-            stars = 2,
-            mode = "chase",
-            waypoints = {},
-        })
-        triggerEvent("gtasa:policeSyncState", resourceRoot, {
-            ped = copNonSync,
-            vehicle = nil,
-            target = suspect,
-            stars = 2,
-            mode = "chase",
-            waypoints = {},
-        })
-
-        mock.advanceTime(120)
-        assert_true(controls[copDriver] and controls[copDriver]["enter_exit"] == true)
-        assert_nil(controls[copNonSync])
-
-        -- Now cop is on foot at 10m with 2* -> aims and fires!
-        removePedFromVehicle(copDriver)
-        setElementPosition(copDriver, 100, 100, 13.5)
-        mock.advanceTime(600)
-        assert_true(controls[copDriver]["aim_weapon"] == true)
-        assert_true(controls[copDriver]["fire"] == true)
-
-        -- Verify LOS reported to server via gtasa:police:reportLOS
-        local srvEvts = mock.getServerEvents()
-        local losReports = 0
-        for i = 1, #srvEvts do
-            if srvEvts[i].name == "gtasa:police:reportLOS" then
-                losReports = losReports + 1
+            _G.localPlayer = mock.createPlayer("LocalSync", "SERL", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el)
+                return syncerMap[el] == true
             end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.setPedAimTarget = function()
+                return true
+            end
+            _G.isLineOfSightClear = function()
+                return losReturn
+            end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportPublicShot", true)
+            addEvent("gtasa:police:reportVehicleDamage", true)
+            addEvent("gtasa:police:reportPedAssault", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = mock.createPlayer("Target", "SERT", { pos = { 100, 110, 13.5 } })
+            local copDriver = createPed(280, 100, 100, 13.5)
+            local copNonSync = createPed(280, 100, 102, 13.5)
+            local patrolVeh = createVehicle(596, 100, 100, 13.5)
+            giveWeapon(copDriver, 25, 999, true)
+            warpPedIntoVehicle(copDriver, patrolVeh, 0)
+
+            -- Syncer is on patrolVeh (even if copDriver syncer is false) -> must still control copDriver!
+            syncerMap[patrolVeh] = true
+            syncerMap[copDriver] = false
+            syncerMap[copNonSync] = false
+
+            -- Cop in vehicle < 22m from foot target brakes hard (handbrake=true, enter_exit=false) for server dismount
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copDriver,
+                vehicle = patrolVeh,
+                target = suspect,
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copNonSync,
+                vehicle = nil,
+                target = suspect,
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            mock.advanceTime(120)
+            assert_true(controls[copDriver] and controls[copDriver]["handbrake"] == true)
+            assert_false(controls[copDriver]["enter_exit"] == true)
+            assert_near(analogControls[copDriver]["brake_reverse"] or 0, 1.0, 1e-4)
+            assert_nil(controls[copNonSync])
+
+            -- Now cop is on foot at 10m with 2*: aims immediately, waits 800ms before 1st shot, then fires burst
+            syncerMap[copDriver] = true
+            removePedFromVehicle(copDriver)
+            setElementPosition(copDriver, 100, 100, 13.5)
+            mock.advanceTime(240) -- 240ms after dismount (< 800ms first-shot delay)
+            assert_true(controls[copDriver]["aim_weapon"] == true)
+            assert_false(controls[copDriver]["fire"] == true)
+
+            mock.advanceTime(720) -- 960ms total (>= 800ms, within 480ms ON burst window)
+            assert_true(controls[copDriver]["aim_weapon"] == true)
+            assert_true(controls[copDriver]["fire"] == true)
+
+            -- Verify LOS reported to server via gtasa:police:reportLOS
+            local srvEvts = mock.getServerEvents()
+            local losReports = 0
+            for i = 1, #srvEvts do
+                if srvEvts[i].name == "gtasa:police:reportLOS" then
+                    losReports = losReports + 1
+                end
+            end
+            assert_true(losReports >= 1)
+
+            -- Mode "release" clears all controls immediately
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copDriver,
+                mode = "release",
+            })
+            assert_false(controls[copDriver]["fire"] == true)
+            assert_false(controls[copDriver]["aim_weapon"] == true)
         end
-        assert_true(losReports >= 1)
-    end)
+    )
+
+    it("activates 3*+ gang drive-by, 6* Rhino cannon (5200ms cooldown, 14..68m, max 1/target), and 3D obstacle rays",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalSyncAdv", "SERLA", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el)
+                return syncerMap[el] == true
+            end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function()
+                return true
+            end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportPublicShot", true)
+            addEvent("gtasa:police:reportVehicleDamage", true)
+            addEvent("gtasa:police:reportPedAssault", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) 3*+ Gang Drive-By on moving target vehicle at 25m
+            local suspect = mock.createPlayer("DrivebyTarget", "SERDT", { pos = { 100, 125, 13.5 } })
+            local suspectCar = createVehicle(411, 100, 125, 13.5)
+            setElementVelocity(suspectCar, 0, 0.2, 0) -- 36 km/h
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local patrolVeh = createVehicle(596, 100, 100, 13.5)
+            setElementRotation(patrolVeh, 0, 0, 0)
+            local copDriver = createPed(280, 100, 100, 13.5)
+            local copPass = createPed(280, 100, 100, 13.5)
+            giveWeapon(copDriver, 29, 999, true) -- MP5 slot 4
+            giveWeapon(copPass, 31, 999, true)   -- M4 slot 5
+            warpPedIntoVehicle(copDriver, patrolVeh, 0)
+            warpPedIntoVehicle(copPass, patrolVeh, 1)
+            syncerMap[patrolVeh] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copDriver,
+                vehicle = patrolVeh,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                waypoints = {},
+            })
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copPass,
+                vehicle = patrolVeh,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            mock.advanceTime(960) -- past 800ms first-shot delay
+            assert_true(isPedDoingGangDriveby(copPass))
+            assert_true(isPedDoingGangDriveby(copDriver))
+            assert_true(controls[copPass]["vehicle_fire"] == true)
+            assert_true(controls[copDriver]["vehicle_fire"] == true)
+
+            -- 2) Obstacle raycasts: ignores target's vehicle (ramming!), detects wall on center ray and contours left
+            local rayHitElem = suspectCar
+            mock.setProcessLineOfSightHandler(function(sx, _sy, _sz, ex)
+                -- Only hit on the center ray (straight North: ex == sx), leaving side feelers clear to contour
+                if math.abs(ex - sx) > 0.5 then
+                    return false
+                end
+                return true, 100, 106, 13.8, rayHitElem, 0, -1, 0
+            end)
+            mock.advanceTime(120)
+            -- Target vehicle is ignored by obstacle ray -> steer stays 0 (straight ramming!)
+            assert_near(analogControls[copDriver]["vehicle_left"] or 0, 0, 1e-4)
+
+            -- Now obstacle is a building/wall (hitElem == nil, normalZ = 0 < 0.75) -> contours!
+            rayHitElem = nil
+            mock.advanceTime(120)
+            assert_true(
+                (analogControls[copDriver]["vehicle_left"] or 0) > 0.5
+                    or (analogControls[copDriver]["vehicle_right"] or 0) > 0.5
+            )
+            mock.setProcessLineOfSightHandler(nil)
+
+            -- 3) 6* Rhino (432): rotates turret, fires 1-tick pulse with 5200ms cooldown, max 1 Rhino per target
+            local rhino1 = createVehicle(432, 100, 100, 13.5, 0, 0, 0)
+            local rhino2 = createVehicle(432, 104, 100, 13.5, 0, 0, 0)
+            local tankCop1 = createPed(287, 100, 100, 13.5)
+            local tankCop2 = createPed(287, 104, 100, 13.5)
+            warpPedIntoVehicle(tankCop1, rhino1, 0)
+            warpPedIntoVehicle(tankCop2, rhino2, 0)
+            syncerMap[rhino1] = true
+            syncerMap[rhino2] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = tankCop1,
+                vehicle = rhino1,
+                target = suspect,
+                targets = { suspect },
+                stars = 6,
+                mode = "chase",
+                waypoints = {},
+            })
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = tankCop2,
+                vehicle = rhino2,
+                target = suspect,
+                targets = { suspect },
+                stars = 6,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            mock.advanceTime(120)
+            local firedCount = (controls[tankCop1] and controls[tankCop1]["vehicle_fire"] and 1 or 0)
+                + (controls[tankCop2] and controls[tankCop2]["vehicle_fire"] and 1 or 0)
+            assert_eq(firedCount, 1, "at most 1 Rhino may fire at the same target on a single tick")
+
+            -- Next tick (within 5200ms cooldown): rising-edge pulse drops back to false
+            local firstShooter = (controls[tankCop1] and controls[tankCop1]["vehicle_fire"]) and tankCop1 or tankCop2
+            mock.advanceTime(120)
+            assert_false(controls[firstShooter]["vehicle_fire"] == true)
+
+            -- 4) onClientPedDamage on resourceRoot relays gtasa:police:reportPedAssault with 400ms throttle
+            mock.clearServerEvents()
+            triggerEvent("onClientPedDamage", copDriver, localPlayer, 24, 3, 25)
+            triggerEvent("onClientPedDamage", copDriver, localPlayer, 24, 3, 25) -- throttled (<400ms)
+            local assaultEvts = 0
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:police:reportPedAssault" and ev.args[1] == copDriver then
+                    assaultEvts = assaultEvts + 1
+                end
+            end
+            assert_eq(assaultEvts, 1)
+        end
+    )
 
     it("[B2/B6/M5] reports multi-target LOS, idles passively, and skips behind/close waypoints on refresh", function()
         local controls = {}
@@ -1897,4 +2288,76 @@ describe("gtasa_police :: client Syncer controller", function()
         triggerEvent("onClientVehicleDamage", copVeh, localPlayer, 31, 45)
         assert_eq(#mock.getServerEvents(), 2)
     end)
+
+    it("uses 1* melee against unarmed foot target, firearm against armed target, and enforces shooter cap", function()
+        local controls = {}
+        local syncerMap = {}
+
+        _G.localPlayer = mock.createPlayer("LocalSyncCap", "SERLC", { pos = { 100, 100, 13.5 } })
+        _G.isElementSyncer = function(el)
+            return syncerMap[el] == true
+        end
+        _G.setPedControlState = function(ped, ctrl, val)
+            controls[ped] = controls[ped] or {}
+            controls[ped][ctrl] = val
+        end
+        _G.isLineOfSightClear = function()
+            return true
+        end
+
+        addEvent("gtasa:police:reportLOS", true)
+        addEvent("gtasa:police:reportPublicShot", true)
+        addEvent("gtasa:police:reportVehicleDamage", true)
+        addEvent("gtasa:police:reportPedAssault", true)
+
+        GtasaPoliceData = nil
+        dofile(DATA_PATH)
+        dofile(CLIENT_PATH)
+
+        local suspect = mock.createPlayer("Suspect1Star", "SERS1", { pos = { 100, 112, 13.5 } })
+        local cop1 = createPed(280, 100, 100, 13.5)
+        local cop2 = createPed(280, 102, 100, 13.5)
+        local cop3 = createPed(280, 96, 98, 13.5)
+        for _, cop in ipairs({ cop1, cop2, cop3 }) do
+            giveWeapon(cop, 3, 1, false)
+            giveWeapon(cop, 22, 999, true)
+            syncerMap[cop] = true
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = nil,
+                target = suspect,
+                targets = { suspect },
+                stars = 1,
+                mode = "chase",
+                waypoints = {},
+            })
+        end
+
+        -- 1) Unarmed foot target at 1* (12m > MELEE_RANGE): cops chase on foot without aiming firearm
+        mock.advanceTime(960)
+        assert_false(controls[cop1]["aim_weapon"] == true)
+        assert_true(controls[cop1]["forwards"] == true)
+
+        -- 2) Target draws a firearm (Pistol 22, slot 2): 1* cops switch to firearm, capped at 2 simultaneous shooters!
+        giveWeapon(suspect, 22, 30, true)
+        mock.advanceTime(960)
+        local shootersCount = 0
+        local flankersCount = 0
+        for _, cop in ipairs({ cop1, cop2, cop3 }) do
+            if controls[cop]["aim_weapon"] == true and controls[cop]["fire"] == true then
+                shootersCount = shootersCount + 1
+            elseif controls[cop]["forwards"] == true and not controls[cop]["fire"] then
+                flankersCount = flankersCount + 1
+            end
+        end
+        assert_eq(shootersCount, 2, "at 1*, max 2 simultaneous shooters may fire at the target")
+        assert_eq(flankersCount, 1, "excess cop beyond shooter cap must flank/advance without firing")
+    end)
 end)
+
+if not _G.__RUN_TESTS_ACTIVE then
+    local summary = runner.getSummary()
+    if summary.failed > 0 then
+        os.exit(1)
+    end
+end
