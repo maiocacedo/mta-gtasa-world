@@ -1,6 +1,7 @@
 -- luacheck: globals root resourceRoot resource exports source sourceResource client eventName this
 -- luacheck: globals getRootElement getResourceRootElement getThisResource getResourceFromName
--- luacheck: globals createElement createPed createVehicle warpPedIntoVehicle destroyElement isElement
+-- luacheck: globals createElement createPed createVehicle warpPedIntoVehicle removePedFromVehicle
+-- luacheck: globals destroyElement isElement
 -- luacheck: globals getElementType getElementsByType getElementPosition setElementPosition getElementRotation
 -- luacheck: globals setElementRotation getElementHealth setElementHealth getElementModel
 -- luacheck: globals getElementVelocity setElementVelocity getElementInterior setElementInterior
@@ -1547,8 +1548,18 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         syncerMap[ped] = true
 
         local losBlocked = true
+        local losCalls = {}
         local wallElem = createElement("object")
-        mock.setProcessLineOfSightHandler(function()
+        local hitVeh = nil
+        mock.setProcessLineOfSightHandler(function(...)
+            losCalls[#losCalls + 1] = {
+                argc = select("#", ...),
+                arg14 = select(14, ...),
+                arg15 = select(15, ...),
+            }
+            if hitVeh ~= nil then
+                return true, 0, 14, 0, hitVeh
+            end
             if losBlocked then
                 return true, 0, 7, 0, wallElem
             end
@@ -1565,6 +1576,10 @@ describe("gtasa_peds :: client/c_peds_sync", function()
 
         -- 1) LOS blocked: advances toward target without aiming or firing
         mock.advanceTime(120)
+        assert_true(#losCalls >= 1)
+        assert_eq(losCalls[1].argc, 15, "processLineOfSight must receive 8 booleans + ignoredElement at slot 15")
+        assert_eq(type(losCalls[1].arg14), "boolean")
+        assert_eq(losCalls[1].arg15, ped)
         assert_false(controlHistory[ped].aim_weapon)
         assert_false(controlHistory[ped].fire)
         assert_true(controlHistory[ped].forwards)
@@ -1592,6 +1607,16 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         assert_false(controlHistory[ped].fire)
         mock.advanceTime(120) -- tick 6 ON
         assert_true(controlHistory[ped].fire)
+
+        -- 4) Target inside a vehicle -> LOS ray hitting target's occupied vehicle MUST still allow firing
+        local targetVeh = createVehicle(411, 0, 15, 0)
+        warpPedIntoVehicle(target, targetVeh, 0)
+        hitVeh = targetVeh
+        mock.advanceTime(120) -- tick 7 ON
+        assert_true(controlHistory[ped].aim_weapon, "armed ped must aim when LOS hits target's vehicle")
+        assert_true(controlHistory[ped].fire, "armed ped must fire at driver inside vehicle (runover retaliation)")
+        removePedFromVehicle(target)
+        hitVeh = nil
 
         -- Semi-auto pistol (weapon 22) alternates fire pulse ON/OFF after draw delay
         local pedPistol = createPed(103, 0, 0, 0)

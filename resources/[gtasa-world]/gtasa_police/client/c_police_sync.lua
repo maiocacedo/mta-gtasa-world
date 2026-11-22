@@ -166,6 +166,7 @@ local function castSinglePoliceObstacleRay(veh, ox, oy, oz, dirX, dirY, dirZ, st
         false,
         false,
         false,
+        false,
         veh
     )
     if not hit then
@@ -274,15 +275,12 @@ local function isTargetArmedWithFirearm(target)
 end
 
 local function evaluateBurstFire(st, inCombatSight, nowMs, canShootSlot)
-    if not inCombatSight then
+    if not inCombatSight or not canShootSlot then
         st.losAcquiredAtMs = nil
         return false
     end
     if st.losAcquiredAtMs == nil then
         st.losAcquiredAtMs = nowMs
-    end
-    if not canShootSlot then
-        return false
     end
     local elapsed = nowMs - st.losAcquiredAtMs
     local delayMs = GtasaPoliceData.FIRST_SHOT_DELAY_MS or 800
@@ -293,6 +291,22 @@ local function evaluateBurstFire(st, inCombatSight, nowMs, canShootSlot)
     local onMs = GtasaPoliceData.BURST_ON_MS or 480
     local cyclePos = (elapsed - delayMs) % cycleMs
     return cyclePos < onMs
+end
+
+local function resolveCanShootSlot(st, target, activeShootersByTarget)
+    if st.canShoot == false then
+        return false
+    end
+    if st.canShoot == true then
+        return true
+    end
+    local curShooters = activeShootersByTarget[target] or 0
+    local maxShooters = GtasaPoliceData.getMaxSimultaneousShooters(st.stars)
+    if curShooters >= maxShooters then
+        return false
+    end
+    activeShootersByTarget[target] = curShooters + 1
+    return true
 end
 
 local function updatePoliceDriveby(
@@ -334,12 +348,7 @@ local function updatePoliceDriveby(
         return
     end
 
-    local curShooters = activeShootersByTarget[target] or 0
-    local maxShooters = GtasaPoliceData.getMaxSimultaneousShooters(st.stars)
-    local canShootSlot = (curShooters < maxShooters)
-    if canShootSlot then
-        activeShootersByTarget[target] = curShooters + 1
-    end
+    local canShootSlot = resolveCanShootSlot(st, target, activeShootersByTarget)
 
     if type(setPedWeaponSlot) == "function" then
         setPedWeaponSlot(ped, slot)
@@ -749,10 +758,10 @@ local function updateFootPursuit(ped, st, target, px, py, tx, ty, tz, hasLOS, no
         return
     end
 
-    local curShooters = activeShootersByTarget[target] or 0
-    local maxShooters = GtasaPoliceData.getMaxSimultaneousShooters(stars)
-    if curShooters >= maxShooters then
+    local canShootSlot = resolveCanShootSlot(st, target, activeShootersByTarget)
+    if not canShootSlot then
         -- Excess cops beyond simultaneous shooter cap flank/advance toward target
+        st.losAcquiredAtMs = nil
         applyCopFootHeading(ped, st, dx, dy, true)
         setPedControlState(ped, "aim_weapon", false)
         setPedControlState(ped, "fire", false)
@@ -760,7 +769,6 @@ local function updateFootPursuit(ped, st, target, px, py, tx, ty, tz, hasLOS, no
         setPedControlState(ped, "sprint", dist > 8.0)
         return
     end
-    activeShootersByTarget[target] = curShooters + 1
 
     applyCopFootHeading(ped, st, dx, dy, false)
     if type(setPedAimTarget) == "function" then
@@ -956,6 +964,10 @@ local function handlePoliceSyncState(payload)
     end
 
     local prev = syncedCops[ped]
+    local canShoot = nil
+    if type(payload.canShoot) == "boolean" then
+        canShoot = payload.canShoot
+    end
     syncedCops[ped] = {
         ped = ped,
         vehicle = payload.vehicle,
@@ -963,6 +975,7 @@ local function handlePoliceSyncState(payload)
         targets = type(payload.targets) == "table" and payload.targets or {},
         stars = tonumber(payload.stars) or 1,
         mode = payload.mode or "chase",
+        canShoot = canShoot,
         waypoints = waypoints,
         waypointIndex = waypointIndex,
         meleePhase = false,

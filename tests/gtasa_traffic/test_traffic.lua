@@ -1390,6 +1390,51 @@ describe("gtasa_traffic :: server s_main", function()
         assert_eq(env.countVehSlots(), 0)
         assert_eq(env.countPedSlots(), 0)
     end)
+
+    it("R1: preserves traffic vehicle in promotedVehicles on despawnUnit when a player is passenger", function()
+        local nodesById = {
+            [910] = {
+                id = 910, type = "vehicle", x = 2495, y = -1588, z = 13.5,
+                lanes = 1, edgeLanes = 1, oneWay = false, speed = 1, flags = 0, neighbors = { 911 },
+            },
+            [911] = {
+                id = 911, type = "vehicle", x = 2495, y = -1540, z = 13.5,
+                lanes = 1, edgeLanes = 1, oneWay = false, speed = 1, flags = 0, neighbors = { 910 },
+            },
+        }
+        installCoreAndNavMocks({
+            traffic_density = 0.05,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[910] },
+        })
+        local p1 = mock.createPlayer("DriverFriend", "SER_DF", { pos = { 2495, -1688, 13.5 } })
+        local p2 = mock.createPlayer("Passenger", "SER_PAX", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+
+        mock.advanceTime(1000)
+        local veh = getElementsByType("vehicle")[1]
+        local ped = getElementsByType("ped")[1]
+        assert_not_nil(veh)
+        assert_not_nil(ped)
+
+        -- Player p2 enters passenger seat (seat 1): vehicle stays a traffic unit
+        warpPedIntoVehicle(p2, veh, 1)
+        triggerEvent("onVehicleEnter", veh, p2, 1)
+        assert_true(isTrafficVehicle(veh))
+
+        -- Pool eviction triggers despawnUnit: ped is destroyed, but vehicle MUST survive with p2 inside!
+        triggerEvent("gtasa:onPoolEvictRequest", root, "traffic", { veh })
+        assert_false(isElement(ped), "NPC driver ped must be despawned on pool eviction")
+        assert_true(isElement(veh), "vehicle with player passenger MUST NOT be destroyed on despawnUnit")
+        assert_false(isTrafficVehicle(veh), "preserved vehicle must be unlinked from active trafficVehicles")
+
+        -- Once p2 leaves and all players move > 190m away, promoted cleanup destroys the abandoned vehicle
+        removePedFromVehicle(p2)
+        setElementPosition(p1, 2495, -2000, 13.5)
+        setElementPosition(p2, 2495, -2000, 13.5)
+        mock.advanceTime(1000)
+        assert_false(isElement(veh), "abandoned preserved vehicle >190m away must be cleaned up")
+    end)
 end)
 
 -- ============================================================================

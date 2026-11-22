@@ -569,6 +569,7 @@ local function handleMarkerHit(hitElement, matchingDimension)
         setElementInterior(player, 0, dest.x, dest.y, dest.z)
         setElementDimension(player, 0)
         setElementRotation(player, 0, 0, dest.rot or 0)
+        triggerClientEvent(player, "gtasa:world:closeMenu", resourceRoot)
     elseif action.kind == "counter" then
         local storeId = playerCurrentStore[player] or action.def.id
         local st = robberyManager.getStoreState(storeId, now)
@@ -593,6 +594,22 @@ local function handleMarkerHit(hitElement, matchingDimension)
         )
     elseif action.kind == "safehouse_wardrobe" then
         triggerClientEvent(player, "gtasa:world:openMenu", resourceRoot, "safehouse", action.def.id)
+    end
+end
+
+local function handleMarkerLeave(leaveElement, matchingDimension)
+    if not matchingDimension or not isElement(leaveElement) then
+        return
+    end
+    if getElementType(leaveElement) ~= "player" then
+        return
+    end
+    local action = markerActions[source]
+    if not action then
+        return
+    end
+    if action.kind == "counter" or action.kind == "safehouse_wardrobe" or action.kind == "clothes" then
+        triggerClientEvent(leaveElement, "gtasa:world:closeMenu", resourceRoot)
     end
 end
 
@@ -1608,6 +1625,7 @@ addEventHandler("onResourceStart", resourceRoot, initWorld)
 addEventHandler("onResourceStop", resourceRoot, handleResourceStop)
 addEventHandler("onElementDestroy", root, handleAnyElementDestroy)
 addEventHandler("onMarkerHit", resourceRoot, handleMarkerHit)
+addEventHandler("onMarkerLeave", resourceRoot, handleMarkerLeave)
 addEventHandler("onPedDamage", resourceRoot, handlePedDamage)
 addEventHandler("onPedWasted", resourceRoot, handlePedWasted)
 addEventHandler("onElementStartSync", resourceRoot, handleElementStartSync)

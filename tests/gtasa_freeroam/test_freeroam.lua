@@ -9,9 +9,9 @@
 -- luacheck: globals isVehicleDamageProof getGravity getGameSpeed getWeather getTime isPedWearingJetpack
 -- luacheck: globals getVehicleColor setVehicleColor getVehicleHeadLightColor getVehicleUpgrades
 -- luacheck: globals getVehiclePaintjob getVehiclePlateText getVehicleOverrideLights getVehicleEngineState
--- luacheck: globals isVehicleLocked getPedOccupiedVehicle warpPedIntoVehicle createVehicle
--- luacheck: globals setElementInterior setPedWearingJetpack wasEventCancelled isPedDoingGangDriveby
--- luacheck: globals getPedWeaponSlot getPedCameraRotation setPedControlState killPed
+-- luacheck: globals isVehicleLocked getPedOccupiedVehicle warpPedIntoVehicle createVehicle destroyElement
+-- luacheck: globals removePedFromVehicle setElementInterior setPedWearingJetpack wasEventCancelled
+-- luacheck: globals isPedDoingGangDriveby getPedWeaponSlot getPedCameraRotation setPedControlState killPed
 -- luacheck: globals GtasaFreeroamData GtasaFreeroamLogic GtasaFreeroamClient exports os
 
 local runner = require("tests.harness.test_runner")
@@ -937,6 +937,105 @@ describe("gtasa_freeroam :: server s_main integration (MTA mock)", function()
         killPed(p1)
         assert_false(getElementData(p1, "gtasa:superman"), "onPlayerWasted must clear Superman state")
     end)
+
+    it("allows turning Superman OFF immediately without 250ms rate-limit while still limiting ON", function()
+        loadFreeroamServer()
+        local p1 = mock.createPlayer("FastClark", "SER_SUP_FAST", { pos = { 100, 100, 20 } })
+
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_true(getElementData(p1, "gtasa:superman"))
+
+        -- Immediate OFF (+50ms < 250ms) MUST NOT be dropped by rate-limit
+        mock.advanceTime(50)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, false)
+        assert_false(
+            getElementData(p1, "gtasa:superman"),
+            "Turning Superman OFF within 50ms must never be blocked by 250ms cooldown"
+        )
+
+        -- Turning ON again immediately (+50ms < 250ms from first ON) MUST still be rate-limited
+        mock.advanceTime(50)
+        mock.triggerServerEvent(p1, "gtasa:fr:setSuperman", resourceRoot, true)
+        assert_false(
+            getElementData(p1, "gtasa:superman"),
+            "Turning Superman ON within 250ms must still respect rate-limit"
+        )
+    end)
+
+    it("protects vehicles occupied by a coop friend during FIFO eviction, destroy_mine, and onPlayerQuit", function()
+        loadFreeroamServer()
+        local pA = mock.createPlayer("OwnerA", "SER_OA", { pos = { 100, 100, 15 } })
+        local pB = mock.createPlayer("FriendB", "SER_FB", { pos = { 105, 100, 15 } })
+
+        -- 1) FIFO eviction (4th spawn): FriendB sits inside v1 -> v1 must survive as orphan
+        mock.triggerServerEvent(pA, "gtasa:fr:spawnVehicle", resourceRoot, 411)
+        local v1 = getPedOccupiedVehicle(pA)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(pA, "gtasa:fr:spawnVehicle", resourceRoot, 522)
+        local v2 = getPedOccupiedVehicle(pA)
+        warpPedIntoVehicle(pB, v1, 0)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(pA, "gtasa:fr:spawnVehicle", resourceRoot, 487)
+        local v3 = getPedOccupiedVehicle(pA)
+        mock.advanceTime(300)
+        mock.triggerServerEvent(pA, "gtasa:fr:spawnVehicle", resourceRoot, 415)
+        local v4 = getPedOccupiedVehicle(pA)
+
+        assert_true(isElement(v1), "FIFO eviction must NOT destroy vehicle occupied by coop friend B")
+        assert_eq(getPedOccupiedVehicle(pB), v1)
+        assert_true(isElement(v2))
+        assert_true(isElement(v3))
+        assert_true(isElement(v4))
+
+        -- 2) destroy_mine: FriendB moves into v2; OwnerA sits alone in v4 -> v2 survives,
+        -- v3 & v4 destroyed, and OwnerA is removed via removePedFromVehicle before destroyElement(v4)
+        warpPedIntoVehicle(pB, v2, 1)
+        local callOrder = {}
+        local origRemove = _G.removePedFromVehicle
+        local origDestroy = _G.destroyElement
+        _G.removePedFromVehicle = function(ped)
+            if ped == pA then
+                table.insert(callOrder, "remove")
+            end
+            return origRemove(ped)
+        end
+        _G.destroyElement = function(el)
+            if el == v4 then
+                table.insert(callOrder, "destroy_v4")
+            end
+            return origDestroy(el)
+        end
+
+        mock.advanceTime(300)
+        mock.triggerServerEvent(pA, "gtasa:fr:vehicleAction", resourceRoot, "destroy_mine")
+        _G.removePedFromVehicle = origRemove
+        _G.destroyElement = origDestroy
+
+        assert_true(isElement(v2), "destroy_mine must NOT destroy vehicle with coop friend B inside")
+        assert_eq(getPedOccupiedVehicle(pB), v2)
+        assert_false(isElement(v3), "Empty vehicle v3 must be destroyed by destroy_mine")
+        assert_false(isElement(v4), "Vehicle v4 with only owner A inside must be destroyed by destroy_mine")
+        assert_eq(callOrder[1], "remove", "Owner must be removed via removePedFromVehicle before destroyElement")
+        assert_eq(callOrder[2], "destroy_v4")
+
+        -- 3) onPlayerQuit: OwnerA spawns v5, FriendB sits as passenger -> v5 must survive OwnerA quitting
+        mock.advanceTime(300)
+        mock.triggerServerEvent(pA, "gtasa:fr:spawnVehicle", resourceRoot, 560)
+        local v5 = getPedOccupiedVehicle(pA)
+        warpPedIntoVehicle(pB, v5, 1)
+        triggerEvent("onPlayerQuit", pA, "Quit")
+        destroyElement(pA)
+        assert_true(isElement(v5), "onPlayerQuit must NOT destroy vehicle with coop friend B inside")
+        assert_eq(getPedOccupiedVehicle(pB), v5)
+
+        -- 4) Orphaned vehicle cleanup: once empty and no players within 190m, periodic sweep cleans it
+        removePedFromVehicle(pB)
+        setElementPosition(pB, 2000, 2000, 15)
+        mock.advanceTime(20000)
+        assert_false(isElement(v1), "Empty orphaned vehicle far from all players must be cleaned up")
+        assert_false(isElement(v2), "Empty orphaned vehicle far from all players must be cleaned up")
+        assert_false(isElement(v5), "Empty orphaned vehicle far from all players must be cleaned up")
+    end)
 end)
 
 describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
@@ -1470,6 +1569,144 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         env.keyStates["joy5"] = false
         env.boundKeys["joy5:up"]()
         assert_true(isPedDoingGangDriveby(_G.localPlayer))
+    end)
+
+    it("debounces map confirm on open, locks foot/steer controls, and syncs local-only uiOverlayOpen", function()
+        local env = installClientMocks()
+        local elemDataCalls = {}
+        local origSetElemData = _G.setElementData
+        _G.setElementData = function(elem, key, val, sync)
+            table.insert(elemDataCalls, { elem = elem, key = key, val = val, sync = sync })
+            return origSetElemData(elem, key, val, sync)
+        end
+
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        -- Set an active GPS waypoint far from player before opening map from F2 trainer
+        GtasaFreeroamClient.setWaypoint(1500, -1200, "Aeroporto LS")
+        local wpBefore = GtasaFreeroamClient.getWaypoint()
+        assert_not_nil(wpBefore)
+        assert_near(wpBefore.x, 1500, 1e-3)
+
+        -- Open F2 trainer on foot -> foot movement locked + local-only gtasa:uiOverlayOpen == true
+        env.boundKeys["F2:down"]()
+        assert_true(GtasaFreeroamClient.isPadMenuOpen())
+        assert_false(env.controlToggles["forwards"], "F2 on foot must lock forwards")
+        assert_false(env.controlToggles["backwards"], "F2 on foot must lock backwards")
+        assert_false(env.controlToggles["left"], "F2 on foot must lock left")
+        assert_false(env.controlToggles["right"], "F2 on foot must lock right")
+        assert_true(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+
+        -- Navigate to Tab 5 (Teleporte, index 1 = "[MAPA] Abrir Mapa Interativo") and confirm via Enter
+        for _ = 1, 4 do
+            env.boundKeys["arrow_r:down"]()
+        end
+        env.boundKeys["enter:down"]()
+
+        -- Map is now open, F2 is closed, and SAME-KEYSTROKE Enter MUST NOT overwrite/erase GPS!
+        assert_true(GtasaFreeroamClient.isMapOpen())
+        assert_false(GtasaFreeroamClient.isPadMenuOpen())
+        local wpAfterOpen = GtasaFreeroamClient.getWaypoint()
+        assert_not_nil(wpAfterOpen, "Same-keystroke Enter opening map must NOT erase active GPS")
+        assert_near(wpAfterOpen.x, 1500, 1e-3, "Same-keystroke Enter must NOT overwrite GPS coordinates")
+        assert_eq(wpAfterOpen.label, "Aeroporto LS")
+
+        -- Pressing joy1 within < 180ms of map opening must also be ignored
+        mock.advanceTime(80)
+        env.boundKeys["joy1:down"]()
+        assert_near(GtasaFreeroamClient.getWaypoint().x, 1500, 1e-3)
+
+        -- On foot with map open -> forwards/backwards/left/right must be locked
+        assert_false(env.controlToggles["forwards"], "Map on foot must lock forwards")
+        assert_false(env.controlToggles["backwards"], "Map on foot must lock backwards")
+        assert_false(env.controlToggles["left"], "Map on foot must lock left")
+        assert_false(env.controlToggles["right"], "Map on foot must lock right")
+
+        -- After >= 180ms debounce, pressing Enter marks waypoint at crosshair
+        mock.advanceTime(120)
+        env.boundKeys["enter:down"]()
+        assert_near(GtasaFreeroamClient.getWaypoint().x, 2495, 2.0)
+
+        -- Entering vehicle with map open dynamically unlocks foot controls; delete must NOT clear GPS in car
+        local car = createVehicle(411, 2495, -1686, 13.8)
+        warpPedIntoVehicle(_G.localPlayer, car, 0)
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+        assert_true(env.controlToggles["forwards"], "Entering vehicle with map open must unlock forwards")
+        assert_true(env.controlToggles["left"], "Entering vehicle with map open must unlock left")
+
+        GtasaFreeroamClient.setWaypoint(-1000, 800, "San Fierro")
+        env.boundKeys["delete:down"]()
+        assert_not_nil(GtasaFreeroamClient.getWaypoint(), "delete key must not clear GPS while in vehicle")
+        env.boundKeys["joy3:down"]()
+        assert_nil(GtasaFreeroamClient.getWaypoint(), "joy3 (X) must clear GPS in vehicle")
+
+        -- Close map -> gtasa:uiOverlayOpen becomes false (sync == false)
+        GtasaFreeroamClient.toggleMap(false)
+        assert_false(GtasaFreeroamClient.isMapOpen())
+        assert_false(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+
+        -- F2 inside vehicle must lock vehicle steering controls and restore them on close
+        env.boundKeys["F2:down"]()
+        assert_true(GtasaFreeroamClient.isPadMenuOpen())
+        assert_false(env.controlToggles["vehicle_left"], "F2 in vehicle must lock vehicle_left")
+        assert_false(env.controlToggles["vehicle_right"], "F2 in vehicle must lock vehicle_right")
+        assert_false(env.controlToggles["steer_forward"], "F2 in vehicle must lock steer_forward")
+        assert_false(env.controlToggles["steer_back"], "F2 in vehicle must lock steer_back")
+        env.boundKeys["F2:down"]()
+        assert_true(env.controlToggles["vehicle_left"])
+        assert_true(env.controlToggles["vehicle_right"])
+        assert_true(env.controlToggles["steer_forward"])
+        assert_true(env.controlToggles["steer_back"])
+
+        -- Verify every gtasa:uiOverlayOpen setElementData call passed sync == false (client-local only)
+        local overlayWrites = 0
+        for i = 1, #elemDataCalls do
+            if elemDataCalls[i].key == "gtasa:uiOverlayOpen" then
+                overlayWrites = overlayWrites + 1
+                assert_eq(elemDataCalls[i].elem, _G.localPlayer)
+                assert_false(elemDataCalls[i].sync, "gtasa:uiOverlayOpen MUST be client-local (sync = false)")
+            end
+        end
+        assert_true(overlayWrites >= 2, "Expected gtasa:uiOverlayOpen transitions to be recorded")
+
+        -- Resource stop clears gtasa:uiOverlayOpen to false
+        env.boundKeys["F1:down"]()
+        assert_true(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+        triggerEvent("onClientResourceStop", resourceRoot)
+        assert_false(getElementData(_G.localPlayer, "gtasa:uiOverlayOpen"))
+        _G.setElementData = origSetElemData
+    end)
+
+    it("cleans up drive-by via 250ms watchdog when vehicle is destroyed with player inside", function()
+        local env = installClientMocks()
+        triggerEvent("onClientResourceStart", resourceRoot)
+
+        local car = createVehicle(411, 0, 0, 10)
+        warpPedIntoVehicle(_G.localPlayer, car, 0)
+        _G.giveWeapon(_G.localPlayer, 28, 200, false)
+        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+
+        env.boundKeys["x:down"]()
+        assert_true(GtasaFreeroamClient.isDrivebyActive())
+        assert_true(isPedDoingGangDriveby(_G.localPlayer))
+        assert_eq(GtasaFreeroamClient.getCameraOwner(), "driveby")
+        assert_false(env.controlToggles["radio_next"])
+        assert_false(env.controlToggles["vehicle_look_left"])
+
+        -- Destroy vehicle directly WITHOUT firing onClientPlayerVehicleExit / onClientVehicleStartExit
+        destroyElement(car)
+        assert_false(getPedOccupiedVehicle(_G.localPlayer))
+
+        -- Watchdog fires at 250ms and releases drivebyActive, locks, and camera owner
+        mock.advanceTime(250)
+        assert_false(GtasaFreeroamClient.isDrivebyActive(), "Watchdog must disable drivebyActive when vehicle vanishes")
+        assert_false(isPedDoingGangDriveby(_G.localPlayer))
+        assert_nil(GtasaFreeroamClient.getCameraOwner(), "Watchdog must release driveby camera owner")
+        assert_true(env.controlToggles["radio_next"], "Watchdog must release radio_next lock")
+        assert_true(env.controlToggles["radio_previous"], "Watchdog must release radio_previous lock")
+        assert_true(env.controlToggles["vehicle_look_left"], "Watchdog must release vehicle_look_left lock")
+        assert_true(env.controlToggles["vehicle_look_right"], "Watchdog must release vehicle_look_right lock")
+        assert_true(env.controlToggles["vehicle_secondary_fire"], "Watchdog must release vehicle_secondary_fire lock")
     end)
 end)
 

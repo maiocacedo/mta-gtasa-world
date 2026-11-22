@@ -1873,6 +1873,148 @@ describe("gtasa_police :: server adapter integration", function()
         end
         assert_true(sawRelease)
     end)
+
+    it("enforces global server-side shooter cap across multiple coop syncers and resends on change", function()
+        installMocks()
+        loadServerMain()
+
+        local target = mock.createPlayer("WantedCoop", "SERGS1", { pos = { 2495, -1688, 13.5 } })
+        local syncerB = mock.createPlayer("CoopSyncer", "SERGS2", { pos = { 2510, -1688, 13.5 } })
+
+        -- 2* spawns 3 cruisers x 2 cops = 6 police peds (global shooter cap = 3)
+        setWantedLevel(target, 2, "test")
+        mock.clearClientEvents()
+        mock.advanceTime(500)
+
+        local units, pedCount, vehCount = getActivePoliceCount()
+        assert_eq(units, 3)
+        assert_eq(vehCount, 3)
+        assert_eq(pedCount, 6)
+
+        -- Collect initial canShoot state per ped from gtasa:policeSyncState
+        local latestCanShoot = {}
+        local evts = mock.getClientEvents()
+        for i = 1, #evts do
+            if evts[i].name == "gtasa:policeSyncState" then
+                local pl = evts[i].args[1]
+                if pl and pl.ped then
+                    assert_eq(type(pl.canShoot), "boolean")
+                    latestCanShoot[pl.ped] = pl.canShoot
+                end
+            end
+        end
+
+        local initialTrue, initialFalse = 0, 0
+        for _, v in pairs(latestCanShoot) do
+            if v == true then
+                initialTrue = initialTrue + 1
+            else
+                initialFalse = initialFalse + 1
+            end
+        end
+        assert_eq(initialTrue, 3, "2* cap must allow exactly 3 simultaneous shooters globally on spawn")
+        assert_eq(initialFalse, 3, "remaining 3 cops at 2* must receive canShoot = false")
+
+        -- Split the 3 cruisers (6 cops) across 2 different syncers (target and syncerB)
+        local polVehs = {}
+        for _, v in ipairs(getElementsByType("vehicle")) do
+            if isPoliceVehicle(v) then
+                polVehs[#polVehs + 1] = v
+            end
+        end
+        assert_eq(#polVehs, 3)
+
+        local veh1, veh2, veh3 = polVehs[1], polVehs[2], polVehs[3]
+        -- Put veh3 FAR (110m), veh2 MID (60m), veh1 CLOSE (15m -> will dismount on foot!)
+        setElementPosition(veh1, 2510, -1688, 13.5)
+        setElementVelocity(veh1, 0, 0, 0)
+        setElementPosition(veh2, 2555, -1688, 13.5)
+        setElementVelocity(veh2, 0, 0, 0)
+        setElementPosition(veh3, 2605, -1688, 13.5)
+        setElementVelocity(veh3, 0, 0, 0)
+
+        local v1c0, v1c1 = getVehicleOccupant(veh1, 0), getVehicleOccupant(veh1, 1)
+        local v2c0, v2c1 = getVehicleOccupant(veh2, 0), getVehicleOccupant(veh2, 1)
+        local v3c0, v3c1 = getVehicleOccupant(veh3, 0), getVehicleOccupant(veh3, 1)
+
+        -- Assign syncers: veh1 + veh2 driver synced by target; veh2 passenger + veh3 synced by syncerB
+        mock.setElementSyncer(veh1, target)
+        mock.setElementSyncer(v1c0, target)
+        mock.setElementSyncer(v1c1, target)
+        mock.setElementSyncer(veh2, target)
+        mock.setElementSyncer(v2c0, target)
+        mock.setElementSyncer(v2c1, syncerB)
+        mock.setElementSyncer(veh3, syncerB)
+        mock.setElementSyncer(v3c0, syncerB)
+        mock.setElementSyncer(v3c1, syncerB)
+
+        mock.clearClientEvents()
+        mock.advanceTime(500)
+
+        local updatedEvts = mock.getClientEvents()
+        local sentToTarget, sentToSyncerB = false, false
+        for i = 1, #updatedEvts do
+            if updatedEvts[i].name == "gtasa:policeSyncState" then
+                if updatedEvts[i].target == target then
+                    sentToTarget = true
+                elseif updatedEvts[i].target == syncerB then
+                    sentToSyncerB = true
+                end
+                local pl = updatedEvts[i].args[1]
+                if pl and pl.ped then
+                    assert_eq(type(pl.canShoot), "boolean")
+                    latestCanShoot[pl.ped] = pl.canShoot
+                end
+            end
+        end
+
+        local finalTrue, finalFalse = 0, 0
+        for _, cop in ipairs({ v1c0, v1c1, v2c0, v2c1, v3c0, v3c1 }) do
+            if latestCanShoot[cop] == true then
+                finalTrue = finalTrue + 1
+            else
+                finalFalse = finalFalse + 1
+            end
+        end
+        assert_eq(finalTrue, 3, "across 2 syncers, global cap must remain strictly 3 shooters at 2*")
+        assert_eq(finalFalse, 3, "across 2 syncers, remaining 3 cops must have canShoot = false")
+        -- Dismounted foot cops (veh1) must be prioritized as shooters, while farthest veh3 cops must not shoot
+        assert_true(latestCanShoot[v1c0], "dismounted foot cop 0 near target must have canShoot = true")
+        assert_true(latestCanShoot[v1c1], "dismounted foot cop 1 near target must have canShoot = true")
+        assert_false(latestCanShoot[v3c0], "farthest cruiser driver must have canShoot = false")
+        assert_false(latestCanShoot[v3c1], "farthest cruiser passenger must have canShoot = false")
+        assert_true(sentToTarget or sentToSyncerB)
+
+        -- Move veh3 closer than veh2 (30m vs 60m) -> server must detect canShoot change and resend sync state!
+        setElementPosition(veh3, 2525, -1688, 13.5)
+        mock.clearClientEvents()
+        mock.advanceTime(500)
+
+        local swapEvts = mock.getClientEvents()
+        local sawSyncerBUpdate = false
+        for i = 1, #swapEvts do
+            if swapEvts[i].name == "gtasa:policeSyncState" then
+                local pl = swapEvts[i].args[1]
+                if swapEvts[i].target == syncerB then
+                    sawSyncerBUpdate = true
+                end
+                if pl and pl.ped then
+                    latestCanShoot[pl.ped] = pl.canShoot
+                end
+            end
+        end
+        assert_true(sawSyncerBUpdate, "server must resend gtasa:policeSyncState to syncerB when canShoot changes")
+
+        local swapTrue = 0
+        for _, cop in ipairs({ v1c0, v1c1, v2c0, v2c1, v3c0, v3c1 }) do
+            if latestCanShoot[cop] == true then
+                swapTrue = swapTrue + 1
+            end
+        end
+        assert_eq(swapTrue, 3, "total shooters after priority swap must stay capped at 3")
+        assert_true(latestCanShoot[v3c1] or latestCanShoot[v3c0], "closer veh3 cop must take the 3rd shooter slot")
+        assert_false(latestCanShoot[v2c0] and latestCanShoot[v2c1], "farther veh2 must lose shooter slot")
+    end)
 end)
 
 -- ============================================================================
@@ -2353,6 +2495,177 @@ describe("gtasa_police :: client Syncer controller", function()
         assert_eq(shootersCount, 2, "at 1*, max 2 simultaneous shooters may fire at the target")
         assert_eq(flankersCount, 1, "excess cop beyond shooter cap must flank/advance without firing")
     end)
+
+    it("passes 8 booleans and veh as 15th argument to processLineOfSight in castSinglePoliceObstacleRay", function()
+        local syncerMap = {}
+        local rayCalls = {}
+
+        _G.localPlayer = mock.createPlayer("LocalRay", "SERRAY", { pos = { 100, 100, 13.5 } })
+        _G.isElementSyncer = function(el)
+            return syncerMap[el] == true
+        end
+        _G.setPedControlState = function()
+            return true
+        end
+        _G.setPedAnalogControlState = function()
+            return true
+        end
+        _G.isLineOfSightClear = function()
+            return true
+        end
+
+        mock.setProcessLineOfSightHandler(function(...)
+            local argc = select("#", ...)
+            local args = {}
+            for i = 1, argc do
+                args[i] = select(i, ...)
+            end
+            rayCalls[#rayCalls + 1] = { argc = argc, args = args }
+            return false
+        end)
+
+        addEvent("gtasa:police:reportLOS", true)
+        addEvent("gtasa:police:reportPublicShot", true)
+        addEvent("gtasa:police:reportVehicleDamage", true)
+        addEvent("gtasa:police:reportPedAssault", true)
+
+        GtasaPoliceData = nil
+        dofile(DATA_PATH)
+        dofile(CLIENT_PATH)
+
+        local suspect = mock.createPlayer("RayTarget", "SERRT", { pos = { 100, 160, 13.5 } })
+        local patrolVeh = createVehicle(596, 100, 100, 13.5)
+        local copDriver = createPed(280, 100, 100, 13.5)
+        warpPedIntoVehicle(copDriver, patrolVeh, 0)
+        syncerMap[patrolVeh] = true
+
+        triggerEvent("gtasa:policeSyncState", resourceRoot, {
+            ped = copDriver,
+            vehicle = patrolVeh,
+            target = suspect,
+            targets = { suspect },
+            stars = 2,
+            mode = "chase",
+            canShoot = true,
+            waypoints = {},
+        })
+
+        mock.advanceTime(120)
+        mock.setProcessLineOfSightHandler(nil)
+
+        assert_eq(#rayCalls, 3, "3-ray obstacle detection must issue 3 processLineOfSight calls")
+        for r = 1, #rayCalls do
+            local call = rayCalls[r]
+            assert_eq(call.argc, 15, "processLineOfSight must receive 6 coords + 8 booleans + ignoredElement = 15 args")
+            for i = 1, 6 do
+                assert_eq(type(call.args[i]), "number")
+            end
+            for i = 7, 14 do
+                assert_eq(type(call.args[i]), "boolean", "argument " .. tostring(i) .. " must be boolean")
+            end
+            assert_false(call.args[14], "argument 14 (shootThroughStuff) must be false")
+            assert_eq(call.args[15], patrolVeh, "argument 15 (ignoredElement) must be the police vehicle")
+        end
+    end)
+
+    it("enforces server-authoritative state.canShoot == false on foot and drive-by while preserving 800ms delay",
+        function()
+            local controls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalAuthShoot", "SERAS", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el)
+                return syncerMap[el] == true
+            end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+            end
+            _G.setPedAnalogControlState = function()
+                return true
+            end
+            _G.setPedAimTarget = function()
+                return true
+            end
+            _G.isLineOfSightClear = function()
+                return true
+            end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportPublicShot", true)
+            addEvent("gtasa:police:reportVehicleDamage", true)
+            addEvent("gtasa:police:reportPedAssault", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) Foot combat: copDenied (canShoot=false) must NOT fire; copAllowed (canShoot=true) fires after 800ms
+            local suspect = mock.createPlayer("AuthTarget", "SERAT", { pos = { 100, 112, 13.5 } })
+            local copDenied = createPed(280, 100, 100, 13.5)
+            local copAllowed = createPed(280, 102, 100, 13.5)
+            giveWeapon(copDenied, 25, 999, true)
+            giveWeapon(copAllowed, 25, 999, true)
+            syncerMap[copDenied] = true
+            syncerMap[copAllowed] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copDenied,
+                vehicle = nil,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                canShoot = false,
+                waypoints = {},
+            })
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copAllowed,
+                vehicle = nil,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                canShoot = true,
+                waypoints = {},
+            })
+
+            -- Before 800ms firstShotDelay: neither fires
+            mock.advanceTime(360)
+            assert_false(controls[copDenied]["fire"] == true)
+            assert_false(controls[copAllowed]["fire"] == true)
+
+            -- After 800ms: copAllowed fires, copDenied STILL must NOT fire (canShoot == false)
+            mock.advanceTime(600)
+            assert_true(controls[copAllowed]["fire"] == true)
+            assert_false(controls[copDenied]["fire"] == true)
+
+            -- 2) 3*+ Drive-by: passenger with canShoot == false must NOT pull vehicle_fire
+            local suspectCar = createVehicle(411, 100, 125, 13.5)
+            setElementVelocity(suspectCar, 0, 0.2, 0)
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local patrolVeh = createVehicle(596, 100, 100, 13.5)
+            local passDenied = createPed(280, 100, 100, 13.5)
+            giveWeapon(passDenied, 29, 999, true)
+            warpPedIntoVehicle(passDenied, patrolVeh, 1)
+            syncerMap[patrolVeh] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = passDenied,
+                vehicle = patrolVeh,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                canShoot = false,
+                waypoints = {},
+            })
+
+            mock.advanceTime(1080)
+            assert_false(controls[passDenied]["vehicle_fire"] == true, "drive-by must not fire when canShoot == false")
+        end
+    )
 end)
 
 if not _G.__RUN_TESTS_ACTIVE then

@@ -161,6 +161,22 @@ local function sendSyncState(unit, fallbackPlayer)
     return true
 end
 
+local function hasPlayerOccupant(veh)
+    if not isElement(veh) or type(getVehicleOccupants) ~= "function" then
+        return false
+    end
+    local occupants = getVehicleOccupants(veh)
+    if type(occupants) ~= "table" then
+        return false
+    end
+    for _, occ in pairs(occupants) do
+        if isElement(occ) and getElementType(occ) == "player" then
+            return true
+        end
+    end
+    return false
+end
+
 local function despawnUnit(unit)
     if not unit or unit.despawning then
         return false
@@ -196,7 +212,11 @@ local function despawnUnit(unit)
         destroyElement(ped)
     end
     if isElement(veh) then
-        destroyElement(veh)
+        if hasPlayerOccupant(veh) then
+            promotedVehicles[veh] = true
+        else
+            destroyElement(veh)
+        end
     end
 
     return true
@@ -932,22 +952,6 @@ end
 
 local function validateRemoteClient(player)
     return isElement(player) and getElementType(player) == "player"
-end
-
-local function hasPlayerOccupant(veh)
-    if not isElement(veh) or type(getVehicleOccupants) ~= "function" then
-        return false
-    end
-    local occupants = getVehicleOccupants(veh)
-    if type(occupants) ~= "table" then
-        return false
-    end
-    for _, occ in pairs(occupants) do
-        if isElement(occ) and getElementType(occ) == "player" then
-            return true
-        end
-    end
-    return false
 end
 
 local function handleRequestWaypoints(ped)

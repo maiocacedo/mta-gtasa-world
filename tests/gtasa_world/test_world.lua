@@ -1618,12 +1618,78 @@ describe("gtasa_world :: s_main integration (MTA mock)", function()
         assert_eq(byCat.police_station, 5)
         assert_eq(byCat.stunt, 3)
     end)
+
+    it("[R1] emits gtasa:world:closeMenu on counter/wardrobe marker leave and interior exit", function()
+        loadWorldMain()
+        local ammu = GtasaWorldData.INTERIORS_BY_ID.ammu_ls
+        local binco = GtasaWorldData.INTERIORS_BY_ID.binco_ls
+        local sh = GtasaWorldData.INTERIORS_BY_ID.safehouse_ls
+
+        local ammuEnter = findMarkerNear(ammu.enter.x, ammu.enter.y, ammu.enter.z - 1, 0, 2.5)
+        local ammuExit = findMarkerNear(ammu.exit.x, ammu.exit.y, ammu.exit.z - 1, ammu.interior, 2.5)
+        local ammuCounter = findMarkerNear(ammu.counter.x, ammu.counter.y, ammu.counter.z - 1, ammu.interior, 2.5)
+        local bincoCounter = findMarkerNear(binco.counter.x, binco.counter.y, binco.counter.z - 1, binco.interior, 2.5)
+        local shWardrobe = findMarkerNear(sh.wardrobe.x, sh.wardrobe.y, sh.wardrobe.z - 1, sh.interior, 2.5)
+        assert_not_nil(ammuEnter)
+        assert_not_nil(ammuExit)
+        assert_not_nil(ammuCounter)
+        assert_not_nil(bincoCounter)
+        assert_not_nil(shWardrobe)
+
+        local function hasCloseMenuFor(player)
+            local evts = mock.getClientEvents()
+            for i = 1, #evts do
+                if evts[i].name == "gtasa:world:closeMenu" and evts[i].target == player then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local p1 = mock.createPlayer("ShopperR1", "SER_R1", {
+            pos = { ammu.counter.x, ammu.counter.y, ammu.counter.z },
+            interior = ammu.interior,
+            dimension = 0,
+        })
+
+        -- Leaving Ammu-Nation counter marker emits closeMenu
+        mock.clearClientEvents()
+        triggerEvent("onMarkerLeave", ammuCounter, p1, true)
+        assert_true(hasCloseMenuFor(p1), "Leaving counter marker must emit gtasa:world:closeMenu")
+
+        -- Mismatched dimension leave must NOT emit closeMenu
+        mock.clearClientEvents()
+        triggerEvent("onMarkerLeave", ammuCounter, p1, false)
+        assert_false(hasCloseMenuFor(p1), "Mismatched dimension marker leave must not emit closeMenu")
+
+        -- Leaving clothes store counter marker emits closeMenu
+        mock.clearClientEvents()
+        triggerEvent("onMarkerLeave", bincoCounter, p1, true)
+        assert_true(hasCloseMenuFor(p1), "Leaving clothes counter marker must emit gtasa:world:closeMenu")
+
+        -- Leaving safehouse wardrobe marker emits closeMenu
+        mock.clearClientEvents()
+        triggerEvent("onMarkerLeave", shWardrobe, p1, true)
+        assert_true(hasCloseMenuFor(p1), "Leaving safehouse wardrobe marker must emit gtasa:world:closeMenu")
+
+        -- Exiting interior via exit marker emits closeMenu
+        setElementInterior(p1, 0, ammu.enter.x, ammu.enter.y, ammu.enter.z)
+        triggerEvent("onMarkerHit", ammuEnter, p1, true)
+        assert_eq(getElementInterior(p1), ammu.interior)
+        mock.advanceTime(1600)
+        mock.clearClientEvents()
+        triggerEvent("onMarkerHit", ammuExit, p1, true)
+        assert_eq(getElementInterior(p1), 0)
+        assert_true(hasCloseMenuFor(p1), "Exiting interior must emit gtasa:world:closeMenu")
+    end)
 end)
 
 describe("gtasa_world :: c_world_ui (MTA mock)", function()
     local drawnTexts
     local lodCalls
     local createdSounds
+    local boundKeys
+    local controlStates
 
     beforeEach(function()
         mock.reset()
@@ -1631,6 +1697,8 @@ describe("gtasa_world :: c_world_ui (MTA mock)", function()
         drawnTexts = {}
         lodCalls = {}
         createdSounds = {}
+        boundKeys = {}
+        controlStates = {}
 
         local lp = mock.createPlayer("LocalUI", "SER_LUI", {
             pos = { 376.5, -67.4, 1001.5 },
@@ -1638,9 +1706,20 @@ describe("gtasa_world :: c_world_ui (MTA mock)", function()
             dimension = 0,
         })
         _G.localPlayer = lp
-        _G.bindKey = function()
+        _G.bindKey = function(key, _state, fn)
+            boundKeys[key] = fn
             return true
         end
+        _G.toggleControl = function(ctrl, enabled)
+            controlStates[ctrl] = (enabled == true)
+            return true
+        end
+        addEvent("gtasa:world:buyAmmu", true)
+        addEvent("gtasa:world:buyFood", true)
+        addEvent("gtasa:world:buyClothes", true)
+        addEvent("gtasa:world:setSkin", true)
+        addEvent("gtasa:world:claimRegister", true)
+        addEvent("gtasa:world:clientReady", true)
         _G.guiGetScreenSize = function()
             return 1280, 720
         end
@@ -1742,5 +1821,121 @@ describe("gtasa_world :: c_world_ui (MTA mock)", function()
         _G.getScreenFromWorldPosition = nil
         triggerEvent("gtasa:world:clerkScream", resourceRoot, femClerk, "burgershot_ls", 10, 0, 205, "surrender")
         triggerEvent("onClientRender", root)
+    end)
+
+    it("[R1] auto-closes menu on closeMenu/interior/dist/death/veh, locks enter_exit, ignores overlay", function()
+        loadWorldPureModules()
+        dofile(WORLD_DIR .. "client/c_world_ui.lua")
+
+        local function isMenuVisible()
+            drawnTexts = {}
+            triggerEvent("onClientRender", root)
+            for i = 1, #drawnTexts do
+                if drawnTexts[i] == "AMMU-NATION"
+                    or drawnTexts[i] == "FAST-FOOD"
+                    or drawnTexts[i] == "SAFEHOUSE - SKINS"
+                then
+                    return true
+                end
+            end
+            return false
+        end
+
+        -- 1) openMenu locks enter_exit; gtasa:world:closeMenu closes menu & restores enter_exit
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "restaurant", "burgershot_ls")
+        assert_true(isMenuVisible(), "Menu must render after openMenu")
+        assert_false(controlStates["enter_exit"], "openMenu must lock enter_exit control")
+
+        triggerEvent("gtasa:world:closeMenu", resourceRoot)
+        assert_false(isMenuVisible(), "gtasa:world:closeMenu must close menu")
+        assert_true(controlStates["enter_exit"], "closeMenu must restore enter_exit control")
+
+        -- 2) Interior change auto-closes menu on render & restores enter_exit
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        assert_false(controlStates["enter_exit"])
+
+        setElementInterior(localPlayer, 0)
+        assert_false(isMenuVisible(), "Changing interior must auto-close menu")
+        assert_true(controlStates["enter_exit"], "Changing interior must restore enter_exit")
+
+        -- 3) Distance > 6.0m auto-closes menu on input and on render
+        setElementInterior(localPlayer, 10, 376.5, -67.4, 1001.5)
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        assert_false(controlStates["enter_exit"])
+
+        -- Within 6.0m stays open
+        setElementPosition(localPlayer, 382.0, -67.4, 1001.5)
+        assert_true(isMenuVisible(), "Distance <= 6.0m must keep menu open")
+
+        -- Beyond 6.0m: pressing enter must close menu without purchasing
+        mock.clearServerEvents()
+        setElementPosition(localPlayer, 383.0, -67.4, 1001.5)
+        boundKeys["enter"]()
+        assert_eq(#mock.getServerEvents(), 0, "enter beyond 6.0m must not trigger purchase")
+        assert_true(controlStates["enter_exit"], "enter beyond 6.0m must unlock enter_exit")
+        assert_false(isMenuVisible(), "Menu must stay closed after walking > 6.0m")
+
+        -- Beyond 6.0m closes on onClientRender as well
+        setElementPosition(localPlayer, 376.5, -67.4, 1001.5)
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        setElementPosition(localPlayer, 383.5, -67.4, 1001.5)
+        assert_false(isMenuVisible(), "Walking > 6.0m must close menu on render")
+        assert_true(controlStates["enter_exit"])
+
+        -- 4) Entering a vehicle or dying auto-closes menu & unlocks enter_exit
+        setElementPosition(localPlayer, 376.5, -67.4, 1001.5)
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        local veh = createVehicle(411, 376.5, -67.4, 1001.5)
+        warpPedIntoVehicle(localPlayer, veh, 0)
+        assert_false(isMenuVisible(), "Being inside a vehicle must auto-close menu")
+        assert_true(controlStates["enter_exit"])
+        removePedFromVehicle(localPlayer)
+
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        setElementHealth(localPlayer, 0)
+        assert_false(isMenuVisible(), "Dying must auto-close menu")
+        assert_true(controlStates["enter_exit"])
+        setElementHealth(localPlayer, 100)
+
+        -- 5) onClientResourceStop restores enter_exit
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "safehouse", "safehouse_ls")
+        assert_true(isMenuVisible())
+        assert_false(controlStates["enter_exit"])
+        triggerEvent("onClientResourceStop", resourceRoot)
+        assert_true(controlStates["enter_exit"], "onClientResourceStop must restore enter_exit")
+        assert_false(isMenuVisible())
+
+        -- 6) Freeroam overlay flag suppresses enter/arrows/joy1/pov_* inputs
+        triggerEvent("gtasa:world:openMenu", resourceRoot, "ammu_nation", "ammu_ls")
+        assert_true(isMenuVisible())
+        setElementData(localPlayer, "gtasa:uiOverlayOpen", true)
+        mock.clearServerEvents()
+        boundKeys["arrow_d"]()
+        boundKeys["pov_down"]()
+        boundKeys["enter"]()
+        boundKeys["joy1"]()
+        assert_eq(#mock.getServerEvents(), 0, "Inputs must be ignored while gtasa:uiOverlayOpen == true")
+
+        -- Once overlay closes, enter buys item #1 (arrows were ignored while overlay was open)
+        setElementData(localPlayer, "gtasa:uiOverlayOpen", false)
+        boundKeys["enter"]()
+        local srvEvts = mock.getServerEvents()
+        assert_eq(#srvEvts, 1)
+        assert_eq(srvEvts[1].name, "gtasa:world:buyAmmu")
+        assert_eq(srvEvts[1].args[1], GtasaWorldData.AMMU_CATALOG[1].id)
+
+        -- Navigating down + joy1 buys item #2
+        mock.clearServerEvents()
+        boundKeys["arrow_d"]()
+        boundKeys["joy1"]()
+        local srvEvts2 = mock.getServerEvents()
+        assert_eq(#srvEvts2, 1)
+        assert_eq(srvEvts2[1].name, "gtasa:world:buyAmmu")
+        assert_eq(srvEvts2[1].args[1], GtasaWorldData.AMMU_CATALOG[2].id)
     end)
 end)

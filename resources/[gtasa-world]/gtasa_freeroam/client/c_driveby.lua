@@ -22,6 +22,16 @@ local drivebyActive = false
 local exitingVehicle = false
 local lastDrivebySlot = 0
 local shotCooldownTimer = nil
+local drivebyWatchdogTimer = nil
+
+local function stopDrivebyWatchdog()
+    if drivebyWatchdogTimer and type(isTimer) == "function" and type(killTimer) == "function" then
+        if isTimer(drivebyWatchdogTimer) then
+            killTimer(drivebyWatchdogTimer)
+        end
+    end
+    drivebyWatchdogTimer = nil
+end
 
 local function clearShotCooldown()
     if shotCooldownTimer and type(isTimer) == "function" and type(killTimer) == "function" then
@@ -82,6 +92,7 @@ local function pickInitialDrivebySlot(seat)
 end
 
 local function stopDriveby()
+    stopDrivebyWatchdog()
     clearShotCooldown()
     setDrivebyControlLocks(false)
     local wasGang = (type(isPedDoingGangDriveby) == "function" and isPedDoingGangDriveby(localPlayer) == true)
@@ -96,6 +107,21 @@ local function stopDriveby()
     drivebyActive = false
     if type(GtasaFreeroamClient.setCameraOwner) == "function" then
         GtasaFreeroamClient.setCameraOwner("driveby", false)
+    end
+end
+
+local function startDrivebyWatchdog()
+    stopDrivebyWatchdog()
+    if type(setTimer) == "function" then
+        drivebyWatchdogTimer = setTimer(function()
+            if not drivebyActive then
+                stopDrivebyWatchdog()
+                return
+            end
+            if not isElement(getPedOccupiedVehicle(localPlayer)) then
+                stopDriveby()
+            end
+        end, 250, 0)
     end
 end
 
@@ -140,6 +166,7 @@ local function toggleDriveby()
     if type(GtasaFreeroamClient.setCameraOwner) == "function" then
         GtasaFreeroamClient.setCameraOwner("driveby", true)
     end
+    startDrivebyWatchdog()
 end
 
 local function cycleDrivebyWeapon(step)
@@ -202,6 +229,7 @@ end
 addEventHandler("onClientResourceStart", resourceRoot, function()
     addEventHandler("onClientPlayerVehicleEnter", localPlayer, function()
         exitingVehicle = false
+        stopDriveby()
         lastDrivebySlot = 0
         if type(setPedWeaponSlot) == "function" then
             setPedWeaponSlot(localPlayer, 0)

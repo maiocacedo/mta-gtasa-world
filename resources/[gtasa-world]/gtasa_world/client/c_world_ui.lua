@@ -1,12 +1,14 @@
 -- luacheck: globals root resourceRoot localPlayer source
 -- luacheck: globals isElement getElementType getElementPosition setElementRotation getElementData
 -- luacheck: globals getElementInterior setElementInterior getElementDimension setElementDimension
--- luacheck: globals isPedDead getPedWeapon isElementSyncer setPedControlState setPedAimTarget
+-- luacheck: globals isPedDead getPedWeapon getPedOccupiedVehicle isElementSyncer setPedControlState setPedAimTarget
 -- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent
--- luacheck: globals getTickCount setTimer bindKey
+-- luacheck: globals getTickCount setTimer bindKey toggleControl
 -- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor getScreenFromWorldPosition
 -- luacheck: globals playSFX3D setSoundMaxDistance setSoundVolume engineSetModelLODDistance
 -- luacheck: globals GtasaWorldData
+
+local MENU_MAX_ORIGIN_DIST = 6.0
 
 local menuState = {
     open = false,
@@ -15,6 +17,12 @@ local menuState = {
     items = {},
     selected = 1,
 }
+
+local menuOriginX = nil
+local menuOriginY = nil
+local menuOriginZ = nil
+local menuOriginInterior = nil
+local enterExitLocked = false
 
 local overlayState = {
     label = nil,
@@ -56,6 +64,7 @@ local function isFirearmWeapon(weaponId)
 end
 
 addEvent("gtasa:world:openMenu", true)
+addEvent("gtasa:world:closeMenu", true)
 addEvent("gtasa:world:showOverlay", true)
 addEvent("gtasa:world:notify", true)
 addEvent("gtasa:world:robberyUpdate", true)
@@ -105,21 +114,96 @@ local function buildMenuItems(category)
     return list
 end
 
+local function setEnterExitLocked(locked)
+    if locked then
+        if not enterExitLocked then
+            enterExitLocked = true
+            if type(toggleControl) == "function" then
+                toggleControl("enter_exit", false)
+            end
+        end
+    else
+        if enterExitLocked then
+            enterExitLocked = false
+            if type(toggleControl) == "function" then
+                toggleControl("enter_exit", true)
+            end
+        end
+    end
+end
+
 local function closeMenu()
     menuState.open = false
     menuState.category = nil
     menuState.storeId = nil
     menuState.items = {}
     menuState.selected = 1
+    menuOriginX = nil
+    menuOriginY = nil
+    menuOriginZ = nil
+    menuOriginInterior = nil
+    setEnterExitLocked(false)
 end
 
-addEventHandler("gtasa:world:openMenu", resourceRoot, function(category, storeId)
+local function openMenu(category, storeId)
+    local items = buildMenuItems(category)
+    if #items == 0 then
+        closeMenu()
+        return
+    end
+    if not isElement(localPlayer) or isPedDead(localPlayer) then
+        closeMenu()
+        return
+    end
+    if type(getPedOccupiedVehicle) == "function" and getPedOccupiedVehicle(localPlayer) then
+        closeMenu()
+        return
+    end
     menuState.category = category
     menuState.storeId = storeId
-    menuState.items = buildMenuItems(category)
+    menuState.items = items
     menuState.selected = 1
-    menuState.open = (#menuState.items > 0)
-end)
+    menuState.open = true
+    menuOriginX, menuOriginY, menuOriginZ = getElementPosition(localPlayer)
+    menuOriginInterior = getElementInterior(localPlayer)
+    setEnterExitLocked(true)
+end
+
+local function checkMenuStillValid()
+    if not menuState.open then
+        return false
+    end
+    if not isElement(localPlayer) or isPedDead(localPlayer) then
+        closeMenu()
+        return false
+    end
+    if type(getPedOccupiedVehicle) == "function" and getPedOccupiedVehicle(localPlayer) then
+        closeMenu()
+        return false
+    end
+    if menuOriginInterior ~= nil and getElementInterior(localPlayer) ~= menuOriginInterior then
+        closeMenu()
+        return false
+    end
+    if menuOriginX ~= nil and menuOriginY ~= nil and menuOriginZ ~= nil then
+        local lx, ly, lz = getElementPosition(localPlayer)
+        local dx = lx - menuOriginX
+        local dy = ly - menuOriginY
+        local dz = lz - menuOriginZ
+        if (dx * dx + dy * dy + dz * dz) > (MENU_MAX_ORIGIN_DIST * MENU_MAX_ORIGIN_DIST) then
+            closeMenu()
+            return false
+        end
+    end
+    return true
+end
+
+local function isFreeroamOverlayOpen()
+    return isElement(localPlayer) and getElementData(localPlayer, "gtasa:uiOverlayOpen") == true
+end
+
+addEventHandler("gtasa:world:openMenu", resourceRoot, openMenu)
+addEventHandler("gtasa:world:closeMenu", resourceRoot, closeMenu)
 
 addEventHandler("gtasa:world:showOverlay", resourceRoot, function(label, durationMs)
     closeMenu()
@@ -289,8 +373,15 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     triggerServerEvent("gtasa:world:clientReady", resourceRoot)
 end)
 
+addEventHandler("onClientResourceStop", resourceRoot, function()
+    closeMenu()
+end)
+
 local function moveMenuSelection(delta)
-    if not menuState.open or #menuState.items == 0 then
+    if isFreeroamOverlayOpen() then
+        return
+    end
+    if not checkMenuStillValid() or #menuState.items == 0 then
         return
     end
     local nextIdx = menuState.selected + delta
@@ -303,7 +394,10 @@ local function moveMenuSelection(delta)
 end
 
 local function confirmMenuSelection()
-    if not menuState.open or #menuState.items == 0 then
+    if isFreeroamOverlayOpen() then
+        return
+    end
+    if not checkMenuStillValid() or #menuState.items == 0 then
         return
     end
     local item = menuState.items[menuState.selected]
@@ -322,7 +416,7 @@ local function confirmMenuSelection()
 end
 
 local function tryClaimRegister()
-    if isPedDead(localPlayer) then
+    if isFreeroamOverlayOpen() or isPedDead(localPlayer) then
         return
     end
     local now = getTickCount()
@@ -338,7 +432,14 @@ bindKey("arrow_d", "down", function()
     moveMenuSelection(1)
 end)
 bindKey("enter", "down", confirmMenuSelection)
-bindKey("backspace", "down", closeMenu)
+bindKey("backspace", "down", function()
+    if isFreeroamOverlayOpen() then
+        return
+    end
+    if menuState.open then
+        closeMenu()
+    end
+end)
 bindKey("e", "down", tryClaimRegister)
 
 -- Controller / Gamepad support for store & safehouse menus (D-Pad + A/B)
@@ -349,13 +450,21 @@ bindKey("pov_down", "down", function()
     moveMenuSelection(1)
 end)
 bindKey("joy1", "down", function()
+    if isFreeroamOverlayOpen() then
+        return
+    end
     if menuState.open then
-        confirmMenuSelection()
+        if checkMenuStillValid() then
+            confirmMenuSelection()
+        end
     else
         tryClaimRegister()
     end
 end)
 bindKey("joy2", "down", function()
+    if isFreeroamOverlayOpen() then
+        return
+    end
     if menuState.open then
         closeMenu()
     end
@@ -484,7 +593,7 @@ local function renderWorldHud()
     end
 
     -- Shop / Safehouse Menu (supports scrolling when > 12 items)
-    if menuState.open and #menuState.items > 0 then
+    if menuState.open and checkMenuStillValid() and #menuState.items > 0 then
         local maxVisible = 12
         local totalItems = #menuState.items
         local visibleCount = math.min(totalItems, maxVisible)

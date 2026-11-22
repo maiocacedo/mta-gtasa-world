@@ -1678,6 +1678,13 @@ function api.isLineOfSightClear(...)
 end
 
 function api.processLineOfSight(...)
+    local argc = select("#", ...)
+    if argc >= 14 then
+        local shootThrough = select(14, ...)
+        if shootThrough ~= nil and type(shootThrough) ~= "boolean" then
+            return false
+        end
+    end
     if type(state.processLineOfSightHandler) == "function" then
         return state.processLineOfSightHandler(...)
     end

@@ -1,6 +1,6 @@
 -- luacheck: globals root resourceRoot localPlayer source
 -- luacheck: globals isElement isElementSyncer isPedDead getElementType getElementPosition
--- luacheck: globals getElementVelocity getVehicleOccupant setElementRotation
+-- luacheck: globals getElementVelocity getVehicleOccupant getPedOccupiedVehicle setElementRotation
 -- luacheck: globals setPedControlState setPedCameraRotation setPedAimTarget processLineOfSight
 -- luacheck: globals addEvent addEventHandler removeEventHandler
 -- luacheck: globals triggerServerEvent getTickCount setTimer killTimer isTimer
@@ -178,9 +178,11 @@ local function updateGunPed(ped, st, px, py, pz, nowMs)
             false,
             false,
             false,
+            false,
             ped
         )
-        hasLOS = (not hit) or (hitElem == target)
+        local tVeh = type(getPedOccupiedVehicle) == "function" and getPedOccupiedVehicle(target) or false
+        hasLOS = (not hit) or (hitElem == target) or (isElement(tVeh) and hitElem == tVeh)
     end
 
     if dist > shootRange or not hasLOS then

@@ -57,6 +57,10 @@ end
 
 local vehicleTracker = GtasaFreeroamLogic.createVehicleTracker(GtasaFreeroamData.MAX_VEHICLES_PER_PLAYER)
 local rateLimiter = GtasaFreeroamLogic.createRateLimiter(GtasaFreeroamData.RATE_LIMIT_MS)
+local orphanedFreeroamVehicles = {}
+local orphanCleanupTimer = nil
+local ORPHAN_CLEANUP_RADIUS = 190.0
+local ORPHAN_CLEANUP_INTERVAL_MS = 15000
 local pendingGroundFreeze = {}
 local nextGroundToken = 0
 local stuntPadIndex = {}
@@ -137,6 +141,91 @@ local function isPlayerInAnyVehicle(player)
         return true
     end
     return isElement(getPedOccupiedVehicle(player))
+end
+
+local function hasOtherPlayerOccupant(veh, ownerPlayer)
+    if not isElement(veh) or type(getVehicleOccupants) ~= "function" then
+        return false
+    end
+    local occs = getVehicleOccupants(veh)
+    if type(occs) ~= "table" then
+        return false
+    end
+    for _, occ in pairs(occs) do
+        if isElement(occ) and getElementType(occ) == "player" and occ ~= ownerPlayer then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasAnyPlayerOccupant(veh)
+    return hasOtherPlayerOccupant(veh, nil)
+end
+
+local function isAnyPlayerNearVehicle(veh, radius)
+    if not isElement(veh) then
+        return false
+    end
+    local vx, vy, vz = getElementPosition(veh)
+    if type(vx) ~= "number" or type(vy) ~= "number" or type(vz) ~= "number" then
+        return false
+    end
+    local radSq = radius * radius
+    local players = getElementsByType("player")
+    for i = 1, #players do
+        local p = players[i]
+        if isElement(p) then
+            local px, py, pz = getElementPosition(p)
+            if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+                local dx = px - vx
+                local dy = py - vy
+                local dz = pz - vz
+                if (dx * dx + dy * dy + dz * dz) <= radSq then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function stopOrphanCleanupTimer()
+    if orphanCleanupTimer and type(isTimer) == "function" and type(killTimer) == "function" then
+        if isTimer(orphanCleanupTimer) then
+            killTimer(orphanCleanupTimer)
+        end
+    end
+    orphanCleanupTimer = nil
+end
+
+local function cleanupOrphanedVehicles()
+    local snapshot = {}
+    for veh, _ in pairs(orphanedFreeroamVehicles) do
+        table.insert(snapshot, veh)
+    end
+    for i = 1, #snapshot do
+        local veh = snapshot[i]
+        if not isElement(veh) then
+            orphanedFreeroamVehicles[veh] = nil
+        elseif not hasAnyPlayerOccupant(veh) and not isAnyPlayerNearVehicle(veh, ORPHAN_CLEANUP_RADIUS) then
+            orphanedFreeroamVehicles[veh] = nil
+            destroyElement(veh)
+        end
+    end
+    if next(orphanedFreeroamVehicles) == nil then
+        stopOrphanCleanupTimer()
+    end
+end
+
+local function markVehicleOrphaned(veh)
+    if not isElement(veh) then
+        return
+    end
+    orphanedFreeroamVehicles[veh] = true
+    if not orphanCleanupTimer and type(setTimer) == "function" then
+        orphanCleanupTimer = setTimer(cleanupOrphanedVehicles, ORPHAN_CLEANUP_INTERVAL_MS, 0)
+    end
 end
 
 local function applyGravityToPlayer(player, g)
@@ -396,7 +485,14 @@ local function handleSpawnVehicle(modelId)
 
     local evicted = vehicleTracker.track(player, veh)
     if evicted and isElement(evicted) then
-        destroyElement(evicted)
+        if hasOtherPlayerOccupant(evicted, player) then
+            markVehicleOrphaned(evicted)
+        else
+            if getPedOccupiedVehicle(player) == evicted then
+                removePedFromVehicle(player)
+            end
+            destroyElement(evicted)
+        end
     end
 
     notify(player, "Veiculo #" .. tostring(validModel) .. " spawnado!")
@@ -465,13 +561,27 @@ local function handleVehicleAction(action, arg1, arg2, arg3, arg4)
     if action == "destroy_mine" then
         local list = vehicleTracker.popAllForPlayer(player)
         local count = 0
+        local spared = 0
         for i = 1, #list do
-            if isElement(list[i]) then
-                destroyElement(list[i])
-                count = count + 1
+            local targetVeh = list[i]
+            if isElement(targetVeh) then
+                if hasOtherPlayerOccupant(targetVeh, player) then
+                    markVehicleOrphaned(targetVeh)
+                    spared = spared + 1
+                else
+                    if getPedOccupiedVehicle(player) == targetVeh then
+                        removePedFromVehicle(player)
+                    end
+                    destroyElement(targetVeh)
+                    count = count + 1
+                end
             end
         end
-        notify(player, string.format("%d veiculo(s) spawnado(s) removido(s).", count))
+        if spared > 0 then
+            notify(player, string.format("%d veiculo(s) removido(s) (%d mantido(s) com amigo dentro).", count, spared))
+        else
+            notify(player, string.format("%d veiculo(s) spawnado(s) removido(s).", count))
+        end
         return
     end
 
@@ -1060,7 +1170,12 @@ local function handleRequestStatus()
 end
 
 local function handleSetSuperman(isFlying)
-    local player = validateRemote("setSuperman")
+    local player
+    if isFlying == true then
+        player = validateRemote("setSuperman")
+    else
+        player = validateClient("setSuperman")
+    end
     if not player then
         return
     end
@@ -1138,8 +1253,13 @@ local function handlePlayerQuit()
     rateLimiter.clearPlayer(player)
     local list = vehicleTracker.popAllForPlayer(player)
     for i = 1, #list do
-        if isElement(list[i]) then
-            destroyElement(list[i])
+        local veh = list[i]
+        if isElement(veh) then
+            if hasOtherPlayerOccupant(veh, player) then
+                markVehicleOrphaned(veh)
+            else
+                destroyElement(veh)
+            end
         end
     end
 end
@@ -1147,6 +1267,7 @@ end
 local function handleElementDestroy()
     if source and getElementType(source) == "vehicle" then
         vehicleTracker.removeVehicle(source)
+        orphanedFreeroamVehicles[source] = nil
     end
 end
 
@@ -1169,6 +1290,7 @@ local function handleElementDataChange(theKey, oldValue, _newValue)
 end
 
 local function handleResourceStop()
+    stopOrphanCleanupTimer()
     local frozenPlayers = {}
     for p, _ in pairs(pendingGroundFreeze) do
         table.insert(frozenPlayers, p)
@@ -1180,6 +1302,16 @@ local function handleResourceStop()
     for i = 1, #all do
         if isElement(all[i]) then
             destroyElement(all[i])
+        end
+    end
+    local orphans = {}
+    for veh, _ in pairs(orphanedFreeroamVehicles) do
+        table.insert(orphans, veh)
+    end
+    orphanedFreeroamVehicles = {}
+    for i = 1, #orphans do
+        if isElement(orphans[i]) and not hasAnyPlayerOccupant(orphans[i]) then
+            destroyElement(orphans[i])
         end
     end
     local players = getElementsByType("player")

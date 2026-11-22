@@ -3,7 +3,7 @@
 -- luacheck: globals createBlip destroyElement fileExists guiGetScreenSize getCursorPosition isCursorShowing
 -- luacheck: globals dxDrawRectangle dxDrawImage dxDrawText dxDrawLine tocolor
 -- luacheck: globals bindKey addCommandHandler addEventHandler removeEventHandler outputChatBox
--- luacheck: globals getKeyState getAnalogControlState
+-- luacheck: globals getKeyState getAnalogControlState getTickCount
 
 GtasaFreeroamClient = GtasaFreeroamClient or {}
 
@@ -11,6 +11,8 @@ local mapOpen = false
 local hasMapImage = false
 local mapCrosshairX = 0
 local mapCrosshairY = 0
+local mapOpenedTick = 0
+local MAP_CONFIRM_DEBOUNCE_MS = 180
 local cachedMapPois = nil
 local poisFromWorld = false
 local categoryFilter = {}
@@ -29,6 +31,10 @@ local MAP_FOOT_LOCKED_CONTROLS = {
     "jump",
     "sprint",
     "crouch",
+    "forwards",
+    "backwards",
+    "left",
+    "right",
 }
 
 local function initCategoryFilters()
@@ -80,7 +86,7 @@ local function isPlayerDrivingOrInVehicle()
     return false
 end
 
-local function applyMapControlLocks(locked)
+local function applyMapControlLocks(locked, overrideInVeh)
     if type(GtasaFreeroamClient.lockControl) ~= "function" then
         return
     end
@@ -88,7 +94,7 @@ local function applyMapControlLocks(locked)
         GtasaFreeroamClient.lockControl("map", MAP_BASE_LOCKED_CONTROLS[i], locked)
     end
     if locked then
-        local inVeh = isPlayerDrivingOrInVehicle()
+        local inVeh = (overrideInVeh ~= nil) and (overrideInVeh == true) or isPlayerDrivingOrInVehicle()
         for i = 1, #MAP_FOOT_LOCKED_CONTROLS do
             GtasaFreeroamClient.lockControl("map", MAP_FOOT_LOCKED_CONTROLS[i], not inVeh)
         end
@@ -136,30 +142,30 @@ local function readMapControllerAxis()
     local inVeh = isPlayerDrivingOrInVehicle()
     if type(getAnalogControlState) == "function" then
         if inVeh then
-            local sLeft = getAnalogControlState("special_control_left") or 0
-            local sRight = getAnalogControlState("special_control_right") or 0
-            local sUp = getAnalogControlState("special_control_up") or 0
-            local sDown = getAnalogControlState("special_control_down") or 0
+            local sLeft = getAnalogControlState("special_control_left", true) or 0
+            local sRight = getAnalogControlState("special_control_right", true) or 0
+            local sUp = getAnalogControlState("special_control_up", true) or 0
+            local sDown = getAnalogControlState("special_control_down", true) or 0
             ax = sRight - sLeft
             ay = sUp - sDown
         else
-            local fwd = getAnalogControlState("forwards") or 0
-            local back = getAnalogControlState("backwards") or 0
-            local left = getAnalogControlState("left") or 0
-            local right = getAnalogControlState("right") or 0
+            local fwd = getAnalogControlState("forwards", true) or 0
+            local back = getAnalogControlState("backwards", true) or 0
+            local left = getAnalogControlState("left", true) or 0
+            local right = getAnalogControlState("right", true) or 0
             ax = right - left
             ay = fwd - back
         end
     end
     if type(getKeyState) == "function" then
-        if getKeyState("pov_left") or getKeyState("arrow_l") then
+        if getKeyState("pov_left") or ((not inVeh) and getKeyState("arrow_l")) then
             ax = -1
-        elseif getKeyState("pov_right") or getKeyState("arrow_r") then
+        elseif getKeyState("pov_right") or ((not inVeh) and getKeyState("arrow_r")) then
             ax = 1
         end
-        if getKeyState("pov_up") or getKeyState("arrow_u") then
+        if getKeyState("pov_up") or ((not inVeh) and getKeyState("arrow_u")) then
             ay = 1
-        elseif getKeyState("pov_down") or getKeyState("arrow_d") then
+        elseif getKeyState("pov_down") or ((not inVeh) and getKeyState("arrow_d")) then
             ay = -1
         end
     end
@@ -266,6 +272,7 @@ function GtasaFreeroamClient.toggleMap(forceState)
     mapOpen = nextOpen
 
     if mapOpen then
+        mapOpenedTick = (type(getTickCount) == "function" and getTickCount()) or 0
         refreshMapPoisOnOpen()
         if type(GtasaFreeroamClient.closeMenusForMap) == "function" then
             GtasaFreeroamClient.closeMenusForMap()
@@ -286,6 +293,8 @@ function GtasaFreeroamClient.toggleMap(forceState)
 
     if type(GtasaFreeroamClient.updateCursorState) == "function" then
         GtasaFreeroamClient.updateCursorState()
+    elseif type(GtasaFreeroamClient.syncOverlayElementData) == "function" then
+        GtasaFreeroamClient.syncOverlayElementData()
     end
     syncMapRenderHandler()
 end
@@ -301,6 +310,17 @@ local function markWaypointAtCrosshair()
     else
         GtasaFreeroamClient.setWaypoint(mapCrosshairX, mapCrosshairY, nil)
     end
+end
+
+local function handleMapConfirm()
+    if not mapOpen then
+        return
+    end
+    local now = (type(getTickCount) == "function" and getTickCount()) or 0
+    if (now - mapOpenedTick) < MAP_CONFIRM_DEBOUNCE_MS then
+        return
+    end
+    markWaypointAtCrosshair()
 end
 
 local function handleMapClick(button, btnState, absX, absY)
@@ -331,6 +351,12 @@ local function handleMapClick(button, btnState, absX, absY)
         if relIdx >= 1 and relIdx <= #cats then
             local cat = cats[relIdx]
             categoryFilter[cat.id] = (categoryFilter[cat.id] == false)
+            return
+        end
+        local clearBtnY = legendStartY + (#cats * rowH) + 70
+        if absX >= (lx + 8) and absX <= (lx + legendW - 8)
+            and absY >= clearBtnY and absY <= (clearBtnY + 24) then
+            GtasaFreeroamClient.clearWaypoint(false)
             return
         end
     end
@@ -539,7 +565,7 @@ renderMapAndGps = function()
     -- Draw lateral legend box with category counts and filter toggles
     local cats = (GtasaFreeroamData and GtasaFreeroamData.MAP_POI_CATEGORIES) or {}
     local rowH = 22
-    local legendH = 38 + (#cats * rowH) + 74
+    local legendH = 38 + (#cats * rowH) + 102
     dxDrawRectangle(lx, ly, legendW, legendH, tocolor(18, 22, 28, 242))
     dxDrawRectangle(lx, ly, legendW, 26, tocolor(32, 38, 52, 248))
     dxDrawText(
@@ -615,6 +641,22 @@ renderMapAndGps = function()
         )
     end
 
+    local clearBtnY = legendStartY + (#cats * rowH) + 70
+    local clearBtnBg = waypointState and tocolor(165, 45, 45, 235) or tocolor(55, 60, 70, 185)
+    dxDrawRectangle(lx + 8, clearBtnY, legendW - 16, 24, clearBtnBg)
+    dxDrawText(
+        "Limpar GPS",
+        lx + 8,
+        clearBtnY,
+        lx + legendW - 8,
+        clearBtnY + 24,
+        tocolor(245, 245, 245, 245),
+        0.86,
+        "default-bold",
+        "center",
+        "center"
+    )
+
     -- 2-line Footer Tooltip (fits cleanly at 720p)
     local line1
     if hoveredPoi then
@@ -668,23 +710,15 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     bindKey("m", "down", function()
         GtasaFreeroamClient.toggleMap()
     end)
-    bindKey("joy1", "down", function()
-        if mapOpen then
-            markWaypointAtCrosshair()
-        end
-    end)
-    bindKey("enter", "down", function()
-        if mapOpen then
-            markWaypointAtCrosshair()
-        end
-    end)
+    bindKey("joy1", "down", handleMapConfirm)
+    bindKey("enter", "down", handleMapConfirm)
     bindKey("joy3", "down", function()
         if mapOpen then
             GtasaFreeroamClient.clearWaypoint(false)
         end
     end)
     bindKey("delete", "down", function()
-        if mapOpen then
+        if mapOpen and not isPlayerDrivingOrInVehicle() then
             GtasaFreeroamClient.clearWaypoint(false)
         end
     end)
@@ -696,6 +730,17 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     bindKey("backspace", "down", function()
         if mapOpen then
             GtasaFreeroamClient.toggleMap(false)
+        end
+    end)
+
+    addEventHandler("onClientPlayerVehicleEnter", localPlayer, function()
+        if mapOpen then
+            applyMapControlLocks(true, true)
+        end
+    end)
+    addEventHandler("onClientPlayerVehicleExit", localPlayer, function()
+        if mapOpen then
+            applyMapControlLocks(true, false)
         end
     end)
 
@@ -713,5 +758,8 @@ addEventHandler("onClientResourceStop", resourceRoot, function()
         end
     end
     GtasaFreeroamClient.clearWaypoint(true)
+    if type(GtasaFreeroamClient.syncOverlayElementData) == "function" then
+        GtasaFreeroamClient.syncOverlayElementData()
+    end
     syncMapRenderHandler()
 end)

@@ -3,6 +3,7 @@
 -- luacheck: globals getElementRotation setElementRotation getElementModel getElementHealth isVehicleBlown
 -- luacheck: globals getElementVelocity getElementInterior getElementDimension getElementSyncer isPedDead
 -- luacheck: globals getElementData createVehicle createPed destroyElement giveWeapon
+-- luacheck: globals getPedWeapon getPedTotalAmmo
 -- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getPedOccupiedVehicleSeat
 -- luacheck: globals getVehicleOccupants getVehicleOccupant setPedDoingGangDriveby
 -- luacheck: globals toggleVehicleRespawn getVehicleMaxPassengers
@@ -33,6 +34,7 @@ local SPAWN_Z_OFFSET = 0.5
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
 local ENTER_LOCK_DURATION_MS = 3000
+local FIREARM_SLOTS = { 5, 4, 3, 2 }
 
 local config = {
     enable_army_rhino = true,
@@ -237,6 +239,10 @@ local function buildPedSyncPayload(unit, ped)
     if #targets == 0 and isElement(unit.target) and unit.mode ~= "idle" then
         targets[1] = unit.target
     end
+    local canShoot = false
+    if unit.mode ~= "idle" and type(unit.pedCanShoot) == "table" then
+        canShoot = (unit.pedCanShoot[ped] == true)
+    end
     return {
         ped = ped,
         vehicle = isElement(unit.vehicle) and unit.vehicle or nil,
@@ -244,6 +250,7 @@ local function buildPedSyncPayload(unit, ped)
         targets = (unit.mode ~= "idle") and targets or {},
         stars = (unit.mode ~= "idle") and unit.stars or 0,
         mode = unit.mode or "chase",
+        canShoot = canShoot,
         waypoints = (unit.mode ~= "idle") and copyWaypoints(unit.waypoints) or {},
     }
 end
@@ -544,6 +551,141 @@ local function collectAllPlayerPositions(excludePlayer)
     return list
 end
 
+local function pedHasFirearm(ped)
+    if type(getPedWeapon) ~= "function" then
+        return true
+    end
+    for i = 1, #FIREARM_SLOTS do
+        local s = FIREARM_SLOTS[i]
+        local wId = getPedWeapon(ped, s)
+        local ammo = (type(getPedTotalAmmo) == "function") and getPedTotalAmmo(ped, s) or 999
+        if type(wId) == "number" and wId > 15 and (type(ammo) ~= "number" or ammo > 0) then
+            return true
+        end
+    end
+    return false
+end
+
+local function compareShooterCandidates(a, b)
+    if a.tier ~= b.tier then
+        return a.tier < b.tier
+    end
+    if math.abs(a.dist - b.dist) > 1e-4 then
+        return a.dist < b.dist
+    end
+    if a.isPassenger ~= b.isPassenger then
+        return a.isPassenger
+    end
+    if a.unitId ~= b.unitId then
+        return a.unitId < b.unitId
+    end
+    return a.pedIndex < b.pedIndex
+end
+
+local function updateGlobalShooterBudgets(dirtyUnits)
+    local unitsList = {}
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning then
+            unitsList[#unitsList + 1] = unit
+        end
+    end
+    table.sort(unitsList, function(a, b)
+        return (a.id or 0) < (b.id or 0)
+    end)
+
+    local candidatesByTarget = {}
+    local targetStars = {}
+    local desiredByPed = {}
+
+    for uIdx = 1, #unitsList do
+        local unit = unitsList[uIdx]
+        local target = unit.target
+        if unit.mode ~= "idle" and isElement(target) and not isPedDead(target) then
+            local stars = GtasaPoliceLogic.getWantedLevel(policeState, target)
+            if stars >= 1 then
+                targetStars[target] = stars
+                local list = candidatesByTarget[target]
+                if not list then
+                    list = {}
+                    candidatesByTarget[target] = list
+                end
+                local tx, ty = getElementPosition(target)
+                for pIdx = 1, #unit.peds do
+                    local ped = unit.peds[pIdx]
+                    if isElement(ped) and not isPedDead(ped) and pedHasFirearm(ped) then
+                        local occVeh = getPedOccupiedVehicle(ped)
+                        local inVeh = isElement(occVeh)
+                        local vehModel = inVeh
+                            and ((type(getElementModel) == "function" and getElementModel(occVeh)) or 596)
+                            or nil
+                        if vehModel ~= 432 then
+                            local posElem = inVeh and occVeh or ped
+                            local px, py = getElementPosition(posElem)
+                            local dist = GtasaPoliceData.dist2D(px, py, tx, ty)
+                            local seat = inVeh
+                                and ((type(getPedOccupiedVehicleSeat) == "function"
+                                    and getPedOccupiedVehicleSeat(ped)) or 0)
+                                or nil
+                            local isPassenger = (inVeh and seat ~= 0)
+                            local tier
+                            if (not inVeh) or unit.mode == "chase_foot" or unit.mode == "shoot" then
+                                tier = 1
+                            elseif stars >= 3 and dist <= GtasaPoliceData.DRIVEBY_RANGE then
+                                tier = isPassenger and 2 or 3
+                            else
+                                tier = 4
+                            end
+                            list[#list + 1] = {
+                                unitId = unit.id or 0,
+                                ped = ped,
+                                pedIndex = pIdx,
+                                tier = tier,
+                                dist = dist,
+                                isPassenger = isPassenger,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for target, candidates in pairs(candidatesByTarget) do
+        table.sort(candidates, compareShooterCandidates)
+        local maxShooters = GtasaPoliceData.getMaxSimultaneousShooters(targetStars[target] or 1)
+        local grantCount = math.min(maxShooters, #candidates)
+        for k = 1, grantCount do
+            desiredByPed[candidates[k].ped] = true
+        end
+    end
+
+    for uIdx = 1, #unitsList do
+        local unit = unitsList[uIdx]
+        local prevMap = type(unit.pedCanShoot) == "table" and unit.pedCanShoot or {}
+        local nextMap = {}
+        local toSync = {}
+        local unitDirty = (type(dirtyUnits) == "table" and dirtyUnits[unit] == true)
+
+        for pIdx = 1, #unit.peds do
+            local ped = unit.peds[pIdx]
+            if isElement(ped) and not isPedDead(ped) then
+                local nextCanShoot = (desiredByPed[ped] == true)
+                local prevCanShoot = prevMap[ped]
+                nextMap[ped] = nextCanShoot
+                local changed = (prevCanShoot ~= nextCanShoot)
+                if unitDirty or (changed and (unit.mode ~= "idle" or prevCanShoot == true)) then
+                    toSync[#toSync + 1] = ped
+                end
+            end
+        end
+
+        unit.pedCanShoot = nextMap
+        for sIdx = 1, #toSync do
+            sendPedSyncState(unit, toSync[sIdx], unit.target)
+        end
+    end
+end
+
 local function setUnitIdle(unit, allPlayerPos)
     if not unit or unit.despawning then
         return
@@ -553,6 +695,13 @@ local function setUnitIdle(unit, allPlayerPos)
     unit.target = nil
     unit.eligibleTargets = {}
     unit.waypoints = {}
+    local clearedShoot = {}
+    if type(unit.peds) == "table" then
+        for i = 1, #unit.peds do
+            clearedShoot[unit.peds[i]] = false
+        end
+    end
+    unit.pedCanShoot = clearedShoot
     if not wasIdle then
         local fallback = nil
         if type(allPlayerPos) == "table" and #allPlayerPos > 0 then
@@ -606,6 +755,8 @@ local function cleanupOrphanUnits(excludePlayer, isQuit)
         snapshot[#snapshot + 1] = unit
     end
 
+    local dirtyUnits = {}
+    local hasDirty = false
     for i = 1, #snapshot do
         local unit = snapshot[i]
         if activeUnits[unit.id] then
@@ -632,11 +783,16 @@ local function cleanupOrphanUnits(excludePlayer, isQuit)
                         if not isTargetEligibleForUnit(unit, nearest.player) then
                             unit.eligibleTargets = { nearest.player }
                         end
-                        sendUnitSyncState(unit, nearest.player)
+                        dirtyUnits[unit] = true
+                        hasDirty = true
                     end
                 end
             end
         end
+    end
+
+    if hasDirty then
+        updateGlobalShooterBudgets(dirtyUnits)
     end
 
     if isQuit then
@@ -854,7 +1010,7 @@ local function pickBalancedTargetForCluster(cluster, clusterTargets)
     return bestTarget
 end
 
-local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligibleTargets)
+local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligibleTargets, deferSync)
     local x = tonumber(spawnNode.x) or 0
     local y = tonumber(spawnNode.y) or 0
     local z = tonumber(spawnNode.z) or 0
@@ -938,6 +1094,7 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         stars = profile.stars,
         intercept = profile.intercept,
         mode = "chase",
+        pedCanShoot = {},
         waypoints = waypoints,
         lastInterceptAt = getTickCount(),
         despawning = false,
@@ -949,7 +1106,9 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         policePeds[peds[i]] = unit
     end
 
-    sendUnitSyncState(unit, targetPlayer)
+    if not deferSync then
+        sendUnitSyncState(unit, targetPlayer)
+    end
     return unit
 end
 
@@ -1014,6 +1173,7 @@ local function policeTick()
     for _, unit in pairs(activeUnits) do
         unitSnapshot[#unitSnapshot + 1] = unit
     end
+    local dirtyUnits = {}
 
     for i = 1, #unitSnapshot do
         local unit = unitSnapshot[i]
@@ -1145,7 +1305,7 @@ local function policeTick()
                     end
 
                     if needSync and activeUnits[unit.id] then
-                        sendUnitSyncState(unit, unit.target)
+                        dirtyUnits[unit] = true
                     end
                 end
             end
@@ -1153,66 +1313,75 @@ local function policeTick()
     end
 
     -- 4. Spawn new police units per cluster of exterior wanted players
-    if #extWantedPlayers == 0 or not isResourceAvailable("gtasa_nav") or #clusters == 0 then
-        return
-    end
+    if #extWantedPlayers > 0 and isResourceAvailable("gtasa_nav") and #clusters > 0 then
+        local allVehPos = collectAllVehiclePositions()
 
-    local allVehPos = collectAllVehiclePositions()
-
-    for cIdx = 1, #clusters do
-        local cluster = clusters[cIdx]
-        local maxStars = 0
-        local clusterTargets = collectClusterEligibleTargets(cluster, nil)
-        for mIdx = 1, #clusterTargets do
-            local p = clusterTargets[mIdx]
-            local s = GtasaPoliceLogic.getWantedLevel(policeState, p)
-            if s > maxStars then
-                maxStars = s
+        for cIdx = 1, #clusters do
+            local cluster = clusters[cIdx]
+            local maxStars = 0
+            local clusterTargets = collectClusterEligibleTargets(cluster, nil)
+            for mIdx = 1, #clusterTargets do
+                local p = clusterTargets[mIdx]
+                local s = GtasaPoliceLogic.getWantedLevel(policeState, p)
+                if s > maxStars then
+                    maxStars = s
+                end
             end
-        end
 
-        if maxStars >= 1 and #clusterTargets > 0 then
-            local region = getRegionAtPos(cluster.cx, cluster.cy, cluster.cz or 0)
-            local profile = GtasaPoliceLogic.getEscalationProfile(maxStars, region, config.enable_army_rhino)
-            if profile then
-                local activeInCluster = countUnitsInCluster(cluster)
-                local needed = profile.maxVehicles - activeInCluster
-                if needed > 0 then
-                    local candidates = exports.gtasa_nav:getNodesInRing(
-                        "vehicle",
-                        cluster.cx,
-                        cluster.cy,
-                        cluster.cz or 0,
-                        GtasaPoliceData.SPAWN_MIN_RADIUS,
-                        GtasaPoliceData.SPAWN_MAX_RADIUS,
-                        math.max(needed * 4, 24)
-                    )
-                    if type(candidates) == "table" and #candidates > 0 then
-                        for _ = 1, needed do
-                            spawnPickCursor = spawnPickCursor + 1
-                            local node = GtasaPoliceLogic.pickSpawnNode(
-                                candidates,
-                                allVehPos,
-                                allPlayerPos,
-                                GtasaPoliceData.SPAWN_MIN_RADIUS,
-                                GtasaPoliceData.MIN_SPAWN_SEPARATION,
-                                spawnPickCursor
-                            )
-                            if not node then
-                                break
+            if maxStars >= 1 and #clusterTargets > 0 then
+                local region = getRegionAtPos(cluster.cx, cluster.cy, cluster.cz or 0)
+                local profile = GtasaPoliceLogic.getEscalationProfile(maxStars, region, config.enable_army_rhino)
+                if profile then
+                    local activeInCluster = countUnitsInCluster(cluster)
+                    local needed = profile.maxVehicles - activeInCluster
+                    if needed > 0 then
+                        local candidates = exports.gtasa_nav:getNodesInRing(
+                            "vehicle",
+                            cluster.cx,
+                            cluster.cy,
+                            cluster.cz or 0,
+                            GtasaPoliceData.SPAWN_MIN_RADIUS,
+                            GtasaPoliceData.SPAWN_MAX_RADIUS,
+                            math.max(needed * 4, 24)
+                        )
+                        if type(candidates) == "table" and #candidates > 0 then
+                            for _ = 1, needed do
+                                spawnPickCursor = spawnPickCursor + 1
+                                local node = GtasaPoliceLogic.pickSpawnNode(
+                                    candidates,
+                                    allVehPos,
+                                    allPlayerPos,
+                                    GtasaPoliceData.SPAWN_MIN_RADIUS,
+                                    GtasaPoliceData.MIN_SPAWN_SEPARATION,
+                                    spawnPickCursor
+                                )
+                                if not node then
+                                    break
+                                end
+                                local chosenTarget = pickBalancedTargetForCluster(cluster, clusterTargets)
+                                local spawned = spawnPoliceUnit(
+                                    cluster,
+                                    node,
+                                    profile,
+                                    chosenTarget,
+                                    clusterTargets,
+                                    true
+                                )
+                                if not spawned then
+                                    break
+                                end
+                                dirtyUnits[spawned] = true
+                                allVehPos[#allVehPos + 1] = { x = node.x, y = node.y }
                             end
-                            local chosenTarget = pickBalancedTargetForCluster(cluster, clusterTargets)
-                            local spawned = spawnPoliceUnit(cluster, node, profile, chosenTarget, clusterTargets)
-                            if not spawned then
-                                break
-                            end
-                            allVehPos[#allVehPos + 1] = { x = node.x, y = node.y }
                         end
                     end
                 end
             end
         end
     end
+
+    -- 5. Compute global server-side shooter budget per target and sync state changes
+    updateGlobalShooterBudgets(dirtyUnits)
 end
 
 -- ============================================================================

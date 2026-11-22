@@ -1,5 +1,6 @@
 -- luacheck: globals root resourceRoot localPlayer source GtasaFreeroamData GtasaFreeroamClient
--- luacheck: globals isElement getElementsByType getElementPosition setElementPosition getElementData getPlayerName
+-- luacheck: globals isElement getElementsByType getElementPosition setElementPosition
+-- luacheck: globals getElementData setElementData getPlayerName isPedInVehicle
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat processLineOfSight
 -- luacheck: globals getVehicleCompatibleUpgrades getVehicleUpgradeSlotName getVehicleUpgrades getPedStat
 -- luacheck: globals addEvent addEventHandler triggerServerEvent cancelEvent bindKey addCommandHandler
@@ -127,6 +128,20 @@ local PAD_LOCKED_CONTROLS = {
     "handbrake",
 }
 
+local PAD_FOOT_MOVEMENT_CONTROLS = {
+    "forwards",
+    "backwards",
+    "left",
+    "right",
+}
+
+local PAD_VEH_STEER_CONTROLS = {
+    "vehicle_left",
+    "vehicle_right",
+    "steer_forward",
+    "steer_back",
+}
+
 function GtasaFreeroamClient.isMenuOpen()
     return mainWin ~= nil and isElement(mainWin) and guiGetVisible(mainWin) == true
 end
@@ -147,6 +162,21 @@ function GtasaFreeroamClient.isAnyOverlayOpen()
         or GtasaFreeroamClient.isMapOpen()
 end
 
+local lastOverlayOpenState = nil
+
+local function syncOverlayElementData(forceVal)
+    local nextVal = (forceVal ~= nil) and (forceVal == true) or GtasaFreeroamClient.isAnyOverlayOpen()
+    if nextVal == lastOverlayOpenState and forceVal == nil then
+        return
+    end
+    lastOverlayOpenState = nextVal
+    if isElement(localPlayer) and type(setElementData) == "function" then
+        setElementData(localPlayer, "gtasa:uiOverlayOpen", nextVal, false)
+    end
+end
+
+GtasaFreeroamClient.syncOverlayElementData = syncOverlayElementData
+
 local function updateCursorState()
     if GtasaFreeroamClient.isMenuOpen() then
         showCursor(true, true)
@@ -155,6 +185,7 @@ local function updateCursorState()
     else
         showCursor(false, false)
     end
+    syncOverlayElementData()
 end
 
 GtasaFreeroamClient.updateCursorState = updateCursorState
@@ -414,9 +445,26 @@ local function applyStatusToUI(data)
     end
 end
 
-local function setPadControlsLocked(locked)
+local function isLocalPlayerInVehicle()
+    if type(isPedInVehicle) == "function" then
+        return isPedInVehicle(localPlayer) == true
+    end
+    if type(getPedOccupiedVehicle) == "function" then
+        return isElement(getPedOccupiedVehicle(localPlayer))
+    end
+    return false
+end
+
+local function setPadControlsLocked(locked, overrideInVeh)
     for i = 1, #PAD_LOCKED_CONTROLS do
         GtasaFreeroamClient.lockControl("pad_menu", PAD_LOCKED_CONTROLS[i], locked)
+    end
+    local inVeh = (overrideInVeh ~= nil) and (overrideInVeh == true) or isLocalPlayerInVehicle()
+    for i = 1, #PAD_FOOT_MOVEMENT_CONTROLS do
+        GtasaFreeroamClient.lockControl("pad_menu", PAD_FOOT_MOVEMENT_CONTROLS[i], locked and (not inVeh))
+    end
+    for i = 1, #PAD_VEH_STEER_CONTROLS do
+        GtasaFreeroamClient.lockControl("pad_menu", PAD_VEH_STEER_CONTROLS[i], locked and inVeh)
     end
 end
 
@@ -1535,10 +1583,22 @@ end
 local function readPadAxisXY()
     local ax, ay = 0, 0
     if type(getAnalogControlState) == "function" then
-        local fwd = getAnalogControlState("forwards") or 0
-        local back = getAnalogControlState("backwards") or 0
-        local left = getAnalogControlState("left") or 0
-        local right = getAnalogControlState("right") or 0
+        local fwd = getAnalogControlState("forwards", true) or 0
+        local back = getAnalogControlState("backwards", true) or 0
+        local left = getAnalogControlState("left", true) or 0
+        local right = getAnalogControlState("right", true) or 0
+        if isLocalPlayerInVehicle() then
+            local sFwd = getAnalogControlState("steer_forward", true) or 0
+            local sBack = getAnalogControlState("steer_back", true) or 0
+            local vLeft = getAnalogControlState("vehicle_left", true) or 0
+            local vRight = getAnalogControlState("vehicle_right", true) or 0
+            if math.abs(vRight - vLeft) > math.abs(right - left) then
+                left, right = vLeft, vRight
+            end
+            if math.abs(sFwd - sBack) > math.abs(fwd - back) then
+                fwd, back = sFwd, sBack
+            end
+        end
         ax = right - left
         ay = fwd - back
     end
@@ -1851,6 +1911,19 @@ addEventHandler("onClientResourceStart", resourceRoot, function()
     end)
 
     addCommandHandler("menu", toggleModMenu)
+
+    addEventHandler("onClientPlayerVehicleEnter", localPlayer, function()
+        if padMenuOpen then
+            setPadControlsLocked(true, true)
+        end
+    end)
+    addEventHandler("onClientPlayerVehicleExit", localPlayer, function()
+        if padMenuOpen then
+            setPadControlsLocked(true, false)
+        end
+    end)
+
+    syncOverlayElementData(false)
 end)
 
 addEventHandler("onClientResourceStop", resourceRoot, function()
@@ -1862,5 +1935,6 @@ addEventHandler("onClientResourceStop", resourceRoot, function()
         mainWin = nil
     end
     showCursor(false, false)
+    syncOverlayElementData(false)
     local _ = lastStatus
 end)
