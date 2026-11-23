@@ -25,7 +25,7 @@ The checkout already has user-owned uncommitted changes in `gtasa_police`, other
 
 - [ ] **Step 1: Add focused failing tests**
 
-Cover a dedicated 70 m police perception radius without changing `MAX_LOS_DISTANCE`; the transition from search to evading only after more than 2 seconds without fresh LOS; normal 80–160 m spawn selection and the full star-profile vehicle cap while searching/visible; evasion spawns using the 180–300 m ring and at least 180 m from every player; the evasion cap `max(1, floor(profile.maxVehicles / 2))`; existing units remaining active; and a visible target retaining normal reinforcements when another target in the cluster is evading.
+Cover a dedicated 70 m police perception radius without changing `MAX_LOS_DISTANCE`; the transition from search to evading only after more than 2 seconds without fresh LOS; normal 80–160 m spawn selection and the full star-profile vehicle cap while searching/visible; evasion spawns using the 180–300 m ring and at least 180 m from every player; the evasion spawn ceiling `max(1, floor(profile.maxVehicles / 2))` on total active units, with no despawn when an existing cluster is already above that ceiling; and a visible target retaining normal reinforcements when another target in the cluster is evading.
 
 - [ ] **Step 2: Run the police suite and confirm the new cases fail**
 
@@ -34,7 +34,7 @@ Expected: the new tests fail for missing perception/evasion policy while existin
 
 - [ ] **Step 3: Implement the smallest policy and server wiring**
 
-Add constants for perception and evasion spawn range. Keep `MAX_LOS_DISTANCE` at 120 m for unrelated validation. Apply the perception radius in server police LOS acceptance and fresh-LOS checks. Resolve the target's validated chase/search/evading state before selecting spawn radius and unit budget. For evading targets, pass 180 m as the player-distance minimum, use the 180–300 m candidate ring, and cap new units at half the star-profile maximum rounded down with a floor of one. Preserve current units and normal handling for visible targets. Update `docs/COMMANDS.md` to describe the two-second transition and phase-aware reinforcement behavior. Leave the client-side LOS clamp to Task 2 because it shares `c_police_sync.lua` with the HUD and Rhino changes.
+Add constants for perception and evasion spawn range. Keep `MAX_LOS_DISTANCE` at 120 m for unrelated validation. Apply the perception radius in server police LOS acceptance and fresh-LOS checks. Resolve the target's validated chase/search/evading state before selecting spawn radius and unit budget. For evasion-only clusters, pass 180 m as the player-distance minimum, use the 180–300 m candidate ring, and cap future spawning at half the star-profile maximum rounded down with a floor of one total active unit; if existing units already exceed that ceiling, leave them in place and spawn none. Preserve normal handling for visible targets. Update `docs/COMMANDS.md` to describe the two-second transition and phase-aware reinforcement behavior. Leave the client-side LOS clamp to Task 2 because it shares `c_police_sync.lua` with the HUD and Rhino changes.
 
 - [ ] **Step 4: Re-run the focused police suite**
 
