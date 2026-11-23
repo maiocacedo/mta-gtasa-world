@@ -45,12 +45,13 @@ Expected: all police tests pass, including the new boundary, cluster, and preser
 
 **Files:**
 - Modify: `resources/[gtasa-world]/gtasa_police/client/c_police_sync.lua`
+- Modify: `resources/[gtasa-world]/gtasa_police/server/s_main.lua` only if the verified fallback needs server-side projectile/impact validation
 - Test: `tests/gtasa_police/test_police.lua`
-- Modify `tests/harness/mta_mock.lua` only if a new MTA API mock is needed
+- Modify: `tests/harness/mta_mock.lua` only if a new MTA API mock is needed
 
 - [ ] **Step 1: Add focused failing tests**
 
-Extend the current evade HUD test to record draw rectangle/text coordinates and assert the banner's right edge aligns to the native wanted-star anchor, the scaled vertical gap is 6 px at 1280×720, and the layout scales at another resolution without hiding/replacing native stars. Extend the Rhino client test to distinguish eligibility gates, successful control/projectile creation, and rejected shots; assert only the selected local Syncer creates one visible shot per target and cooldown is respected.
+Extend the current evade HUD test to record draw rectangle/text coordinates and assert the banner's right edge aligns to the native wanted-star anchor, the scaled vertical gap is 6 px at 1280×720, and the layout scales at another resolution without hiding/replacing native stars. Add a client case where the raycast sees a target beyond 70 m and confirm it is not treated as current LOS. Extend the Rhino client/server tests to distinguish eligibility gates, successful control/projectile creation, and rejected shots; assert only the selected local Syncer creates one visible shot per target and cooldown is respected. If server-side event validation is added, test spoofed sender, wrong Syncer, wrong target/space, range/LOS rejection, and cooldown.
 
 - [ ] **Step 2: Run the focused police suite and confirm new cases fail**
 
@@ -59,7 +60,7 @@ Expected: the new HUD-coordinate and Rhino-shot outcome assertions fail before i
 
 - [ ] **Step 3: Implement HUD placement and the verified Rhino mechanism**
 
-Draw only the existing status banner beneath the native wanted-star group using a 1280×720 reference scale and 6 px vertical gap. Preserve existing text, colors, state, and expiration. Apply the shared 70 m perception radius to the client Syncer's raycast result before using it as current sight, so driving and firing stop treating distant visible targets as detected. For Rhino, expose enough local diagnostic state to identify failed gates and whether `vehicle_fire` was accepted. Confirm native NPC-driver output first. If it still emits no projectile, use only an API-supported syncer-owned shot path with a server-validated intended target and impact; preserve LOS, range, aim error, cooldown, and one-shot-per-target limits. Do not create one projectile per client or attribute an unchecked hit to the local player.
+Draw only the existing status banner beneath the native wanted-star group using a 1280×720 reference scale and 6 px vertical gap. Preserve existing text, colors, state, and expiration. Apply the shared 70 m perception radius to the client Syncer's raycast result before using it as current sight, so driving and firing stop treating distant visible targets as detected. For Rhino, expose enough local diagnostic state to identify failed gates and whether `vehicle_fire` was accepted. Confirm native NPC-driver output first. If it still emits no projectile, use only an API-supported syncer-owned shot path with a server-validated intended target and impact. Any new remote event must validate `client`, active police Rhino ownership, current ped/vehicle Syncer, eligible target, interior/dimension, LOS, range, cooldown, and one-shot-per-target. Do not create one projectile per client or attribute an unchecked hit to the local player.
 
 - [ ] **Step 4: Re-run the focused police suite**
 
