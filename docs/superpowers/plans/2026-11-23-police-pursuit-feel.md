@@ -34,7 +34,7 @@ Expected: the new tests fail for missing perception/evasion policy while existin
 
 - [ ] **Step 3: Implement the smallest policy and server wiring**
 
-Add constants for perception and evasion spawn range. Keep `MAX_LOS_DISTANCE` at 120 m for unrelated validation. Apply the perception radius in police LOS acceptance and fresh-LOS checks only. Resolve the target's validated chase/search/evading state before selecting spawn radius and unit budget. For evading targets, pass 180 m as the player-distance minimum, use the 180–300 m candidate ring, and cap new units at half the star-profile maximum rounded down with a floor of one. Preserve current units and normal handling for visible targets. Update `docs/COMMANDS.md` to describe the two-second transition and phase-aware reinforcement behavior.
+Add constants for perception and evasion spawn range. Keep `MAX_LOS_DISTANCE` at 120 m for unrelated validation. Apply the perception radius in server police LOS acceptance and fresh-LOS checks. Resolve the target's validated chase/search/evading state before selecting spawn radius and unit budget. For evading targets, pass 180 m as the player-distance minimum, use the 180–300 m candidate ring, and cap new units at half the star-profile maximum rounded down with a floor of one. Preserve current units and normal handling for visible targets. Update `docs/COMMANDS.md` to describe the two-second transition and phase-aware reinforcement behavior. Leave the client-side LOS clamp to Task 2 because it shares `c_police_sync.lua` with the HUD and Rhino changes.
 
 - [ ] **Step 4: Re-run the focused police suite**
 
@@ -59,7 +59,7 @@ Expected: the new HUD-coordinate and Rhino-shot outcome assertions fail before i
 
 - [ ] **Step 3: Implement HUD placement and the verified Rhino mechanism**
 
-Draw only the existing status banner beneath the native wanted-star group using a 1280×720 reference scale and 6 px vertical gap. Preserve existing text, colors, state, and expiration. For Rhino, expose enough local diagnostic state to identify failed gates and whether `vehicle_fire` was accepted. Confirm native NPC-driver output first. If it still emits no projectile, use only an API-supported syncer-owned shot path with a server-validated intended target and impact; preserve LOS, range, aim error, cooldown, and one-shot-per-target limits. Do not create one projectile per client or attribute an unchecked hit to the local player.
+Draw only the existing status banner beneath the native wanted-star group using a 1280×720 reference scale and 6 px vertical gap. Preserve existing text, colors, state, and expiration. Apply the shared 70 m perception radius to the client Syncer's raycast result before using it as current sight, so driving and firing stop treating distant visible targets as detected. For Rhino, expose enough local diagnostic state to identify failed gates and whether `vehicle_fire` was accepted. Confirm native NPC-driver output first. If it still emits no projectile, use only an API-supported syncer-owned shot path with a server-validated intended target and impact; preserve LOS, range, aim error, cooldown, and one-shot-per-target limits. Do not create one projectile per client or attribute an unchecked hit to the local player.
 
 - [ ] **Step 4: Re-run the focused police suite**
 

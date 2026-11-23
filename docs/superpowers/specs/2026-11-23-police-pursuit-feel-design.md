@@ -23,7 +23,7 @@ Keep GTA's native wanted stars untouched. Move only the existing status banner t
 
 ### Detection and evasion reinforcements
 
-- Add a dedicated police perception radius of 70 m. Keep `MAX_LOS_DISTANCE` for unrelated server-side validations, including police-assault reporting.
+- Add a dedicated police perception radius of 70 m. Apply it to both the client Syncer's local LOS decision and server LOS acceptance/fresh-LOS validation. Keep `MAX_LOS_DISTANCE` for unrelated server-side validations, including police-assault reporting.
 - Keep normal spawns and normal reinforcement caps through the existing search phase. Enter the evasion spawn policy only when a target has had no fresh validated police LOS for more than 2 seconds and the state is `evading`.
 - For evading targets, select road nodes in a 180–300 m candidate ring and enforce the 180 m minimum distance against all players when choosing the node. The exact candidate list may be cluster-centered, but the final player-distance filter must prevent a cluster-center offset from producing a nearby spawn.
 - Cap additional evasion units at `max(1, floor(profile.maxVehicles / 2))`. This cap governs new spawns only; do not despawn police units already pursuing the player.
