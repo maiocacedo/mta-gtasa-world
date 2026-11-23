@@ -51,3 +51,10 @@ The Rhino must produce a visible shot that can affect its intended target while 
 ## Validation notes
 
 The repository already contains uncommitted local edits in the police resource and tests. Preserve those edits; review changes against the recorded pre-dispatch baseline. Use MTA 1.6 official behavior for turret radians, vehicle controls, and projectile synchronization rather than assuming GTA single-player NPC behavior transfers unchanged.
+
+### Execution record (2026-11-23)
+
+- Implemented and tested: native wanted stars remain untouched; the existing status banner uses a 6 px gap below the configured 1280×720 anchor; client and server police perception use the dedicated 70 m radius; evasion-only spawns use the farther ring and reduced ceiling after more than 2 seconds from the last positive LOS report. The anchor was asserted in coordinate tests but has not been compared to native stars in a live game screenshot.
+- Review caught and fixed a stale-report timing bug: an expiring cached LOS report no longer refreshes the sighting clock. A regression test covers a positive report followed by an abrupt report stop.
+- Rhino output remains unresolved. The local controller records the eligibility gate and `vehicle_fire` return, but an accepted control call does not prove a shell was emitted. The consulted MTA APIs do not establish a safe, synchronized NPC projectile path here: [setPedControlState](https://wiki.multitheftauto.com/wiki/SetPedControlState), [onVehicleWeaponFire](https://wiki.multitheftauto.com/wiki/OnVehicleWeaponFire), [createProjectile](https://wiki.multitheftauto.com/wiki/CreateProjectile). Do not treat acceptance criterion 6 as complete until a real runtime confirms a visible, target-bounded shot or a validated alternative is implemented.
+- Full repository gates pass: metadata validation, 33 Python tests, Lua syntax/lint, and 270 Lua tests. No live-game projectile validation was available.
