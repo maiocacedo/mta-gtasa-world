@@ -247,14 +247,14 @@ local function installMocks(opts)
 
     local centerX = opts.centerX or 2495
     local centerY = opts.centerY or -1688
-    local nodesById, orderedNodes = buildRingGraph(centerX, centerY, opts.nodeCount or 24, opts.ringRadius or 200)
+    local nodesById, orderedNodes = buildRingGraph(centerX, centerY, opts.nodeCount or 24, opts.ringRadius or 120)
 
     if type(opts.extraRings) == "table" then
         local idBase = 2000
         for rIdx = 1, #opts.extraRings do
             local ring = opts.extraRings[rIdx]
             local count = ring.count or 16
-            local rad = ring.radius or 200
+            local rad = ring.radius or 120
             local cId = idBase + 999
             local centerNode = {
                 id = cId,
@@ -323,26 +323,6 @@ local function installMocks(opts)
             end
         end
         return best
-    end)
-
-    mock.registerExport("gtasa_nav", "getNextNode", function(_nodeType, curId, prevId, _preferredHeading)
-        local cur = nodesById[curId]
-        if not cur or type(cur.neighbors) ~= "table" then
-            return nil
-        end
-        for i = 1, #cur.neighbors do
-            local nid = cur.neighbors[i]
-            if nid ~= prevId and nid ~= 999 and nodesById[nid] then
-                return nodesById[nid]
-            end
-        end
-        for i = 1, #cur.neighbors do
-            local nid = cur.neighbors[i]
-            if nodesById[nid] then
-                return nodesById[nid]
-            end
-        end
-        return nil
     end)
 
     mock.registerExport("gtasa_nav", "findPath", function(nodeType, startId, goalId, maxSteps, allowWrongWay)
@@ -544,31 +524,31 @@ describe("gtasa_police :: shared data & pure logic", function()
         assert_eq(p1CS.pedSkin, 283)
 
         local p2 = Logic.getEscalationProfile(2, "LS", true)
-        assert_eq(p2.maxVehicles, 3)
+        assert_eq(p2.maxVehicles, 2)
         assert_eq(p2.weapons, { 22, 25 })
         assert_eq(p2.decayMs, 75000)
 
         local p3 = Logic.getEscalationProfile(3, "LS", true)
-        assert_eq(p3.maxVehicles, 8)
+        assert_eq(p3.maxVehicles, 2)
         assert_true(p3.intercept)
         assert_eq(p3.weapons, { 25, 29 })
         assert_eq(p3.decayMs, 150000)
 
         local p4 = Logic.getEscalationProfile(4, "LS", true)
-        assert_eq(p4.maxVehicles, 6)
+        assert_eq(p4.maxVehicles, 2)
         assert_eq(p4.pedSkin, 285)
         assert_eq(p4.vehicleModels, { 427, 596 })
         assert_eq(p4.weapons, { 29, 31 })
         assert_eq(p4.decayMs, 150000)
 
         local p5 = Logic.getEscalationProfile(5, "SF", true)
-        assert_eq(p5.maxVehicles, 8)
+        assert_eq(p5.maxVehicles, 2)
         assert_eq(p5.pedSkin, 286)
         assert_eq(p5.vehicleModels, { 490 })
         assert_eq(p5.weapons, { 31, 29 })
 
         local p6WithRhino = Logic.getEscalationProfile(6, "LV", true)
-        assert_eq(p6WithRhino.maxVehicles, 12)
+        assert_eq(p6WithRhino.maxVehicles, 2)
         assert_eq(p6WithRhino.pedSkin, 287)
         assert_eq(p6WithRhino.weapons, { 29, 31 })
         assert_eq(p6WithRhino.vehicleModels, { 470, 433, 432 })
@@ -805,141 +785,6 @@ describe("gtasa_police :: shared data & pure logic", function()
         assert_true(d3b)
         assert_eq(s3b, 2)
     end)
-
-    it("scales search radius (160..450m), evade time (0.5x vehicle swap), and enforces Search Zone escape", function()
-        local Data, Logic = loadLogicModule()
-
-        -- Verify updated radii and constants
-        assert_eq(Data.SPAWN_MIN_RADIUS, 130)
-        assert_eq(Data.SPAWN_MAX_RADIUS, 240)
-        assert_eq(Data.DESPAWN_RADIUS, 320)
-        assert_eq(Data.CLUSTER_RADIUS, 300)
-        assert_eq(Data.REINFORCEMENT_COOLDOWN_MS, 8000)
-        assert_eq(Data.SPAWN_LOS_PAUSE_MS, 4000)
-        assert_eq(Data.PATROL_MAX_PER_REGION, 5)
-        assert_eq(Data.PATROL_SPAWN_MIN_RADIUS, 90)
-        assert_eq(Data.PATROL_SPAWN_MAX_RADIUS, 210)
-        assert_eq(Data.PATROL_DESPAWN_RADIUS, 500)
-        assert_near(Data.CLEAR_DESPAWN_DIST, 120.0, 1e-6)
-        assert_near(Data.EVADE_NEAR_COP_DIST, 120.0, 1e-6)
-
-        -- Search radius scales strictly 1..6
-        assert_eq(Data.getSearchRadius(1), 160)
-        assert_eq(Data.getSearchRadius(2), 210)
-        assert_eq(Data.getSearchRadius(3), 260)
-        assert_eq(Data.getSearchRadius(4), 320)
-        assert_eq(Data.getSearchRadius(5), 380)
-        assert_eq(Data.getSearchRadius(6), 450)
-
-        -- Evade times and 0.5x bonus on vehicle swap
-        assert_eq(Data.getEvadeTimeMs(1, false), 18000)
-        assert_eq(Data.getEvadeTimeMs(1, true), 9000)
-        assert_eq(Data.getEvadeTimeMs(2, false), 25000)
-        assert_eq(Data.getEvadeTimeMs(2, true), 12500)
-        assert_eq(Data.getEvadeTimeMs(3, false), 35000)
-        assert_eq(Data.getEvadeTimeMs(3, true), 17500)
-        assert_eq(Data.getEvadeTimeMs(6, false), 65000)
-        assert_eq(Data.getEvadeTimeMs(6, true), 32500)
-
-        local st = Logic.createState()
-        Logic.setWantedLevel(st, "p1", 3, 1000)
-        Logic.updateLastKnownPosition(st, "p1", 1000, 1000, 13.5, 1000, "car_A")
-
-        -- 1) Staying inside Search Zone (< 260m from LKP) NEVER evades, even after 120s!
-        local decIn, sIn, stIn = Logic.updateEscapeDecay(st, "p1", false, 121000, 1100, 1000, 200, "car_A")
-        assert_false(decIn)
-        assert_eq(sIn, 3)
-        assert_eq(stIn.phase, "search")
-        assert_eq(stIn.remainingDist, 160)
-
-        -- 2) Outside Search Zone (> 260m) BUT with cop < 120m away STILL does NOT advance evade!
-        local decNear, sNear, stNear = Logic.updateEscapeDecay(st, "p1", false, 160000, 1300, 1000, 90, "car_A")
-        assert_false(decNear)
-        assert_eq(sNear, 3)
-        assert_eq(stNear.phase, "search")
-        assert_eq(stNear.remainingDist, 90, "outside LKP radius, show nearest cop distance")
-
-        -- 3) Outside Search Zone AND no cop < 120m: same vehicle takes full 35000ms, then clears ALL 3 stars at once!
-        local decMid, sMid, stMid = Logic.updateEscapeDecay(st, "p1", false, 180000, 1300, 1000, 200, "car_A")
-        assert_false(decMid)
-        assert_eq(sMid, 3)
-        assert_eq(stMid.phase, "evading")
-        assert_false(stMid.vehicleSwapped)
-        assert_eq(stMid.remainingSec, 15)
-
-        local decDone, sDone, stDone = Logic.updateEscapeDecay(st, "p1", false, 195000, 1300, 1000, 200, "car_A")
-        assert_true(decDone)
-        assert_eq(sDone, 0)
-        assert_eq(stDone.phase, "escaped")
-        assert_nil(st.players["p1"])
-
-        -- 4) Vehicle swap outside Search Zone halves evade time (3* -> 17500ms instead of 35000ms)
-        Logic.setWantedLevel(st, "p2", 3, 1000)
-        Logic.updateLastKnownPosition(st, "p2", 1000, 1000, 13.5, 1000, "car_A")
-        -- Leave Search Zone in car_B at t=11000 (dt=10000ms) -> swapped = true, remaining = 8s
-        local decSw1, sSw1, stSw1 = Logic.updateEscapeDecay(st, "p2", false, 11000, 1300, 1000, 200, "car_B")
-        assert_false(decSw1)
-        assert_eq(sSw1, 3)
-        assert_eq(stSw1.phase, "evading")
-        assert_true(stSw1.vehicleSwapped)
-        assert_eq(stSw1.remainingSec, 8)
-        -- 7500ms more -> 17500ms total -> fully escaped!
-        local decSw2, sSw2, stSw2 = Logic.updateEscapeDecay(st, "p2", false, 18500, 1300, 1000, 200, "car_B")
-        assert_true(decSw2)
-        assert_eq(sSw2, 0)
-        assert_eq(stSw2.phase, "escaped")
-
-        -- 5) Entering a car out of sight after being seen on foot also grants vehicleSwapped = true
-        Logic.setWantedLevel(st, "p3", 1, 1000)
-        Logic.updateLastKnownPosition(st, "p3", 1000, 1000, 13.5, 1000, nil)
-        local decFoot, sFoot, stFoot = Logic.updateEscapeDecay(st, "p3", false, 10000, 1200, 1000, 200, "car_C")
-        assert_true(decFoot) -- 9000ms == 0.5 * 18000ms!
-        assert_eq(sFoot, 0)
-        assert_true(stFoot.vehicleSwapped)
-
-        -- 6) Regaining LOS updates LKP, resets vehicleSwapped and evadeElapsedMs, and returns phase="chase"
-        Logic.setWantedLevel(st, "p4", 2, 1000)
-        Logic.updateLastKnownPosition(st, "p4", 1000, 1000, 13.5, 1000, "car_A")
-        Logic.updateEscapeDecay(st, "p4", false, 11000, 1250, 1000, 200, "car_B")
-        local decLos, sLos, stLos = Logic.updateEscapeDecay(st, "p4", true, 12000, 1250, 1000, 30, "car_B")
-        assert_false(decLos)
-        assert_eq(sLos, 2)
-        assert_eq(stLos.phase, "chase")
-        assert_false(stLos.vehicleSwapped)
-        assert_near(st.players["p4"].lastKnownX, 1250, 1e-4)
-
-        -- 7) shouldPauseReinforcements pauses after >= 4000ms without LOS
-        assert_false(Logic.shouldPauseReinforcements(st, "p4", 15999))
-        assert_true(Logic.shouldPauseReinforcements(st, "p4", 16000))
-    end)
-
-    it("pauses elapsed evade time while a wanted player is inside an interior", function()
-        local _, Logic = loadLogicModule()
-        local st = Logic.createState()
-        Logic.setWantedLevel(st, "p1", 1, 1000)
-        Logic.updateLastKnownPosition(st, "p1", 1000, 1000, 13.5, 1000, "car_A")
-
-        local decayed = Logic.updateEscapeDecay(st, "p1", false, 3000, 1300, 1000, 200, "car_A")
-        assert_false(decayed)
-        assert_eq(st.players["p1"].evadeElapsedMs, 2000)
-
-        Logic.pauseEscapeDecay(st, "p1", 4000)
-        Logic.pauseEscapeDecay(st, "p1", 24000)
-        local decayedAfterExit, stars, status = Logic.updateEscapeDecay(
-            st,
-            "p1",
-            false,
-            25000,
-            1300,
-            1000,
-            200,
-            "car_A"
-        )
-        assert_false(decayedAfterExit, "time in an interior must not count toward escape")
-        assert_eq(stars, 1)
-        assert_eq(status.phase, "evading")
-        assert_eq(status.remainingSec, 15, "only the 1s outside interval should be added")
-    end)
 end)
 
 -- ============================================================================
@@ -1057,16 +902,16 @@ describe("gtasa_police :: server adapter integration", function()
         end
 
         -- Escalate to 3* -> calls findPath for interception
-        -- Move player >320m away from all nodes so idle units despawn cleanly before fresh escalation test
+        -- Move player >190m away so idle units despawn cleanly before fresh escalation test
         clearWantedLevel(p, "reset")
-        setElementPosition(p, 3200, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         setElementPosition(p, 2495, -1688, 13.5)
 
         setWantedLevel(p, 3, "test")
         mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 8)
+        assert_eq(getActivePoliceCount(), 2)
         assert_true(#env.findPathCalls > 0)
         assert_true(env.findPathCalls[1].allowWrongWay == true)
 
@@ -1080,13 +925,13 @@ describe("gtasa_police :: server adapter integration", function()
 
         -- Escalate to 6* with enable_army_rhino = false -> NO Rhino (432)
         clearWantedLevel(p, "reset")
-        setElementPosition(p, 3200, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         setElementPosition(p, 2495, -1688, 13.5)
         setWantedLevel(p, 6, "test")
         mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 12)
+        assert_eq(getActivePoliceCount(), 2)
 
         local hasRhinoOff = false
         for _, v in ipairs(getElementsByType("vehicle")) do
@@ -1099,7 +944,7 @@ describe("gtasa_police :: server adapter integration", function()
         -- Toggle enable_army_rhino = true via gtasa:onConfigChanged -> Rhino (432) included!
         triggerEvent("gtasa:onConfigChanged", resourceRoot, "enable_army_rhino", true)
         clearWantedLevel(p, "reset")
-        setElementPosition(p, 3200, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         setElementPosition(p, 2495, -1688, 13.5)
@@ -1208,21 +1053,16 @@ describe("gtasa_police :: server adapter integration", function()
         end
     )
 
-    it("enforces Search Zone escape, LKP reset on LOS, vehicle swap halving, and evadeStatus HUD events", function()
+    it("decays stars via server tick (45s/75s/150s) and resets decay timer on Syncer LOS sighting", function()
         installMocks()
         loadServerMain()
 
         local p = mock.createPlayer("Escaper", "SERE", { pos = { 2495, -1688, 13.5 } })
-        local carA = createVehicle(411, 2495, -1688, 13.5)
-        local carB = createVehicle(415, 2950, -1688, 13.5)
-        warpPedIntoVehicle(p, carA, 0)
-
         setWantedLevel(p, 1, "test")
-        mock.clearClientEvents()
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 2)
 
-        -- Grab a cop within valid LOS distance (<= 120m)
+        -- Grab a cop within valid LOS distance (<= 120m) to send LOS at 40s (before 45s decay)
         local cop = nil
         for _, ped in ipairs(getElementsByType("ped")) do
             if isPolicePed(ped) then
@@ -1233,125 +1073,34 @@ describe("gtasa_police :: server adapter integration", function()
         setElementPosition(cop, 2520, -1688, 13.5)
         mock.setElementSyncer(cop, p)
 
-        -- Staying inside Search Zone (< 160m from LKP 2495,-1688) does NOT evade even after 30s!
-        mock.advanceTime(30000)
+        mock.advanceTime(40000)
         assert_eq(getWantedLevel(p), 1)
-
-        local sawSearchHud = false
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:police:evadeStatus" and ev.target == p and ev.args[1].phase == "search" then
-                sawSearchHud = true
-                break
-            end
-        end
-        assert_true(sawSearchHud, "player inside Search Zone without LOS must receive phase='search' HUD update")
-
-        -- Report LOS -> updates LKP & sends phase='chase'
-        mock.clearClientEvents()
         mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
-        mock.advanceTime(500)
-        assert_eq(getWantedLevel(p), 1)
-        local sawChaseHud = false
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:police:evadeStatus" and ev.target == p and ev.args[1].phase == "chase" then
-                sawChaseHud = true
-                break
-            end
-        end
-        assert_true(sawChaseHud, "fresh LOS sighting must emit phase='chase' HUD update")
 
-        -- Move outside Search Zone (> 160m from LKP & > 120m from all cops), keeping carA -> evades in 18s!
-        setElementPosition(carA, 3200, -1688, 13.5)
-        setElementPosition(p, 3200, -1688, 13.5)
-        mock.clearClientEvents()
-        mock.advanceTime(10000) -- 10s elapsed (after 2s LOS expire -> ~8s evading)
+        -- Another 40s passes without LOS -> still 1* because sighting reset clock!
+        mock.advanceTime(40000)
         assert_eq(getWantedLevel(p), 1)
-        local sawEvadingHud = false
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:police:evadeStatus" and ev.target == p and ev.args[1].phase == "evading" then
-                sawEvadingHud = true
-                break
-            end
-        end
-        assert_true(sawEvadingHud, "outside Search Zone without LOS must emit phase='evading'")
 
-        mock.advanceTime(12000) -- past 18s -> all stars cleared & HUD cleared!
+        -- Remaining 6s without LOS -> decays to 0* (units go idle while within 190m, then despawn >190m!)
+        mock.advanceTime(6000)
         assert_eq(getWantedLevel(p), 0)
-        assert_eq(getActivePoliceCount(), 0) -- > 120m clear despawn!
-
-        -- 2* with vehicle swap (carA -> carB) outside Search Zone evades in 12.5s (0.5x of 25s)!
-        setElementPosition(carA, 2495, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
+        mock.advanceTime(500)
+        assert_eq(getActivePoliceCount(), 0)
         setElementPosition(p, 2495, -1688, 13.5)
+
+        -- 2* decays to 1* after 75s without LOS; 3* decays to 2* after 150s without LOS
         setWantedLevel(p, 2, "test")
-        mock.advanceTime(500)
-        -- Swap to carB far outside 210m Search Zone (> 450m away)
-        warpPedIntoVehicle(p, carB, 0)
-        setElementPosition(carB, 3200, -1688, 13.5)
-        setElementPosition(p, 3200, -1688, 13.5)
-        mock.advanceTime(11000)
+        mock.advanceTime(74000)
         assert_eq(getWantedLevel(p), 2)
-        mock.advanceTime(2500) -- 13.5s total (>= 12.5s swapped evade time, < 25s normal time)
-        assert_eq(getWantedLevel(p), 0)
-    end)
+        mock.advanceTime(1500)
+        assert_eq(getWantedLevel(p), 1)
 
-    it("preserves wanted levels and exterior LKPs while players are inside interiors", function()
-        installMocks()
-        loadServerMain()
-
-        local p1 = mock.createPlayer("InteriorWanted", "SERINT1", { pos = { 2495, -1688, 13.5 } })
-        setWantedLevel(p1, 1, "interior_entry")
-        mock.advanceTime(500)
-
-        -- Hiding in an interior must pause, not consume, the exterior escape timer.
-        setElementInterior(p1, 1)
-        setElementPosition(p1, 285.8, -41.5, 1001.5)
-        local indoorCop = nil
-        for _, ped in ipairs(getElementsByType("ped")) do
-            if isPolicePed(ped) then
-                indoorCop = ped
-                break
-            end
-        end
-        assert_not_nil(indoorCop)
-        setElementInterior(indoorCop, 1)
-        setElementPosition(indoorCop, 286.8, -41.5, 1001.5)
-        mock.setElementSyncer(indoorCop, p1)
-        mock.triggerServerEvent(p1, "gtasa:police:reportLOS", resourceRoot, indoorCop, p1, true)
-        mock.advanceTime(20000)
-        assert_eq(getWantedLevel(p1), 1, "interior coordinates must not clear exterior wanted stars")
-
-        -- Returning at the original LKP must still be inside the search zone.
-        setElementInterior(p1, 0)
-        setElementPosition(p1, 2495, -1688, 13.5)
-        mock.clearClientEvents()
-        mock.advanceTime(500)
-        local p1Evaded = false
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:police:evadeStatus" and ev.target == p1
-                and ev.args[1].phase == "evading" then
-                p1Evaded = true
-            end
-        end
-        assert_false(p1Evaded, "the interior visit must not replace the exterior LKP")
-
-        -- Wanted status first acquired indoors has no valid street LKP until exit.
-        local p2 = mock.createPlayer("RobberyInterior", "SERINT2", { pos = { 285.8, -41.5, 1001.5 } })
-        setElementInterior(p2, 1)
-        setWantedLevel(p2, 6, "interior_robbery")
-        mock.advanceTime(20000)
-        assert_eq(getWantedLevel(p2), 6, "interior robbery stars must not decay against an invalid LKP")
-
-        setElementInterior(p2, 0)
-        setElementPosition(p2, 2495, -1688, 13.5)
-        mock.clearClientEvents()
-        mock.advanceTime(500)
-        local p2Phase = nil
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:police:evadeStatus" and ev.target == p2 then
-                p2Phase = ev.args[1].phase
-            end
-        end
-        assert_eq(p2Phase, "search", "the first exterior LKP must initialize on exit")
+        setWantedLevel(p, 3, "test")
+        mock.advanceTime(149000)
+        assert_eq(getWantedLevel(p), 3)
+        mock.advanceTime(1500)
+        assert_eq(getWantedLevel(p), 2)
     end)
 
     it("cleans up slots and units on cop death, police vehicle explosion, Wasted, and player Quit", function()
@@ -1402,7 +1151,7 @@ describe("gtasa_police :: server adapter integration", function()
         -- Quit while wanted cleans up completely with zero leaked slots or elements
         setWantedLevel(p, 2, "test")
         mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 3)
+        assert_eq(getActivePoliceCount(), 2)
 
         triggerEvent("onPlayerQuit", p)
         assert_eq(getWantedLevel(p), 0)
@@ -1518,7 +1267,7 @@ describe("gtasa_police :: server adapter integration", function()
 
         mock.clearClientEvents()
         mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 4)
+        assert_eq(getActivePoliceCount(), 2)
 
         -- Verify round-robin primary targets (both pA and pB assigned) AND targets list contains both
         local sawTargetA = false
@@ -1587,7 +1336,7 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(getWantedLevel(pB), 3, "accomplice must remain wanted in combat (no Busted)")
     end)
 
-    it("[B3] rebinds unit clusterId when coop wanted players separate >300m so neither starves", function()
+    it("[B3] rebinds unit clusterId when coop wanted players separate >200m so neither starves", function()
         local env = installMocks({
             useRealPool = true,
             maxVehicles = 12,
@@ -1595,7 +1344,7 @@ describe("gtasa_police :: server adapter integration", function()
             centerX = 2495,
             centerY = -1688,
             extraRings = {
-                { cx = 3100, cy = -1688, count = 16, radius = 200 },
+                { cx = 3100, cy = -1688, count = 16, radius = 120 },
             },
         })
         loadServerMain()
@@ -1607,38 +1356,23 @@ describe("gtasa_police :: server adapter integration", function()
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 2)
 
-        -- Separate B > 300m away (605m) and move one existing unit to follow B
+        -- Separate B > 200m away (605m) and move one existing unit to follow B
         setElementPosition(pB, 3100, -1688, 13.5)
         local movedVeh = nil
-        local copA = nil
         for _, v in ipairs(getElementsByType("vehicle")) do
             if isPoliceVehicle(v) then
-                if not movedVeh then
-                    movedVeh = v
-                    setElementPosition(v, 3120, -1688, 13.5)
-                    local occs = getVehicleOccupants(v)
-                    for _, occ in pairs(occs) do
-                        setElementPosition(occ, 3120, -1688, 13.5)
-                    end
-                else
-                    setElementPosition(v, 2515, -1688, 13.5)
-                    copA = getVehicleOccupant(v, 0)
-                    if copA then
-                        setElementPosition(copA, 2515, -1688, 13.5)
-                    end
+                movedVeh = v
+                setElementPosition(v, 3120, -1688, 13.5)
+                local occs = getVehicleOccupants(v)
+                for _, occ in pairs(occs) do
+                    setElementPosition(occ, 3120, -1688, 13.5)
                 end
+                break
             end
         end
         assert_not_nil(movedVeh)
-        assert_not_nil(copA)
-        mock.setElementSyncer(copA, pA)
 
-        -- Keep LOS fresh on pA while 8s reinforcement cooldown elapses for cluster_1
         mock.advanceTime(500)
-        for _ = 1, 8 do
-            mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
-            mock.advanceTime(1000)
-        end
 
         -- Both clusters should now have 2 units each (total 4 units), and cluster_2 must have police slots!
         assert_eq(getActivePoliceCount(), 4)
@@ -1653,7 +1387,7 @@ describe("gtasa_police :: server adapter integration", function()
             centerX = 2495,
             centerY = -1688,
             extraRings = {
-                { cx = 3100, cy = -1688, count = 12, radius = 200 },
+                { cx = 3100, cy = -1688, count = 12, radius = 120 },
             },
         })
         loadServerMain()
@@ -1669,7 +1403,7 @@ describe("gtasa_police :: server adapter integration", function()
         for _, ped in ipairs(getElementsByType("ped")) do
             if isPolicePed(ped) then
                 local cx = getElementPosition(ped)
-                if cx < 2750 then
+                if cx < 2700 then
                     copA = ped
                     break
                 end
@@ -1678,32 +1412,28 @@ describe("gtasa_police :: server adapter integration", function()
         assert_not_nil(copA)
         mock.setElementSyncer(copA, pA)
 
-        -- 1) Target outside unit's eligibleTargets (pFar) -> spoofed LOS rejected, pFar evades outside Search Zone!
-        setElementPosition(pFar, 3600, -1688, 13.5) -- > 160m from LKP (3100) and > 120m from cops
-        mock.advanceTime(12000)
+        -- 1) Target outside unit's eligibleTargets (pFar) -> rejected!
+        mock.advanceTime(40000)
         mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pFar, true)
-        mock.advanceTime(7000)
-        assert_eq(getWantedLevel(pFar), 0)
+        mock.advanceTime(6000)
+        assert_eq(getWantedLevel(pFar), 0) -- decayed because spoofed LOS was rejected!
 
         -- 2) Distance > 120m -> treated as false / rejected!
         setWantedLevel(pA, 1, "test")
-        setElementPosition(pA, 2900, -1688, 13.5) -- > 160m from LKP (2495) and > 120m from cops
-        setElementPosition(copA, 2700, -1688, 13.5) -- 200m away (> 120m)
-        mock.advanceTime(12000)
+        setElementPosition(copA, 2650, -1688, 13.5) -- 155m away (> 120m)
+        mock.advanceTime(40000)
         mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
-        mock.advanceTime(7000)
-        assert_eq(getWantedLevel(pA), 0)
+        mock.advanceTime(6000)
+        assert_eq(getWantedLevel(pA), 0) -- decayed because >120m LOS was rejected!
 
         -- 3) Different interior -> treated as false / rejected!
-        setElementPosition(pA, 2495, -1688, 13.5)
         setWantedLevel(pA, 1, "test")
-        setElementPosition(copA, 2897, -1688, 13.5)
-        setElementPosition(pA, 2900, -1688, 13.5) -- > 160m from LKP (2495)
+        setElementPosition(copA, 2497, -1688, 13.5) -- 2m away
         setElementInterior(pA, 1)
-        mock.advanceTime(12000)
+        mock.advanceTime(40000)
         mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
-        mock.advanceTime(7000)
-        assert_eq(getWantedLevel(pA), 1, "a rejected interior LOS report must not clear wanted stars indoors")
+        mock.advanceTime(6000)
+        assert_eq(getWantedLevel(pA), 0) -- decayed because interior mismatch was rejected!
     end)
 
     it("[B5] unlinks stolen police vehicle on seat 0 enter and keeps unit anchored on foot cops", function()
@@ -1741,19 +1471,19 @@ describe("gtasa_police :: server adapter integration", function()
         assert_true(isPolicePed(copDriver))
         assert_true(isPolicePed(copPass))
 
-        -- Player drives stolen cruiser > 320m away -> foot cops despawn cleanly!
+        -- Player drives stolen cruiser > 190m away -> foot cops despawn cleanly!
         clearWantedLevel(p, "escape")
-        setElementPosition(stolenVeh, 3200, -1688, 13.5)
-        setElementPosition(p, 3200, -1688, 13.5)
+        setElementPosition(stolenVeh, 2900, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         assert_eq(env.countPedSlots(), 0)
         -- Stolen vehicle is still occupied by player -> NOT destroyed
         assert_true(isElement(stolenVeh))
 
-        -- Player exits stolen vehicle and walks > 320m away -> empty stolen vehicle despawns (no leak!)
+        -- Player exits stolen vehicle and walks > 190m away -> empty stolen vehicle despawns (no leak!)
         removePedFromVehicle(p)
-        setElementPosition(p, 3600, -1688, 13.5)
+        setElementPosition(p, 3200, -1688, 13.5)
         mock.advanceTime(500)
         assert_false(isElement(stolenVeh))
     end)
@@ -1797,8 +1527,6 @@ describe("gtasa_police :: server adapter integration", function()
         assert_false(isElement(vehA))
 
         -- Also verify wreck cleanup when preserved passenger vehicle explodes instead of being abandoned
-        clearWantedLevel(p, "reset_b5")
-        mock.advanceTime(500)
         setElementPosition(p, 2495, -1688, 13.5)
         setWantedLevel(p, 1, "test")
         mock.advanceTime(500)
@@ -1867,9 +1595,9 @@ describe("gtasa_police :: server adapter integration", function()
         end
         assert_true(sawIdleMode)
 
-        -- Move player > 320m away from all cruisers -> all units despawn and release slots!
-        setElementPosition(car, 3200, -1688, 13.5)
-        setElementPosition(p, 3200, -1688, 13.5)
+        -- Move player > 190m away from all cruisers -> all units despawn and release slots!
+        setElementPosition(car, 3000, -1688, 13.5)
+        setElementPosition(p, 3000, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         assert_eq(env.countVehSlots(), 0)
@@ -2013,7 +1741,7 @@ describe("gtasa_police :: server adapter integration", function()
 
         -- Test failed warpPedIntoVehicle -> ped destroyed and slot released immediately!
         clearWantedLevel(p, "reset")
-        setElementPosition(p, 3200, -1688, 13.5)
+        setElementPosition(p, 2900, -1688, 13.5)
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 0)
         assert_eq(env.countPedSlots(), 0)
@@ -2043,7 +1771,7 @@ describe("gtasa_police :: server adapter integration", function()
             centerX = 2495,
             centerY = -1688,
             extraRings = {
-                { cx = 285.8, cy = -41.5, count = 12, radius = 200 },
+                { cx = 285.8, cy = -41.5, count = 12, radius = 120 },
             },
         })
         loadServerMain()
@@ -2061,7 +1789,7 @@ describe("gtasa_police :: server adapter integration", function()
         -- Player exits to Los Santos (interior 0) -> LSPD (596) spawns normally!
         setElementInterior(p, 0, 2495, -1688, 13.5)
         mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 4)
+        assert_eq(getActivePoliceCount(), 2)
         for _, v in ipairs(getElementsByType("vehicle")) do
             if isPoliceVehicle(v) then
                 assert_eq(getElementModel(v), 596)
@@ -2341,250 +2069,6 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(trueReleaseEvts[1].target, syncerB)
         assert_eq(trueReleaseEvts[1].args[1].ped, v2c0)
         assert_eq(trueReleaseEvts[1].args[1].mode, "release")
-    end)
-
-    it("spawns organic 0* patrols (sirens off), promotes them on crime, and clears reinforcements >120m on evade",
-        function()
-            local sirensState = {}
-            _G.setVehicleSirensOn = function(veh, flag)
-                sirensState[veh] = (flag == true)
-                return true
-            end
-
-            installMocks()
-            loadServerMain()
-
-            local p = mock.createPlayer("PatrolObs", "SERPAT", { pos = { 2495, -1688, 13.5 } })
-            mock.clearClientEvents()
-            mock.advanceTime(500)
-
-            -- 0* region maintains five organic patrol cruisers (sirens OFF, waypoints set)
-            assert_eq(getActivePoliceCount(), 5)
-            local patrolVehs = {}
-            for _, v in ipairs(getElementsByType("vehicle")) do
-                if isPoliceVehicle(v) then
-                    patrolVehs[#patrolVehs + 1] = v
-                    assert_false(sirensState[v], "organic 0* patrol must spawn with sirens OFF")
-                end
-            end
-            assert_eq(#patrolVehs, 5)
-
-            local sawPatrolMode = false
-            local sawPatrolWaypoints = false
-            for _, ev in ipairs(mock.getClientEvents()) do
-                if ev.name == "gtasa:policeSyncState" then
-                    local pl = ev.args[1]
-                    if pl and pl.mode == "patrol" then
-                        sawPatrolMode = true
-                        if type(pl.waypoints) == "table" and #pl.waypoints > 0 then
-                            sawPatrolWaypoints = true
-                        end
-                    end
-                end
-            end
-            assert_true(sawPatrolMode, "organic 0* police must sync with mode='patrol'")
-            assert_true(sawPatrolWaypoints, "organic 0* patrol must receive street waypoints")
-
-            -- Crime occurs (3*): 5 patrols join the chase and 3 reinforcements reach the 8-car cap.
-            mock.clearClientEvents()
-            setWantedLevel(p, 3, "test_patrol_promote")
-            mock.advanceTime(500)
-
-            assert_eq(getActivePoliceCount(), 8)
-            for _, v in ipairs(patrolVehs) do
-                assert_true(sirensState[v], "promoted patrol must activate sirens ON")
-            end
-
-            -- Identify reinforcement vehicles (non-patrol)
-            local patrolSet = {}
-            for i = 1, #patrolVehs do
-                patrolSet[patrolVehs[i]] = true
-            end
-            local reinfVehs = {}
-            for _, v in ipairs(getElementsByType("vehicle")) do
-                if isPoliceVehicle(v) and not patrolSet[v] then
-                    reinfVehs[#reinfVehs + 1] = v
-                    assert_true(sirensState[v], "reinforcement must spawn with sirens ON")
-                end
-            end
-            assert_eq(#reinfVehs, 3)
-
-            -- Position reinforcements at 140m (> CLEAR_DESPAWN_DIST 120m, < DESPAWN_RADIUS 320m) and clear stars
-            for i = 1, #reinfVehs do
-                setElementPosition(reinfVehs[i], 2495 + 140, -1688 + (i * 5), 13.5)
-            end
-            clearWantedLevel(p, "escaped")
-            mock.advanceTime(500)
-
-            -- Reinforcements > 120m despawn cleanly; organic patrols return to patrol with sirens OFF!
-            for _, rv in ipairs(reinfVehs) do
-                assert_false(isElement(rv), "reinforcement > 120m must despawn cleanly on 0*")
-            end
-            for _, pv in ipairs(patrolVehs) do
-                assert_true(isElement(pv), "organic patrol within 500m remains patrolling")
-                assert_false(sirensState[pv], "organic patrol turns sirens OFF when cluster returns to 0*")
-            end
-
-            _G.setVehicleSirensOn = nil
-        end
-    )
-
-    it("releases patrol units and regional quota when an unpromoted police cruiser is destroyed", function()
-        local env = installMocks({ useRealPool = true, maxVehicles = 10, maxPeds = 20 })
-        loadServerMain()
-
-        mock.createPlayer("PatrolWreck", "SERWRK", { pos = { 2495, -1688, 13.5 } })
-        mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 5)
-        assert_eq(env.countVehSlots(), 5)
-        assert_eq(env.countPedSlots(), 10)
-
-        local patrolVehs = {}
-        for _, veh in ipairs(getElementsByType("vehicle")) do
-            if isPoliceVehicle(veh) then
-                patrolVehs[#patrolVehs + 1] = veh
-            end
-        end
-        assert_eq(#patrolVehs, 5)
-
-        -- Both element destruction and explosion must clean up surviving on-foot peds.
-        destroyElement(patrolVehs[1])
-        local unitCount, pedCount, vehCount = getActivePoliceCount()
-        assert_eq(unitCount, 4, "a destroyed patrol car must remove its patrol unit")
-        assert_eq(pedCount, 8, "surviving patrol peds must not leak after vehicle destruction")
-        assert_eq(vehCount, 4)
-        assert_eq(env.countVehSlots(), 4)
-        assert_eq(env.countPedSlots(), 8)
-
-        triggerEvent("onVehicleExplode", patrolVehs[2])
-        assert_eq(getActivePoliceCount(), 3, "an exploded patrol removes only its own unit")
-        assert_eq(env.countVehSlots(), 3)
-        assert_eq(env.countPedSlots(), 6)
-
-        mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 5, "the vacated regional slots must be available to new patrols")
-        assert_eq(env.countVehSlots(), 5)
-        assert_eq(env.countPedSlots(), 10)
-    end)
-
-    it("keeps an emptied patrol cruiser near players and despawns it after they leave", function()
-        installMocks()
-        loadServerMain()
-
-        local player = mock.createPlayer("PatrolCarjack", "SERPCJ", { pos = { 2495, -1688, 13.5 } })
-        mock.advanceTime(500)
-
-        local cruiser = nil
-        for _, veh in ipairs(getElementsByType("vehicle")) do
-            if isPoliceVehicle(veh) then
-                cruiser = veh
-                break
-            end
-        end
-        assert_not_nil(cruiser)
-
-        local nearbyPlayer = mock.createPlayer("PatrolCarjackNearby", "SERPCN", {
-            pos = { 2495, -1688, 13.5 },
-        })
-        setElementPosition(nearbyPlayer, getElementPosition(cruiser))
-
-        local occupants = getVehicleOccupants(cruiser)
-        local deadCount = 0
-        for _, cop in pairs(occupants) do
-            killPed(cop, player, 22, 9)
-            deadCount = deadCount + 1
-        end
-        assert_eq(deadCount, 2)
-        clearWantedLevel(player, "carjack_test")
-        mock.advanceTime(500)
-        assert_true(isElement(cruiser), "the empty patrol cruiser remains available while a player is nearby")
-
-        setElementPosition(player, 3300, -1688, 13.5)
-        mock.advanceTime(500)
-        assert_true(isElement(cruiser), "one player leaving must not despawn the cruiser while another is nearby")
-
-        setElementPosition(nearbyPlayer, 3300, -1688, 13.5)
-        mock.advanceTime(500)
-        assert_false(isElement(cruiser), "the empty patrol cruiser despawns after players leave the 500m radius")
-    end)
-
-    it("pauses reinforcements after >=4s without LOS, applies 8s cooldown, and sends LKP in sync payload", function()
-        installMocks()
-        loadServerMain()
-
-        local p = mock.createPlayer("Stealth", "SERSTL", { pos = { 2495, -1688, 13.5 } })
-        setWantedLevel(p, 3, "test_pause")
-        mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 8)
-
-        -- Destroy 2 police units while player has NO LOS for 5s (>= 4s SPAWN_LOS_PAUSE_MS)
-        local polVehs = {}
-        for _, v in ipairs(getElementsByType("vehicle")) do
-            if isPoliceVehicle(v) then
-                polVehs[#polVehs + 1] = v
-            end
-        end
-        for i = 1, 2 do
-            local occs = getVehicleOccupants(polVehs[i])
-            for _, occ in pairs(occs) do
-                killPed(occ)
-            end
-            destroyElement(polVehs[i])
-        end
-        assert_eq(getActivePoliceCount(), 6)
-
-        -- Advance 9s without any LOS report: despite 8s cooldown passing, LOS pause (>= 4s) blocks new spawns!
-        mock.clearClientEvents()
-        mock.advanceTime(9000)
-        assert_eq(getActivePoliceCount(), 6, "reinforcements must pause when all targets lack LOS >= 4s")
-
-        -- Verify LKP coordinates are transmitted to chasing units while target has no LOS
-        local sawLkpPayload = false
-        for _, ev in ipairs(mock.getClientEvents()) do
-            if ev.name == "gtasa:policeSyncState" then
-                local pl = ev.args[1]
-                if pl and type(pl.lkpX) == "number" and type(pl.lkpY) == "number" then
-                    sawLkpPayload = true
-                    break
-                end
-            end
-        end
-        assert_true(sawLkpPayload, "sync payload must include lkpX/lkpY when target is out of LOS")
-
-        -- Now report fresh LOS -> pause lifts and reinforcements replenish back up to 8!
-        local liveCop = nil
-        for _, ped in ipairs(getElementsByType("ped")) do
-            if isPolicePed(ped) and not isPedDead(ped) then
-                liveCop = ped
-                break
-            end
-        end
-        assert_not_nil(liveCop)
-        setElementPosition(liveCop, 2520, -1688, 13.5)
-        mock.setElementSyncer(liveCop, p)
-        mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, liveCop, p, true)
-        mock.advanceTime(500)
-        assert_eq(getActivePoliceCount(), 8, "fresh LOS lifts pause and allows reinforcements to resume")
-
-        -- Immediately destroy 1 unit again (< 8000ms cooldown) with fresh LOS -> cooldown blocks instant replacement!
-        local extraVeh = nil
-        for _, v in ipairs(getElementsByType("vehicle")) do
-            if isPoliceVehicle(v) and getPedOccupiedVehicle(liveCop) ~= v then
-                extraVeh = v
-                break
-            end
-        end
-        assert_not_nil(extraVeh)
-        for _, occ in pairs(getVehicleOccupants(extraVeh)) do
-            killPed(occ)
-        end
-        destroyElement(extraVeh)
-        assert_eq(getActivePoliceCount(), 7)
-
-        mock.advanceTime(1000)
-        mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, liveCop, p, true)
-        mock.advanceTime(1000)
-        assert_eq(getActivePoliceCount(), 7, "8s reinforcement cooldown must block instant replacement")
     end)
 end)
 
@@ -3235,191 +2719,6 @@ describe("gtasa_police :: client Syncer controller", function()
 
             mock.advanceTime(1080)
             assert_false(controls[passDenied]["vehicle_fire"] == true, "drive-by must not fire when canShoot == false")
-        end
-    )
-
-    it("drives patrol smoothly at <=42 km/h without firing, renders evade HUD on demand, and staggers 1* melee",
-        function()
-            local controls = {}
-            local analogControls = {}
-            local syncerMap = {}
-            local rotCalls = 0
-            local drawRectCalls = 0
-            local drawnTexts = {}
-
-            local origSetElemRot = _G.setElementRotation
-            _G.setElementRotation = function(elem, rx, ry, rz)
-                if getElementType(elem) == "ped" then
-                    rotCalls = rotCalls + 1
-                end
-                return origSetElemRot(elem, rx, ry, rz)
-            end
-            _G.guiGetScreenSize = function()
-                return 1280, 720
-            end
-            _G.tocolor = function(r, g, b, a)
-                return ((a or 255) * 16777216) + ((r or 0) * 65536) + ((g or 0) * 256) + (b or 0)
-            end
-            _G.dxDrawRectangle = function()
-                drawRectCalls = drawRectCalls + 1
-                return true
-            end
-            _G.dxDrawText = function(txt)
-                drawnTexts[#drawnTexts + 1] = txt
-                return true
-            end
-
-            _G.localPlayer = mock.createPlayer("LocalHud", "SERHUD", { pos = { 100, 100, 13.5 } })
-            _G.isElementSyncer = function(el)
-                return syncerMap[el] == true
-            end
-            _G.setPedControlState = function(ped, ctrl, val)
-                controls[ped] = controls[ped] or {}
-                controls[ped][ctrl] = val
-            end
-            _G.setPedAnalogControlState = function(ped, ctrl, val)
-                analogControls[ped] = analogControls[ped] or {}
-                analogControls[ped][ctrl] = val
-            end
-            _G.isLineOfSightClear = function()
-                return true
-            end
-
-            addEvent("gtasa:police:reportLOS", true)
-            addEvent("gtasa:police:reportPublicShot", true)
-            addEvent("gtasa:police:reportVehicleDamage", true)
-            addEvent("gtasa:police:reportPedAssault", true)
-            addEvent("gtasa:police:requestPatrolWaypoints", true)
-
-            GtasaPoliceData = nil
-            dofile(DATA_PATH)
-            dofile(CLIENT_PATH)
-
-            -- 1) On-demand HUD: at 0*, onClientRender draws NOTHING
-            triggerEvent("onClientRender", root)
-            assert_eq(drawRectCalls, 0, "evade HUD must NOT render when 0*")
-
-            -- Receive phase="search" -> binds onClientRender and draws search message
-            triggerEvent("gtasa:police:evadeStatus", resourceRoot, {
-                stars = 2,
-                phase = "search",
-                remainingDist = 95,
-                remainingSec = 25,
-                searchRadius = 210,
-                vehicleSwapped = false,
-            })
-            triggerEvent("onClientRender", root)
-            assert_true(drawRectCalls > 0)
-            assert_eq(drawnTexts[#drawnTexts], "SAIA DA AREA DE BUSCA (95m)")
-
-            -- Receive phase="evading" with vehicleSwapped -> draws countdown + [CARRO NOVO]
-            triggerEvent("gtasa:police:evadeStatus", resourceRoot, {
-                stars = 2,
-                phase = "evading",
-                remainingDist = 0,
-                remainingSec = 11,
-                searchRadius = 210,
-                vehicleSwapped = true,
-            })
-            triggerEvent("onClientRender", root)
-            assert_eq(drawnTexts[#drawnTexts], "DESPISTANDO... (11s) [CARRO NOVO]")
-
-            -- Clear status (0*) -> unbinds onClientRender cleanly
-            drawRectCalls = 0
-            triggerEvent("gtasa:police:evadeStatus", resourceRoot, { stars = 0, phase = "clear" })
-            triggerEvent("onClientRender", root)
-            assert_eq(drawRectCalls, 0, "evade HUD must unbind onClientRender at 0*")
-
-            -- Re-enable HUD and trigger onClientPlayerWasted -> also unbinds onClientRender!
-            triggerEvent("gtasa:police:evadeStatus", resourceRoot, {
-                stars = 1,
-                phase = "chase",
-                remainingDist = 0,
-                remainingSec = 18,
-                searchRadius = 160,
-                vehicleSwapped = false,
-            })
-            triggerEvent("onClientRender", root)
-            assert_true(drawRectCalls > 0)
-            drawRectCalls = 0
-            triggerEvent("onClientPlayerWasted", localPlayer)
-            triggerEvent("onClientRender", root)
-            assert_eq(drawRectCalls, 0, "evade HUD must unbind onClientRender on wasted")
-
-            -- 2) Mode "patrol": drives at <= 42 km/h following waypoints without firing or reporting LOS
-            local patrolVeh = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
-            local patrolCop = createPed(280, 100, 100, 13.5)
-            warpPedIntoVehicle(patrolCop, patrolVeh, 0)
-            syncerMap[patrolVeh] = true
-            mock.clearServerEvents()
-
-            triggerEvent("gtasa:policeSyncState", resourceRoot, {
-                ped = patrolCop,
-                vehicle = patrolVeh,
-                target = nil,
-                targets = {},
-                stars = 0,
-                mode = "patrol",
-                canShoot = false,
-                waypoints = {
-                    { id = 1, x = 100, y = 180, z = 13.5 },
-                },
-            })
-            mock.advanceTime(120)
-            assert_true((analogControls[patrolCop]["accelerate"] or 0) > 0.2)
-            assert_false(controls[patrolCop]["vehicle_fire"] == true)
-            -- Speed over 42 km/h brakes gently
-            setElementVelocity(patrolVeh, 0, 0.3, 0) -- 54 km/h > 42 km/h
-            mock.advanceTime(120)
-            assert_near(analogControls[patrolCop]["accelerate"] or 0, 0, 1e-4)
-
-            -- 3) 1* Melee: 650ms human cadence + 700ms stagger on onClientPedDamage with zero setElementRotation snap
-            local suspect = mock.createPlayer("MeleeTarget", "SERMT", { pos = { 100, 101.8, 13.5 } })
-            local meleeCop = createPed(280, 100, 100, 13.5)
-            giveWeapon(meleeCop, 3, 1, true)
-            syncerMap[meleeCop] = true
-
-            triggerEvent("gtasa:policeSyncState", resourceRoot, {
-                ped = meleeCop,
-                vehicle = nil,
-                target = suspect,
-                targets = { suspect },
-                stars = 1,
-                mode = "chase",
-                canShoot = false,
-                waypoints = {},
-            })
-
-            rotCalls = 0
-            -- 1st tick: swings (fire = true) and sets 650ms cooldown
-            mock.advanceTime(120)
-            assert_true(controls[meleeCop]["fire"] == true, "melee cop swings on first opportunity")
-            assert_eq(rotCalls, 0, "melee must use setPedCameraRotation instead of setElementRotation snap")
-
-            -- Next 5 ticks (600ms < 650ms since tick 1 at 120ms): fire must stay false (human cadence!)
-            for _ = 1, 5 do
-                mock.advanceTime(120)
-                assert_false(controls[meleeCop]["fire"] == true, "melee must respect 650ms cooldown")
-            end
-
-            -- After >= 650ms (720ms elapsed since 120ms): swings again!
-            mock.advanceTime(120)
-            assert_true(controls[meleeCop]["fire"] == true, "melee swings again after 650ms cooldown")
-
-            -- Hit cop via onClientPedDamage -> 700ms stagger: releases fire/forwards/sprint & zero setElementRotation!
-            triggerEvent("onClientPedDamage", meleeCop, localPlayer, 0, 3, 10)
-            mock.advanceTime(360) -- inside 700ms stagger window
-            assert_false(controls[meleeCop]["fire"] == true, "staggered cop must release fire")
-            assert_false(controls[meleeCop]["forwards"] == true, "staggered cop must release forwards")
-            assert_false(controls[meleeCop]["sprint"] == true, "staggered cop must release sprint")
-            assert_eq(rotCalls, 0, "staggered cop must not call setElementRotation")
-
-            -- Clean up temporary globals
-            _G.setElementRotation = origSetElemRot
-            _G.guiGetScreenSize = nil
-            _G.tocolor = nil
-            _G.dxDrawRectangle = nil
-            _G.dxDrawText = nil
         end
     )
 end)

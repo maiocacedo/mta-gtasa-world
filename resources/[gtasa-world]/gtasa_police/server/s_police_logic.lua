@@ -11,30 +11,15 @@ local function isFinite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
-local function normalizeVeh(v)
-    if v == false or v == nil then
-        return nil
-    end
-    return v
-end
-
 local function ensurePlayerRecord(state, playerId, nowMs)
     local rec = state.players[playerId]
     if not rec then
-        local now = tonumber(nowMs) or 0
         rec = {
             stars = 0,
             civKills = 0,
             copKills = 0,
             vehKills = 0,
-            lastSeenMs = now,
-            lastKnownX = nil,
-            lastKnownY = nil,
-            lastKnownZ = nil,
-            evadeElapsedMs = 0,
-            lastEvadeTickMs = now,
-            seenVehicle = nil,
-            vehicleSwapped = false,
+            lastSeenMs = tonumber(nowMs) or 0,
             crimeCooldowns = {},
         }
         state.players[playerId] = rec
@@ -90,9 +75,6 @@ function M.setWantedLevel(state, playerId, stars, nowMs)
     local rec = ensurePlayerRecord(state, playerId, now)
     rec.stars = stars
     rec.lastSeenMs = now
-    rec.lastEvadeTickMs = now
-    rec.evadeElapsedMs = 0
-    rec.vehicleSwapped = false
     return true, stars, (prevStars ~= stars)
 end
 
@@ -146,77 +128,8 @@ function M.addCrime(state, playerId, crimeType, nowMs)
     targetStars = math.min(Data.MAX_WANTED, math.max(Data.MIN_WANTED, targetStars))
     rec.stars = targetStars
     rec.lastSeenMs = now
-    rec.lastEvadeTickMs = now
-    rec.evadeElapsedMs = 0
-    rec.vehicleSwapped = false
 
     return targetStars, (targetStars ~= prevStars)
-end
-
-function M.updateLastKnownPosition(state, playerId, x, y, z, nowMs, currentVeh)
-    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false
-    end
-    local rec = state.players[playerId]
-    if not rec then
-        return false
-    end
-    local nx = tonumber(x)
-    local ny = tonumber(y)
-    local nz = tonumber(z)
-    if not nx or not ny or not isFinite(nx) or not isFinite(ny) then
-        return false
-    end
-    local now = tonumber(nowMs) or rec.lastSeenMs or 0
-    rec.lastKnownX = nx
-    rec.lastKnownY = ny
-    rec.lastKnownZ = (nz and isFinite(nz)) and nz or (rec.lastKnownZ or 0)
-    rec.lastSeenMs = now
-    rec.lastEvadeTickMs = now
-    rec.evadeElapsedMs = 0
-    rec.seenVehicle = normalizeVeh(currentVeh)
-    rec.vehicleSwapped = false
-    return true
-end
-
-function M.getLastKnownPosition(state, playerId)
-    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return nil, nil, nil
-    end
-    local rec = state.players[playerId]
-    if not rec or rec.lastKnownX == nil or rec.lastKnownY == nil then
-        return nil, nil, nil
-    end
-    return rec.lastKnownX, rec.lastKnownY, rec.lastKnownZ or 0
-end
-
-function M.shouldPauseReinforcements(state, playerId, nowMs)
-    local Data = getData()
-    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false
-    end
-    local rec = state.players[playerId]
-    if not rec or (rec.stars or 0) < 1 then
-        return false
-    end
-    local now = tonumber(nowMs) or 0
-    return (now - (rec.lastSeenMs or 0)) >= Data.SPAWN_LOS_PAUSE_MS
-end
-
-function M.pauseEscapeDecay(state, playerId, nowMs)
-    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false
-    end
-    local rec = state.players[playerId]
-    if not rec or (rec.stars or 0) < 1 then
-        return false
-    end
-    local now = tonumber(nowMs)
-    if not now or not isFinite(now) then
-        return false
-    end
-    rec.lastEvadeTickMs = now
-    return true
 end
 
 local function collectUniqueOccupants(occupantIds)
@@ -345,148 +258,36 @@ function M.shouldUnitReboard(vehModel, distToTarget, dismountedAtMs, nowMs)
     return dist > Data.REBOARD_DIST
 end
 
-function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs, playerX, playerY, nearestCopDist, currentVehicle)
+function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false, 0, {
-            stars = 0,
-            phase = "clear",
-            remainingDist = 0,
-            remainingSec = 0,
-            searchRadius = 0,
-            vehicleSwapped = false,
-        }
+        return false, 0
     end
     local rec = state.players[playerId]
     if not rec or (rec.stars or 0) < 1 then
-        return false, 0, {
-            stars = 0,
-            phase = "clear",
-            remainingDist = 0,
-            remainingSec = 0,
-            searchRadius = 0,
-            vehicleSwapped = false,
-        }
+        return false, 0
     end
 
     local now = tonumber(nowMs) or 0
-    local searchRadius = Data.getSearchRadius(rec.stars)
-    local curVeh = normalizeVeh(currentVehicle)
-
     if hasAnyLOS == true then
         rec.lastSeenMs = now
-        rec.lastEvadeTickMs = now
-        rec.evadeElapsedMs = 0
-        rec.vehicleSwapped = false
-        if type(playerX) == "number" and isFinite(playerX) and type(playerY) == "number" and isFinite(playerY) then
-            rec.lastKnownX = playerX
-            rec.lastKnownY = playerY
-            rec.seenVehicle = curVeh
-        end
-        local fullMs = Data.getEvadeTimeMs(rec.stars, false)
-        return false, rec.stars, {
-            stars = rec.stars,
-            phase = "chase",
-            remainingDist = 0,
-            remainingSec = math.ceil(fullMs / 1000),
-            searchRadius = searchRadius,
-            vehicleSwapped = false,
-        }
+        return false, rec.stars
     end
 
-    if type(playerX) == "number" and isFinite(playerX)
-        and type(playerY) == "number" and isFinite(playerY)
-        and type(rec.lastKnownX) == "number" and type(rec.lastKnownY) == "number" then
-        local distFromLkp = Data.dist2D(playerX, playerY, rec.lastKnownX, rec.lastKnownY)
-        local copTooClose = (type(nearestCopDist) == "number" and isFinite(nearestCopDist)
-            and nearestCopDist < Data.EVADE_NEAR_COP_DIST)
-
-        if distFromLkp < searchRadius or copTooClose then
-            rec.lastEvadeTickMs = now
-            local targetMs = Data.getEvadeTimeMs(rec.stars, rec.vehicleSwapped)
-            local remSec = math.ceil(math.max(0, targetMs - (rec.evadeElapsedMs or 0)) / 1000)
-            local remainingDist = math.ceil(math.max(0, searchRadius - distFromLkp))
-            if copTooClose and distFromLkp >= searchRadius then
-                remainingDist = math.ceil(nearestCopDist)
-            end
-            return false, rec.stars, {
-                stars = rec.stars,
-                phase = "search",
-                remainingDist = remainingDist,
-                remainingSec = remSec,
-                searchRadius = searchRadius,
-                vehicleSwapped = rec.vehicleSwapped == true,
-            }
-        end
-
-        if curVeh ~= nil and curVeh ~= rec.seenVehicle then
-            rec.vehicleSwapped = true
-        end
-
-        local dt = math.max(0, now - (rec.lastEvadeTickMs or rec.lastSeenMs or now))
-        rec.evadeElapsedMs = (rec.evadeElapsedMs or 0) + dt
-        rec.lastEvadeTickMs = now
-
-        local targetMs = Data.getEvadeTimeMs(rec.stars, rec.vehicleSwapped)
-        if rec.evadeElapsedMs >= targetMs then
-            local swapped = rec.vehicleSwapped == true
-            state.players[playerId] = nil
-            return true, 0, {
-                stars = 0,
-                phase = "escaped",
-                remainingDist = 0,
-                remainingSec = 0,
-                searchRadius = searchRadius,
-                vehicleSwapped = swapped,
-            }
-        end
-
-        return false, rec.stars, {
-            stars = rec.stars,
-            phase = "evading",
-            remainingDist = 0,
-            remainingSec = math.ceil(math.max(0, targetMs - rec.evadeElapsedMs) / 1000),
-            searchRadius = searchRadius,
-            vehicleSwapped = rec.vehicleSwapped == true,
-        }
-    end
-
-    -- Backward-compatible 4-arg fallback (when playerX/lastKnownX are absent)
     local tier = Data.ESCALATION[rec.stars]
     local decayMs = (tier and tier.decayMs) or 150000
     if (now - (rec.lastSeenMs or 0)) >= decayMs then
         local newStars = rec.stars - 1
         if newStars <= 0 then
             state.players[playerId] = nil
-            return true, 0, {
-                stars = 0,
-                phase = "escaped",
-                remainingDist = 0,
-                remainingSec = 0,
-                searchRadius = searchRadius,
-                vehicleSwapped = false,
-            }
+            return true, 0
         end
         rec.stars = newStars
         rec.lastSeenMs = now
-        return true, newStars, {
-            stars = newStars,
-            phase = "evading",
-            remainingDist = 0,
-            remainingSec = math.ceil(Data.getEvadeTimeMs(newStars, false) / 1000),
-            searchRadius = Data.getSearchRadius(newStars),
-            vehicleSwapped = false,
-        }
+        return true, newStars
     end
 
-    return false, rec.stars, {
-        stars = rec.stars,
-        phase = "evading",
-        remainingDist = 0,
-        remainingSec = math.ceil(math.max(0, decayMs - (now - (rec.lastSeenMs or 0))) / 1000),
-        searchRadius = searchRadius,
-        vehicleSwapped = false,
-    }
+    return false, rec.stars
 end
 
 function M.getEscalationProfile(stars, region, enableArmyRhino)
