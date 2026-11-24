@@ -978,6 +978,7 @@ M.FP_BLOCKED_VEHICLES = {
 }
 
 M.FP_BASE_FOV = 72.0
+M.FP_VEH_BASE_FOV = 78.0
 M.FP_AIM_FOV = 54.0
 M.FP_MAX_SPEED_FOV = 100.0
 M.FP_SPEED_FOV_MIN_KMH = 40.0
@@ -985,6 +986,21 @@ M.FP_SPEED_FOV_MAX_KMH = 220.0
 M.FP_BLUR_MIN_KMH = 70.0
 M.FP_BLUR_MAX_KMH = 220.0
 M.FP_MAX_BLUR_LEVEL = 72
+
+-- Eye offsets relative to head bone (bone 8): cars sit higher/forward to clear dashboard & hood
+M.FP_FOOT_EYE_FWD_OFFSET = 0.14
+M.FP_FOOT_EYE_Z_OFFSET = 0.05
+M.FP_CAR_EYE_FWD_OFFSET = 0.18
+M.FP_CAR_EYE_Z_OFFSET = 0.22
+M.FP_BIKE_EYE_FWD_OFFSET = 0.14
+M.FP_BIKE_EYE_Z_OFFSET = 0.10
+M.FP_DRIVEBY_EYE_FWD_OFFSET = 0.16
+M.FP_DRIVEBY_EYE_Z_OFFSET = 0.08
+M.FP_BIKE_VEHICLE_TYPES = {
+    Bike = true,
+    BMX = true,
+    Quad = true,
+}
 
 function M.isWeaponAllowedForDriveby(weaponId, seat)
     local wid = tonumber(weaponId)
@@ -1039,22 +1055,36 @@ function M.computeFirstPersonVehiclePitch(fpPitch, vehRotX)
     return p
 end
 
+function M.computeFirstPersonEyeOffset(inVeh, vehicleType, isDriveby)
+    if inVeh ~= true then
+        return M.FP_FOOT_EYE_FWD_OFFSET, M.FP_FOOT_EYE_Z_OFFSET
+    end
+    if isDriveby == true then
+        return M.FP_DRIVEBY_EYE_FWD_OFFSET, M.FP_DRIVEBY_EYE_Z_OFFSET
+    end
+    if type(vehicleType) == "string" and M.FP_BIKE_VEHICLE_TYPES[vehicleType] then
+        return M.FP_BIKE_EYE_FWD_OFFSET, M.FP_BIKE_EYE_Z_OFFSET
+    end
+    return M.FP_CAR_EYE_FWD_OFFSET, M.FP_CAR_EYE_Z_OFFSET
+end
+
 function M.computeFirstPersonFov(speedKmh, inVeh, isAiming)
     if isAiming == true then
         return M.FP_AIM_FOV
     end
     if inVeh == true then
+        local baseFov = M.FP_VEH_BASE_FOV
         local spd = tonumber(speedKmh) or 0.0
         if spd <= M.FP_SPEED_FOV_MIN_KMH then
-            return M.FP_BASE_FOV
+            return baseFov
         elseif spd >= M.FP_SPEED_FOV_MAX_KMH then
             return M.FP_MAX_SPEED_FOV
         end
         local span = M.FP_SPEED_FOV_MAX_KMH - M.FP_SPEED_FOV_MIN_KMH
         local t = (spd - M.FP_SPEED_FOV_MIN_KMH) / span
-        local fov = M.FP_BASE_FOV + (M.FP_MAX_SPEED_FOV - M.FP_BASE_FOV) * t
-        if fov < M.FP_BASE_FOV then
-            return M.FP_BASE_FOV
+        local fov = baseFov + (M.FP_MAX_SPEED_FOV - baseFov) * t
+        if fov < baseFov then
+            return baseFov
         elseif fov > M.FP_MAX_SPEED_FOV then
             return M.FP_MAX_SPEED_FOV
         end

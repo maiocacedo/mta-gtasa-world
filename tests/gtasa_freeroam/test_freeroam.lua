@@ -390,14 +390,15 @@ describe("gtasa_freeroam :: pure validators and FIFO vehicle tracker", function(
 
         -- First-person dynamic FOV & motion blur helpers
         assert_near(Data.FP_BASE_FOV, 72.0, 1e-6)
+        assert_near(Data.FP_VEH_BASE_FOV, 78.0, 1e-6)
         assert_near(Data.FP_AIM_FOV, 54.0, 1e-6)
         assert_near(Data.FP_MAX_SPEED_FOV, 100.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(0, false, false), 72.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(120, false, false), 72.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(0, false, true), 54.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(200, true, true), 54.0, 1e-6)
-        assert_near(Data.computeFirstPersonFov(40, true, false), 72.0, 1e-6)
-        assert_near(Data.computeFirstPersonFov(130, true, false), 86.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(40, true, false), 78.0, 1e-6)
+        assert_near(Data.computeFirstPersonFov(130, true, false), 89.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(220, true, false), 100.0, 1e-6)
         assert_near(Data.computeFirstPersonFov(300, true, false), 100.0, 1e-6)
 
@@ -1181,6 +1182,7 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         local cameraViewCalls = {}
         local hudVisible = { crosshair = true }
         local dxRectCalls = {}
+        local dxLineCalls = {}
         local blurCalls = {}
         local gravityCalls = 0
         local cursorState = { visible = false, toggleControls = false }
@@ -1336,7 +1338,12 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         end
         _G.dxDrawImage = function() end
         _G.dxDrawText = function() end
-        _G.dxDrawLine = function() end
+        _G.dxDrawLine = function(x1, y1, x2, y2, color, width)
+            table.insert(dxLineCalls, {
+                x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                color = color, width = width,
+            })
+        end
         _G.tocolor = function(r, g, b, a)
             return (a or 255) * 16777216 + (r or 0) * 65536 + (g or 0) * 256 + (b or 0)
         end
@@ -1456,6 +1463,7 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
             cameraViewCalls = cameraViewCalls,
             hudVisible = hudVisible,
             dxRectCalls = dxRectCalls,
+            dxLineCalls = dxLineCalls,
             blurCalls = blurCalls,
             getGravityCalls = function()
                 return gravityCalls
@@ -1913,91 +1921,117 @@ describe("gtasa_freeroam :: client UI & map GPS (MTA mock)", function()
         assert_true(env.controlToggles["vehicle_secondary_fire"], "Watchdog must release vehicle_secondary_fire lock")
     end)
 
-    it("keeps first-person on foot during aim/fire and preserves driving FOV and blur", function()
-        local env = installClientMocks()
-        triggerEvent("onClientResourceStart", resourceRoot)
+    it("keeps first-person active while aiming/firing on foot, suspends for scopes/drive-by, and keeps driving FOV",
+        function()
+            local env = installClientMocks()
+            triggerEvent("onClientResourceStart", resourceRoot)
 
-        setBlurLevel(36)
-        -- Custom fixed camera is usable when not aiming, with the native crosshair hidden.
-        _G.giveWeapon(_G.localPlayer, 31, 200, true)
-        env.boundKeys["F3:down"]()
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(#env.cameraMatrices, 1)
-        assert_false(env.hudVisible.crosshair, "custom fixed camera must hide the unaligned native crosshair")
-
-        -- On-foot aim/fire keeps the custom camera active instead of dropping to third person.
-        setPedControlState(_G.localPlayer, "aim_weapon", true)
-        local matricesBeforeAim = #env.cameraMatrices
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(#env.cameraMatrices, matricesBeforeAim + 1, "aiming must stay in first-person")
-        assert_false(env.hudVisible.crosshair, "custom camera must keep its native crosshair hidden")
-        assert_nil(_G.localPlayer.aimTarget, "local aim must not rely on unsupported setPedAimTarget")
-        local rectsBefore = #env.dxRectCalls
-        triggerEvent("onClientRender", root)
-        assert_true(#env.dxRectCalls - rectsBefore < 10, "aim overlay must not draw a synthetic center reticle")
-
-        setPedControlState(_G.localPlayer, "aim_weapon", false)
-        setPedControlState(_G.localPlayer, "fire", true)
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(#env.cameraMatrices, matricesBeforeAim + 2, "firing without aim must stay in first-person")
-        setPedControlState(_G.localPlayer, "fire", false)
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(#env.cameraMatrices, matricesBeforeAim + 3)
-        assert_false(env.hudVisible.crosshair)
-
-        -- Scoped Sniper (34) on foot MUST still suspend 1st person
-        _G.giveWeapon(_G.localPlayer, 34, 50, true)
-        local countBeforeSniper = #env.cameraMatrices
-        triggerEvent("onClientPreRender", root, 16)
-        assert_eq(#env.cameraMatrices, countBeforeSniper, "Sniper (34) must suspend first-person")
-
-        -- Enter car at high speed (220 km/h -> vx = 220/180): dynamic FOV -> 100 and blur -> 72 (throttled)
-        local car = createVehicle(411, 2495, -1686, 13.8)
-        warpPedIntoVehicle(_G.localPlayer, car, 0)
-        _G.giveWeapon(_G.localPlayer, 28, 200, false)
-        setElementVelocity(car, 220.0 / 180.0, 0, 0)
-        triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
-
-        local blurCallsBefore = #env.blurCalls
-        for _ = 1, 25 do
+            setBlurLevel(36)
+            -- Custom camera hides the native crosshair and draws its own small reticle.
+            _G.giveWeapon(_G.localPlayer, 31, 200, true)
+            env.boundKeys["F3:down"]()
             triggerEvent("onClientPreRender", root, 50)
-        end
-        local fastCam = env.cameraMatrices[#env.cameraMatrices]
-        assert_near(fastCam.fov, 100.0, 1.0, "High speed in vehicle must smoothly widen FOV to 100")
-        assert_eq(getBlurLevel(), 72, "High speed (>=220 km/h) must set blur level to 72")
-        assert_eq(#env.blurCalls - blurCallsBefore, 1, "setBlurLevel must only fire when integer level changes")
+            assert_eq(#env.cameraMatrices, 1)
+            assert_false(env.hudVisible.crosshair, "custom fixed camera must hide the unaligned native crosshair")
+            local linesBeforeReticle = #env.dxLineCalls
+            local rectsBeforeReticle = #env.dxRectCalls
+            triggerEvent("onClientRender", root)
+            assert_eq(#env.dxLineCalls - linesBeforeReticle, 8, "first-person reticle must draw four outlined ticks")
+            assert_true(#env.dxRectCalls - rectsBeforeReticle >= 1,
+                "first-person reticle must draw a center dot")
 
-        -- Drive-By uses MTA's native bumper view, then restores the user's saved view mode.
-        env.boundKeys["x:down"]()
-        assert_true(isPedDoingGangDriveby(_G.localPlayer))
-        assert_eq(GtasaFreeroamClient.getCameraOwner(), "driveby")
-        local camBeforeDb = #env.cameraMatrices
-        local viewCallsBeforeDb = #env.cameraViewCalls
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(#env.cameraMatrices, camBeforeDb, "Drive-By must not use the detached fixed camera")
-        assert_eq(env.cameraViewMode.vehicle, 0, "Drive-By must switch to native bumper view mode 0")
-        assert_eq(env.cameraViewMode.ped, 3, "native bumper override must preserve pedestrian view mode")
-        assert_true(#env.cameraViewCalls > viewCallsBeforeDb)
-        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
-        assert_true(env.hudVisible.crosshair, "native Drive-By must use the native reticle")
-        assert_eq(getBlurLevel(), 36, "Drive-By must restore native blur level")
+            -- On-foot aiming with non-scoped weapon stays in first-person with smooth zoom and custom reticle.
+            setPedControlState(_G.localPlayer, "aim_weapon", true)
+            local matricesBeforeAim = #env.cameraMatrices
+            for _ = 1, 20 do
+                triggerEvent("onClientPreRender", root, 50)
+            end
+            assert_eq(#env.cameraMatrices, matricesBeforeAim + 20, "non-scoped aiming must stay in first-person")
+            assert_near(env.cameraMatrices[#env.cameraMatrices].fov, 54.0, 1.0,
+                "aiming on foot must smoothly zoom FOV toward FP_AIM_FOV")
+            assert_false(env.hudVisible.crosshair, "native crosshair must remain hidden while aiming in first-person")
+            assert_nil(_G.localPlayer.aimTarget, "local aim must not rely on unsupported setPedAimTarget")
+            linesBeforeReticle = #env.dxLineCalls
+            triggerEvent("onClientRender", root)
+            assert_eq(#env.dxLineCalls - linesBeforeReticle, 8,
+                "first-person aiming must continue drawing custom reticle")
+            local linesWithReticle = #env.dxLineCalls
 
-        -- Ending Drive-By returns to the custom camera and prior vehicle view mode.
-        env.boundKeys["x:down"]()
-        triggerEvent("onClientPreRender", root, 50)
-        assert_eq(env.cameraViewMode.vehicle, 2)
-        assert_eq(env.cameraViewMode.ped, 3)
-        assert_eq(#env.cameraMatrices, camBeforeDb + 1)
-        assert_false(env.hudVisible.crosshair)
-        assert_eq(getBlurLevel(), 72)
+            setPedControlState(_G.localPlayer, "aim_weapon", false)
+            triggerEvent("onClientPreRender", root, 50)
+            assert_eq(#env.cameraMatrices, matricesBeforeAim + 21)
+            assert_false(env.hudVisible.crosshair)
+            setPedControlState(_G.localPlayer, "fire", true)
+            triggerEvent("onClientPreRender", root, 50)
+            assert_eq(#env.cameraMatrices, matricesBeforeAim + 22, "firing without aim must stay in first-person")
+            setPedControlState(_G.localPlayer, "fire", false)
+            triggerEvent("onClientPreRender", root, 50)
+            assert_eq(#env.cameraMatrices, matricesBeforeAim + 23)
+            assert_false(env.hudVisible.crosshair)
 
-        -- Disable F3 restores native HUD, blur, and camera.
-        env.boundKeys["F3:down"]()
-        assert_false(GtasaFreeroamClient.isFirstPersonEnabled())
-        assert_eq(getBlurLevel(), 36, "Turning off F3 must restore saved blur level")
-        assert_true(env.hudVisible.crosshair, "Turning off F3 must restore crosshair visibility")
-        assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
-    end)
+            -- Sniper, launchers, and camera retain their native viewfinder/scope cameras.
+            for _, weaponId in ipairs({ 34, 35, 36, 43 }) do
+                _G.giveWeapon(_G.localPlayer, weaponId, 50, true)
+                local countBeforeScope = #env.cameraMatrices
+                triggerEvent("onClientPreRender", root, 16)
+                assert_eq(#env.cameraMatrices, countBeforeScope,
+                    "Scoped weapon " .. weaponId .. " must suspend first-person")
+                assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer,
+                    "Scoped weapon " .. weaponId .. " must retain native camera targeting")
+                assert_true(env.hudVisible.crosshair,
+                    "Scoped weapon " .. weaponId .. " must restore the saved native crosshair state")
+                triggerEvent("onClientRender", root)
+                assert_eq(#env.dxLineCalls, linesWithReticle,
+                    "Scoped weapon " .. weaponId .. " must suppress the custom reticle")
+            end
+
+            -- Enter car at high speed (220 km/h -> vx = 220/180): dynamic FOV -> 100 and blur -> 72 (throttled)
+            local car = createVehicle(411, 2495, -1686, 13.8)
+            warpPedIntoVehicle(_G.localPlayer, car, 0)
+            _G.giveWeapon(_G.localPlayer, 28, 200, false)
+            setElementVelocity(car, 220.0 / 180.0, 0, 0)
+            triggerEvent("onClientPlayerVehicleEnter", _G.localPlayer, car, 0)
+
+            local blurCallsBefore = #env.blurCalls
+            for _ = 1, 25 do
+                triggerEvent("onClientPreRender", root, 50)
+            end
+            local fastCam = env.cameraMatrices[#env.cameraMatrices]
+            assert_near(fastCam.fov, 100.0, 1.0, "High speed in vehicle must smoothly widen FOV to 100")
+            assert_eq(getBlurLevel(), 72, "High speed (>=220 km/h) must set blur level to 72")
+            assert_eq(#env.blurCalls - blurCallsBefore, 1, "setBlurLevel must only fire when integer level changes")
+
+            -- Drive-By uses MTA's native bumper view, then restores the user's saved view mode.
+            env.boundKeys["x:down"]()
+            assert_true(isPedDoingGangDriveby(_G.localPlayer))
+            assert_eq(GtasaFreeroamClient.getCameraOwner(), "driveby")
+            local camBeforeDb = #env.cameraMatrices
+            local viewCallsBeforeDb = #env.cameraViewCalls
+            triggerEvent("onClientPreRender", root, 50)
+            assert_eq(#env.cameraMatrices, camBeforeDb, "Drive-By must not use the detached fixed camera")
+            assert_eq(env.cameraViewMode.vehicle, 0, "Drive-By must switch to native bumper view mode 0")
+            assert_eq(env.cameraViewMode.ped, 3, "native bumper override must preserve pedestrian view mode")
+            assert_true(#env.cameraViewCalls > viewCallsBeforeDb)
+            assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+            assert_true(env.hudVisible.crosshair, "native Drive-By must use the native reticle")
+            assert_eq(getBlurLevel(), 36, "Drive-By must restore native blur level")
+
+            -- Ending Drive-By returns to the custom camera and prior vehicle view mode.
+            env.boundKeys["x:down"]()
+            triggerEvent("onClientPreRender", root, 50)
+            assert_eq(env.cameraViewMode.vehicle, 2)
+            assert_eq(env.cameraViewMode.ped, 3)
+            assert_eq(#env.cameraMatrices, camBeforeDb + 1)
+            assert_false(env.hudVisible.crosshair)
+            assert_eq(getBlurLevel(), 72)
+
+            -- Disable F3 restores native HUD, blur, and camera.
+            env.boundKeys["F3:down"]()
+            assert_false(GtasaFreeroamClient.isFirstPersonEnabled())
+            assert_eq(getBlurLevel(), 36, "Turning off F3 must restore saved blur level")
+            assert_true(env.hudVisible.crosshair, "Turning off F3 must restore crosshair visibility")
+            assert_eq(_G.localPlayer.cameraTarget, _G.localPlayer)
+        end)
 
     it("resolves handleAwaitGround immediately for any solid hit (even 5m below deckZ) and sends hz", function()
         installClientMocks()

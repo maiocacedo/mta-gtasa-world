@@ -32,6 +32,7 @@ local DOUBLE_JUMP_MIN_AIR_MS = 350
 local flyingPlayers = {}
 local playerRoll = {}
 local playerLastVel = {}
+local playerLastYaw = {}
 local renderRegistered = false
 
 local isLocalFlying = false
@@ -107,12 +108,19 @@ local function restorePlayerVisuals(player)
             setElementCollisionsEnabled(player, true)
         end
         if type(setElementRotation) == "function" then
-            local _, _, rz = getElementRotation(player)
-            setElementRotation(player, 0, 0, rz or 0)
+            local normalYaw
+            if playerLastYaw[player] ~= nil then
+                normalYaw = (360.0 - playerLastYaw[player]) % 360.0
+            else
+                local _, _, rz = getElementRotation(player)
+                normalYaw = tonumber(rz) or 0.0
+            end
+            setElementRotation(player, 0, 0, normalYaw, "default", true)
         end
     end
     playerRoll[player] = nil
     playerLastVel[player] = nil
+    playerLastYaw[player] = nil
 end
 
 local function stopLocalSuperman(notifyServer)
@@ -353,18 +361,55 @@ local function ensureAnim(player, lib, name, loop, updatePos)
     end
 end
 
-local function computeYawFromVelocity(player, vx, vy)
+-- Clockwise yaw from North (N=0, E=90, S=180, W=270), matching official superman.zip
+-- for 3-arg setElementRotation(ped, rx, ry, rz) with default conformPedRotation = false.
+local function computeFlightYaw(vx, vy, fallbackYaw)
     if math.abs(vx) < 1e-4 and math.abs(vy) < 1e-4 then
-        local _, _, rz = getElementRotation(player)
-        return rz or 0.0
+        return fallbackYaw or 0.0
     end
-    local rotZ = math.deg(math.atan2(vx, vy))
-    return (360.0 - rotZ) % 360.0
+    return math.deg(math.atan2(vx, vy)) % 360.0
 end
+
+local function computeTargetRoll(prevVx, prevVy, vx, vy)
+    if (math.abs(prevVx) < 1e-4 and math.abs(prevVy) < 1e-4)
+        or (math.abs(vx) < 1e-4 and math.abs(vy) < 1e-4) then
+        return 0.0
+    end
+    local prevAng = computeFlightYaw(prevVx, prevVy)
+    local curAng = computeFlightYaw(vx, vy)
+    local diff = angleDiff(curAng, prevAng)
+    if isNaNOrInf(diff) then
+        return 0.0
+    end
+    return -diff * MAX_Y_ROTATION / MAX_ANGLE_SPEED
+end
+
+local function computeYawFromVelocity(player, vx, vy)
+    local fallback = 0.0
+    if math.abs(vx) < 1e-4 and math.abs(vy) < 1e-4 then
+        if playerLastYaw[player] ~= nil then
+            fallback = playerLastYaw[player]
+        else
+            local _, _, rz = getElementRotation(player)
+            fallback = (360.0 - (tonumber(rz) or 0.0)) % 360.0
+        end
+    end
+    local yaw = computeFlightYaw(vx, vy, fallback)
+    playerLastYaw[player] = yaw
+    return yaw
+end
+
+GtasaFreeroamClient._supermanTest = {
+    computeFlightYaw = computeFlightYaw,
+    computeTargetRoll = computeTargetRoll,
+}
 
 local function processPlayerFlightVisuals(player)
     if not isElement(player) then
         flyingPlayers[player] = nil
+        playerRoll[player] = nil
+        playerLastVel[player] = nil
+        playerLastYaw[player] = nil
         return
     end
 
@@ -411,6 +456,7 @@ local function processPlayerFlightVisuals(player)
     if speed < ZERO_TOLERANCE then
         ensureAnim(player, "cop_ambient", "Coplook_loop", true, false)
         playerRoll[player] = 0.0
+        playerLastVel[player] = nil
         if player == localPlayer then
             local cx, cy, _, lx, ly = getCameraMatrix()
             local rotZ = computeYawFromVelocity(player, (lx or 0) - (cx or 0), (ly or 1) - (cy or 0))
@@ -425,16 +471,10 @@ local function processPlayerFlightVisuals(player)
 
     local prevVel = playerLastVel[player]
     local curRoll = playerRoll[player] or 0.0
-    local diff = 0.0
+    local targetRoll = 0.0
     if prevVel then
-        local prevAng = vector2DAngle(prevVel[1], prevVel[2])
-        local curAng = vector2DAngle(vx, vy)
-        diff = angleDiff(curAng, prevAng)
-        if isNaNOrInf(diff) then
-            diff = 0.0
-        end
+        targetRoll = computeTargetRoll(prevVel[1], prevVel[2], vx, vy)
     end
-    local targetRoll = -diff * MAX_Y_ROTATION / MAX_ANGLE_SPEED
     if targetRoll > curRoll then
         curRoll = math.min(targetRoll, curRoll + ROTATION_Y_SPEED)
     else
@@ -541,6 +581,10 @@ local function handleStreamOutOrQuit()
         restorePlayerVisuals(source)
         flyingPlayers[source] = nil
         syncRenderHandler()
+    else
+        playerRoll[source] = nil
+        playerLastVel[source] = nil
+        playerLastYaw[source] = nil
     end
 end
 
@@ -585,5 +629,8 @@ addEventHandler("onClientResourceStop", resourceRoot, function()
         restorePlayerVisuals(p)
         flyingPlayers[p] = nil
     end
+    playerRoll = {}
+    playerLastVel = {}
+    playerLastYaw = {}
     syncRenderHandler()
 end)

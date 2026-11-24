@@ -1,10 +1,13 @@
 -- luacheck: globals root resourceRoot localPlayer GtasaFreeroamData GtasaFreeroamClient
--- luacheck: globals isElement getElementPosition getElementRotation getElementVelocity getElementModel
+-- luacheck: globals isElement getElementPosition getElementRotation setElementRotation
+-- luacheck: globals getElementVelocity getElementModel getVehicleType
 -- luacheck: globals getPedOccupiedVehicle getPedBonePosition setPedCameraRotation
 -- luacheck: globals getPedControlState getPedWeapon isPedDead isPedDoingGangDriveby
+-- luacheck: globals getPedTargetCollision getPedTargetEnd getScreenFromWorldPosition
 -- luacheck: globals setCameraMatrix setCameraTarget getCameraViewMode setCameraViewMode
 -- luacheck: globals isPlayerHudComponentVisible setPlayerHudComponentVisible isCursorShowing
 -- luacheck: globals getAnalogControlState getBlurLevel setBlurLevel
+-- luacheck: globals guiGetScreenSize dxDrawLine dxDrawRectangle tocolor
 -- luacheck: globals bindKey addCommandHandler addEventHandler removeEventHandler getTickCount
 
 GtasaFreeroamClient = GtasaFreeroamClient or {}
@@ -15,6 +18,8 @@ local STICK_YAW_DEG_PER_SEC = 140.0
 local STICK_PITCH_DEG_PER_SEC = 110.0
 local AUTO_CENTER_DELAY_MS = 1500
 local AUTO_CENTER_MIN_KMH = 12
+local RETICLE_GAP = 3
+local RETICLE_LENGTH = 8
 
 -- Sniper, RPG, Heat-Seeking RPG, Camera (weapons with built-in scope/viewfinder)
 local AIM_EXEMPT_WEAPONS = {
@@ -37,9 +42,85 @@ local appliedBlurLevel = nil
 local savedCrosshairVisible = nil
 local savedCameraViewMode = nil
 local nativeCameraOverride = nil
+local cachedScreenW = nil
+local cachedScreenH = nil
+local cachedCenterX = nil
+local cachedCenterY = nil
+local reticleDarkColor = nil
+local reticleLightColor = nil
 
 local onPreRenderFirstPerson
 local onCursorMoveFirstPerson
+local onRenderFirstPersonReticle
+
+local function refreshReticleCache()
+    if type(guiGetScreenSize) == "function" then
+        local screenW, screenH = guiGetScreenSize()
+        if type(screenW) == "number" and type(screenH) == "number" then
+            cachedScreenW = screenW
+            cachedScreenH = screenH
+            cachedCenterX = math.floor(screenW * 0.5)
+            cachedCenterY = math.floor(screenH * 0.5)
+        end
+    end
+    if reticleDarkColor == nil and type(tocolor) == "function" then
+        reticleDarkColor = tocolor(0, 0, 0, 210)
+        reticleLightColor = tocolor(255, 255, 255, 230)
+    end
+end
+
+onRenderFirstPersonReticle = function()
+    if not fpEnabled or fpSuspended
+        or type(dxDrawLine) ~= "function" or type(dxDrawRectangle) ~= "function" then
+        return
+    end
+
+    if cachedCenterX == nil or reticleDarkColor == nil then
+        refreshReticleCache()
+        if cachedCenterX == nil or reticleDarkColor == nil then
+            return
+        end
+    end
+
+    local rx = cachedCenterX
+    local ry = cachedCenterY
+    if isElement(localPlayer) and not isElement(getPedOccupiedVehicle(localPlayer))
+        and type(getPedControlState) == "function"
+        and (getPedControlState(localPlayer, "aim_weapon") == true
+            or getPedControlState(localPlayer, "fire") == true)
+        and type(getScreenFromWorldPosition) == "function" then
+        local tx, ty, tz = false, false, false
+        if type(getPedTargetCollision) == "function" then
+            tx, ty, tz = getPedTargetCollision(localPlayer)
+        end
+        if not tx and type(getPedTargetEnd) == "function" then
+            tx, ty, tz = getPedTargetEnd(localPlayer)
+        end
+        if tx then
+            local sx, sy = getScreenFromWorldPosition(tx, ty, tz)
+            if type(sx) == "number" and type(sy) == "number"
+                and sx >= 0 and sx <= cachedScreenW
+                and sy >= 0 and sy <= cachedScreenH then
+                rx = math.floor(sx + 0.5)
+                ry = math.floor(sy + 0.5)
+            end
+        end
+    end
+
+    local dark = reticleDarkColor
+    local light = reticleLightColor
+    local gap = RETICLE_GAP
+    local endPoint = RETICLE_LENGTH
+    dxDrawLine(rx, ry - endPoint, rx, ry - gap, dark, 3)
+    dxDrawLine(rx, ry - endPoint, rx, ry - gap, light, 1)
+    dxDrawLine(rx, ry + gap, rx, ry + endPoint, dark, 3)
+    dxDrawLine(rx, ry + gap, rx, ry + endPoint, light, 1)
+    dxDrawLine(rx - endPoint, ry, rx - gap, ry, dark, 3)
+    dxDrawLine(rx - endPoint, ry, rx - gap, ry, light, 1)
+    dxDrawLine(rx + gap, ry, rx + endPoint, ry, dark, 3)
+    dxDrawLine(rx + gap, ry, rx + endPoint, ry, light, 1)
+    dxDrawRectangle(rx, ry, 1, 1, light)
+end
 
 local function clamp(val, lo, hi)
     if val < lo then
@@ -158,7 +239,12 @@ function GtasaFreeroamClient.toggleFirstPerson(forceState)
         fpYaw = rz or 0.0
         fpPitch = 0.0
         fpRelYaw = 0.0
-        currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_BASE_FOV) or 72.0
+        if wasInVehicle then
+            currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_VEH_BASE_FOV) or 78.0
+        else
+            currentFov = (GtasaFreeroamData and GtasaFreeroamData.FP_BASE_FOV) or 72.0
+        end
+        refreshReticleCache()
         if type(getBlurLevel) == "function" then
             local lvl = getBlurLevel()
             savedBlurLevel = (type(lvl) == "number") and lvl or 36
@@ -178,9 +264,11 @@ function GtasaFreeroamClient.toggleFirstPerson(forceState)
         end
         addEventHandler("onClientPreRender", root, onPreRenderFirstPerson, true, "low-100")
         addEventHandler("onClientCursorMove", root, onCursorMoveFirstPerson)
+        addEventHandler("onClientRender", root, onRenderFirstPersonReticle)
     else
         removeEventHandler("onClientPreRender", root, onPreRenderFirstPerson)
         removeEventHandler("onClientCursorMove", root, onCursorMoveFirstPerson)
+        removeEventHandler("onClientRender", root, onRenderFirstPersonReticle)
         if type(GtasaFreeroamClient.setCameraOwner) == "function" then
             GtasaFreeroamClient.setCameraOwner("firstperson", false)
         end
@@ -262,6 +350,8 @@ onPreRenderFirstPerson = function(dtMs)
         and (type(isPedDoingGangDriveby) == "function" and isPedDoingGangDriveby(localPlayer) == true)
     local isAiming = (type(getPedControlState) == "function")
         and (getPedControlState(localPlayer, "aim_weapon") == true)
+    local isFiring = (type(getPedControlState) == "function")
+        and (getPedControlState(localPlayer, "fire") == true)
 
     -- Gamepad right stick via MTA 1.6 special_control_* analog controls
     if type(getAnalogControlState) == "function" then
@@ -311,6 +401,9 @@ onPreRenderFirstPerson = function(dtMs)
         if type(setPedCameraRotation) == "function" then
             setPedCameraRotation(localPlayer, (360.0 - worldYaw) % 360.0)
         end
+        if (isAiming or isFiring) and type(setElementRotation) == "function" then
+            setElementRotation(localPlayer, 0.0, 0.0, worldYaw, "default", true)
+        end
     end
 
     local bx, by, bz = false, false, false
@@ -331,10 +424,11 @@ onPreRenderFirstPerson = function(dtMs)
     local dirY = fwdY * cosP
     local dirZ = math.sin(pitchRad)
 
-    local antiClipOffset = inVeh and (isDriveby and 0.16 or 0.10) or 0.14
-    local camX = bx + fwdX * antiClipOffset
-    local camY = by + fwdY * antiClipOffset
-    local camZ = bz + (isDriveby and 0.08 or 0.05)
+    local vehicleType = (inVeh and type(getVehicleType) == "function") and getVehicleType(veh) or nil
+    local eyeFwd, eyeZ = GtasaFreeroamData.computeFirstPersonEyeOffset(inVeh, vehicleType, isDriveby)
+    local camX = bx + fwdX * eyeFwd
+    local camY = by + fwdY * eyeFwd
+    local camZ = bz + eyeZ
 
     local lookX = camX + dirX * 20.0
     local lookY = camY + dirY * 20.0
@@ -362,6 +456,7 @@ onPreRenderFirstPerson = function(dtMs)
 end
 
 addEventHandler("onClientResourceStart", resourceRoot, function()
+    refreshReticleCache()
     bindKey("F3", "down", function()
         GtasaFreeroamClient.toggleFirstPerson()
     end)

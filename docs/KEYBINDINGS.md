@@ -71,10 +71,10 @@ O servidor possui uma **interface dedicada para controle** (sem precisar de mous
 ### Câmera em Primeira Pessoa
 | Ação | Teclado / Mouse | Controle (Xbox) | Observação |
 | --- | --- | --- | --- |
-| Ativar / Desativar 1ª Pessoa | `F3` | Menu `LB+RB` → `Caos / Extras` | Também `/fp` |
+| Ativar / Desativar 1ª Pessoa | `F3` | Menu `LB+RB` → `Caos / Extras` | Também `/fp`. Em carros, a câmera fica elevada/avançada sobre painel e capô (motos usam offset menor) |
 | Olhar ao Redor | **Mouse** | **Analógico Direito** (`special_control_*`) | No carro, centraliza suavemente após `1.5s` acima de `12 km/h` |
-| Mirar / Atirar em 1ª Pessoa | **Botão Dir. (Mirar)** + **Botão Esq. (Atirar)** | **LT (Mirar)** + **RT (Atirar)** | Crosshair central + zoom suave (`72° → 54°`); só volta à 3ª pessoa em Sniper/RPG/Câmera |
-| Distorção de Velocidade no Carro | Automática | Automática | FOV dinâmico (`72° → 100°`) + Motion Blur proporcional à velocidade |
+| Mirar / Atirar em 1ª Pessoa | **Botão Dir. (Mirar)** + **Botão Esq. (Atirar)** | **LT (Mirar)** + **RT (Atirar)** | Permanece em 1ª pessoa com zoom suave (`72° → 54°`), personagem alinhado ao yaw da câmera e reticle projetado no ponto real de impacto (fallback central); só usa câmera nativa em Sniper/RPG/Câmera e Drive-By (modo 0) |
+| Distorção de Velocidade no Carro | Automática | Automática | FOV dinâmico (`78° → 100°`) + Motion Blur proporcional à velocidade |
 
 ### Drive-By (Atirar de Dentro do Veículo — Motorista e Passageiros)
 | Ação | Teclado / Mouse | Controle (Xbox) | Observação |
