@@ -19,6 +19,11 @@ addEvent("gtasa:police:evadeStatus", true)
 local WAYPOINT_REACH_DIST = 14.0
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
+local STUCK_REPLAN_THROTTLE_MS = 4000
+local DRIVEABLE_RECENT_LOS_MS = 1500
+local STRING_PULL_MAX_DIST = 65.0
+local STRING_PULL_MAX_STEPS = 2
+local REAR_RAY_BUMPER_OFFSET = 2.6
 -- Native gang drive-by control is reliable with the SMG slot; rifles/shotguns
 -- can be carried by cops but are not valid fallback drive-by weapons.
 local PASSENGER_DRIVEBY_SLOTS = { 4 }
@@ -32,6 +37,22 @@ local lastVehicleDamageMs = {} -- [veh] = ms
 local lastPedAssaultMs = {}    -- [ped] = ms
 local evadeHud = nil
 local evadeHudBound = false
+
+-- Reusable per-tick scratch buffers (cleared after use to avoid GC churn & element retention)
+local scratchStale = {}
+local scratchActiveShooters = {}
+local scratchRhinoFired = {}
+local scratchLosTargets = {}
+local scratchLosSeen = {}
+local scratchTargetSet = {}
+local scratchRawDangers = {}
+local scratchUnstuckInput = {}
+
+local function clearTable(tbl)
+    for k in pairs(tbl) do
+        tbl[k] = nil
+    end
+end
 
 local function setAnalogOrBool(ped, ctrl, val)
     if type(setPedAnalogControlState) == "function" then
@@ -51,7 +72,6 @@ local function clearVehicleControls(ped)
     setAnalogOrBool(ped, "brake_reverse", 0)
     if type(setPedControlState) == "function" then
         setPedControlState(ped, "handbrake", false)
-        setPedControlState(ped, "enter_exit", false)
         setPedControlState(ped, "vehicle_fire", false)
     end
 end
@@ -121,24 +141,28 @@ local function computeElementSpeedKmh(elem)
     return math.sqrt((vx * vx) + (vy * vy) + (vz * vz)) * 180.0
 end
 
-local function buildTargetElementSet(st, primaryTarget)
-    local set = {}
-    local function addTargetAndVeh(t)
-        if isElement(t) then
-            set[t] = true
-            local v = getPedOccupiedVehicle(t)
-            if isElement(v) then
-                set[v] = true
-            end
-        end
+local function addTargetToSet(set, t, allowOnFootRam)
+    if not isElement(t) then
+        return
     end
-    addTargetAndVeh(primaryTarget)
+    local v = getPedOccupiedVehicle(t)
+    if isElement(v) then
+        set[v] = true
+        set[t] = true
+    elseif allowOnFootRam then
+        set[t] = true
+    end
+end
+
+local function fillTargetElementSet(st, primaryTarget, allowOnFootRam)
+    clearTable(scratchTargetSet)
+    addTargetToSet(scratchTargetSet, primaryTarget, allowOnFootRam)
     if type(st.targets) == "table" then
         for i = 1, #st.targets do
-            addTargetAndVeh(st.targets[i])
+            addTargetToSet(scratchTargetSet, st.targets[i], allowOnFootRam)
         end
     end
-    return set
+    return scratchTargetSet
 end
 
 local function extractVehicleBasis3D(veh)
@@ -159,18 +183,11 @@ local function extractVehicleBasis3D(veh)
     return rightX, rightY, 0, fwdX, fwdY, 0, 0, 0, 1
 end
 
-local function castSinglePoliceObstacleRay(veh, ox, oy, oz, dirX, dirY, dirZ, startDist, endDist, targetSet)
+local function castObstacleRayHitDist(veh, sx, sy, sz, ex, ey, ez, targetSet, checkPeds, originX, originY, originZ)
     if type(processLineOfSight) ~= "function" then
-        return false
+        return nil
     end
-    local sx = ox + (dirX * startDist)
-    local sy = oy + (dirY * startDist)
-    local sz = oz + (dirZ * startDist)
-    local ex = ox + (dirX * endDist)
-    local ey = oy + (dirY * endDist)
-    local ez = oz + (dirZ * endDist)
-
-    local hit, _, _, _, hitElem, _, _, normalZ = processLineOfSight(
+    local hit, hx, hy, hz, hitElem, _, _, normalZ = processLineOfSight(
         sx,
         sy,
         sz,
@@ -179,7 +196,7 @@ local function castSinglePoliceObstacleRay(veh, ox, oy, oz, dirX, dirY, dirZ, st
         ez,
         true,
         true,
-        false,
+        checkPeds == true,
         true,
         false,
         false,
@@ -188,54 +205,160 @@ local function castSinglePoliceObstacleRay(veh, ox, oy, oz, dirX, dirY, dirZ, st
         veh
     )
     if not hit then
-        return false
+        return nil
     end
     if hitElem ~= nil and targetSet[hitElem] == true then
-        return false
+        return nil
     end
-    if hitElem == nil and type(normalZ) == "number" and normalZ >= GtasaPoliceData.GROUND_NORMAL_Z_THRESHOLD then
-        return false
+    local groundThresh = GtasaPoliceData.DRIVEABLE_LOS_GROUND_NORMAL_Z or GtasaPoliceData.GROUND_NORMAL_Z_THRESHOLD
+    if hitElem == nil and type(normalZ) == "number" and normalZ >= groundThresh then
+        return nil
     end
-    return true
+    if type(hx) == "number" and type(hy) == "number" and type(hz) == "number" then
+        return GtasaPoliceData.dist3D(originX, originY, originZ, hx, hy, hz)
+    end
+    return 0.0
 end
 
-local function detectPoliceObstacles3Ray(veh, vx, vy, vz, targetSet)
+local function hasClearVehicleCorridor(veh, vx, vy, vz, tx, ty, tz, dist, targetSet, checkPeds)
+    if dist < 1e-3 or type(processLineOfSight) ~= "function" then
+        return true
+    end
+
+    local ux = (tx - vx) / dist
+    local uy = (ty - vy) / dist
+    local perpX = uy
+    local perpY = -ux
+    local lat = GtasaPoliceData.DRIVEABLE_LOS_LATERAL_OFFSET or 0.95
+    local zOff = GtasaPoliceData.DRIVEABLE_LOS_Z_OFFSET or 0.45
+    local startFwd = math.min(2.4, dist * 0.3)
+
+    local baseSX = vx + (ux * startFwd)
+    local baseSY = vy + (uy * startFwd)
+    local sz = vz + zOff
+    local ez = tz + zOff
+
+    local leftHit = castObstacleRayHitDist(
+        veh,
+        baseSX - (perpX * lat),
+        baseSY - (perpY * lat),
+        sz,
+        tx - (perpX * lat),
+        ty - (perpY * lat),
+        ez,
+        targetSet,
+        checkPeds,
+        vx,
+        vy,
+        sz
+    )
+    if leftHit ~= nil then
+        return false
+    end
+
+    local rightHit = castObstacleRayHitDist(
+        veh,
+        baseSX + (perpX * lat),
+        baseSY + (perpY * lat),
+        sz,
+        tx + (perpX * lat),
+        ty + (perpY * lat),
+        ez,
+        targetSet,
+        checkPeds,
+        vx,
+        vy,
+        sz
+    )
+    return rightHit == nil
+end
+
+local function hasDriveableLOS(veh, vx, vy, vz, tx, ty, tz, distToTarget, hasLOS, st, nowMs, targetSet, checkPeds)
+    local recentlySeen = (st.lastSeenAtMs ~= nil) and ((nowMs - st.lastSeenAtMs) < DRIVEABLE_RECENT_LOS_MS)
+    local hasVision = (hasLOS == true) or (distToTarget <= 22.0 and recentlySeen)
+    if not hasVision then
+        return false
+    end
+    if math.abs(tz - vz) > (GtasaPoliceData.DRIVEABLE_LOS_MAX_DZ or 4.5) then
+        return false
+    end
+    if distToTarget > (GtasaPoliceData.DRIVEABLE_LOS_MAX_DIST or 95.0) then
+        return false
+    end
+    return hasClearVehicleCorridor(veh, vx, vy, vz, tx, ty, tz, distToTarget, targetSet, checkPeds)
+end
+
+local function canStringPullToWaypoint(veh, vx, vy, vz, wp, targetSet, checkPeds)
+    if type(wp) ~= "table" or type(wp.x) ~= "number" or type(wp.y) ~= "number" then
+        return false
+    end
+    local wz = tonumber(wp.z) or vz
+    if math.abs(wz - vz) > (GtasaPoliceData.DRIVEABLE_LOS_MAX_DZ or 4.5) then
+        return false
+    end
+    local dist = GtasaPoliceData.dist2D(vx, vy, wp.x, wp.y)
+    if dist > STRING_PULL_MAX_DIST then
+        return false
+    end
+    return hasClearVehicleCorridor(veh, vx, vy, vz, wp.x, wp.y, wz, dist, targetSet, checkPeds)
+end
+
+local function scanContextSteeringDangers(veh, vx, vy, vz, anglesDeg, rayLen, targetSet, checkPeds)
     local rightX, rightY, rightZ, fwdX, fwdY, fwdZ, upX, upY, upZ = extractVehicleBasis3D(veh)
     -- Low 3D ray origin: base + 0.35 * Up (zero upward +0.06 bias!)
     local ox = vx + (upX * 0.35)
     local oy = vy + (upY * 0.35)
     local oz = vz + (upZ * 0.35)
+    local startDist = GtasaPoliceData.OBSTACLE_RAY_START_DIST or 3.2
 
-    local startD = GtasaPoliceData.OBSTACLE_RAY_START_DIST or 3.2
-    local centerD = GtasaPoliceData.OBSTACLE_RAY_CENTER_DIST or 11.5
-    local sideD = GtasaPoliceData.OBSTACLE_RAY_SIDE_DIST or 9.5
-    local feelerRad = math.rad(GtasaPoliceData.OBSTACLE_FEELER_DEG or 25.0)
-    local cosF = math.cos(feelerRad)
-    local sinF = math.sin(feelerRad)
+    local n = #anglesDeg
+    local anyObstacle = false
+    local frontClearDist = rayLen
 
-    local leftDirX = (fwdX * cosF) - (rightX * sinF)
-    local leftDirY = (fwdY * cosF) - (rightY * sinF)
-    local leftDirZ = (fwdZ * cosF) - (rightZ * sinF)
+    for i = 1, n do
+        local angDeg = anglesDeg[i]
+        local rad = math.rad(angDeg)
+        local c = math.cos(rad)
+        local s = math.sin(rad)
+        -- +deg = LEFT (-right), -deg = RIGHT (+right)
+        local dirX = (fwdX * c) - (rightX * s)
+        local dirY = (fwdY * c) - (rightY * s)
+        local dirZ = (fwdZ * c) - (rightZ * s)
 
-    local rightDirX = (fwdX * cosF) + (rightX * sinF)
-    local rightDirY = (fwdY * cosF) + (rightY * sinF)
-    local rightDirZ = (fwdZ * cosF) + (rightZ * sinF)
+        local sx = ox + (dirX * startDist)
+        local sy = oy + (dirY * startDist)
+        local sz = oz + (dirZ * startDist)
+        local ex = ox + (dirX * rayLen)
+        local ey = oy + (dirY * rayLen)
+        local ez = oz + (dirZ * rayLen)
 
-    local centerHit = castSinglePoliceObstacleRay(veh, ox, oy, oz, fwdX, fwdY, fwdZ, startD, centerD, targetSet)
-    local leftHit = castSinglePoliceObstacleRay(veh, ox, oy, oz, leftDirX, leftDirY, leftDirZ, startD, sideD, targetSet)
-    local rightHit = castSinglePoliceObstacleRay(
-        veh,
-        ox,
-        oy,
-        oz,
-        rightDirX,
-        rightDirY,
-        rightDirZ,
-        startD,
-        sideD,
-        targetSet
-    )
-    return centerHit, leftHit, rightHit
+        local hitDist = castObstacleRayHitDist(veh, sx, sy, sz, ex, ey, ez, targetSet, checkPeds, ox, oy, oz)
+        local danger = GtasaPoliceData.computeRayDanger(hitDist, startDist, rayLen)
+        scratchRawDangers[i] = danger
+        if danger > 0.0 then
+            anyObstacle = true
+        end
+        if angDeg == 0 then
+            frontClearDist = hitDist or rayLen
+        end
+    end
+    for i = n + 1, #scratchRawDangers do
+        scratchRawDangers[i] = nil
+    end
+
+    return scratchRawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ
+end
+
+local function castRearUnstuckRay(veh, ox, oy, oz, fwdX, fwdY, fwdZ, targetSet, checkPeds)
+    local rearLen = GtasaPoliceData.UNSTUCK_REAR_RAY_LEN or 6.0
+    local sx = ox - (fwdX * REAR_RAY_BUMPER_OFFSET)
+    local sy = oy - (fwdY * REAR_RAY_BUMPER_OFFSET)
+    local sz = oz - (fwdZ * REAR_RAY_BUMPER_OFFSET)
+    local ex = sx - (fwdX * rearLen)
+    local ey = sy - (fwdY * rearLen)
+    local ez = sz - (fwdZ * rearLen)
+    local hitDist = castObstacleRayHitDist(veh, sx, sy, sz, ex, ey, ez, targetSet, checkPeds, sx, sy, sz)
+    return hitDist or rearLen
 end
 
 local function selectDrivebyWeaponSlot(ped, seat)
@@ -508,7 +631,6 @@ local function updateVehiclePursuit(
     local usingLkp = not hasLOS and type(st.lkpX) == "number" and type(st.lkpY) == "number"
     local navX = usingLkp and st.lkpX or tx
     local navY = usingLkp and st.lkpY or ty
-    local distToNav = GtasaPoliceData.dist2D(vx, vy, navX, navY)
 
     if not isRhino then
         local shouldPrepareDismount = (
@@ -524,11 +646,6 @@ local function updateVehiclePursuit(
                 setAnalogOrBool(ped, "vehicle_right", 0)
                 if type(setPedControlState) == "function" then
                     setPedControlState(ped, "handbrake", true)
-                    setPedControlState(ped, "enter_exit", false)
-                end
-            else
-                if type(setPedControlState) == "function" then
-                    setPedControlState(ped, "enter_exit", false)
                 end
             end
             updatePoliceDriveby(
@@ -552,9 +669,6 @@ local function updateVehiclePursuit(
     end
 
     if seat ~= 0 then
-        if type(setPedControlState) == "function" then
-            setPedControlState(ped, "enter_exit", false)
-        end
         if not isRhino then
             updatePoliceDriveby(
                 ped,
@@ -578,7 +692,6 @@ local function updateVehiclePursuit(
 
     if type(setPedControlState) == "function" then
         setPedControlState(ped, "handbrake", false)
-        setPedControlState(ped, "enter_exit", false)
     end
 
     local velX, velY, velZ = getElementVelocity(veh)
@@ -586,25 +699,51 @@ local function updateVehiclePursuit(
     local tvx, tvy = getElementVelocity(targetRef)
     local _, _, rzt = getElementRotation(targetRef)
 
-    local goalX, goalY
+    local allowOnFootRam = GtasaPoliceData.isOnFootRammingAllowed(model)
+    local protectOnFootTarget = (not targetInVeh) and (not allowOnFootRam)
+    local checkPeds = (not targetInVeh)
+    local targetSet = fillTargetElementSet(st, target, allowOnFootRam)
+
+    local directGoalX, directGoalY
     if usingLkp then
-        goalX, goalY = navX, navY
+        directGoalX, directGoalY = navX, navY
     elseif distToTarget <= 28.0 then
-        -- Close pursuit is a direct contact run. The PIT target point behind
-        -- the suspect is useful at range but makes the cruiser peel away at
-        -- the moment it should close the final gap.
-        goalX, goalY = getElementPosition(targetRef)
+        directGoalX, directGoalY = getElementPosition(targetRef)
     else
-        goalX, goalY = GtasaPoliceData.computePursuitTargetPoint(
+        directGoalX, directGoalY = GtasaPoliceData.computePursuitTargetPoint(
             vx, vy, rz, velX, velY, tx, ty, rzt, tvx, tvy
         )
     end
+    local goalX, goalY = directGoalX, directGoalY
 
     local wps = st.waypoints
-    local useWaypoints = (distToNav > 38.0)
-        and not (hasLOS and distToTarget <= 55.0)
-        and type(wps) == "table"
-        and #wps > 0
+    local hasWaypoints = (type(wps) == "table" and #wps > 0)
+    local useWaypoints = false
+    if hasWaypoints then
+        if usingLkp then
+            useWaypoints = true
+        else
+            local distToDirect = GtasaPoliceData.dist2D(vx, vy, directGoalX, directGoalY)
+            local directClear = hasDriveableLOS(
+                veh, vx, vy, vz, directGoalX, directGoalY, tz, distToDirect, hasLOS, st, nowMs, targetSet, checkPeds
+            )
+            if directClear then
+                useWaypoints = false
+            else
+                local sameAsTarget = GtasaPoliceData.dist2D(directGoalX, directGoalY, tx, ty) < 0.25
+                if (not sameAsTarget) and hasDriveableLOS(
+                    veh, vx, vy, vz, tx, ty, tz, distToTarget, hasLOS, st, nowMs, targetSet, checkPeds
+                ) then
+                    goalX, goalY = tx, ty
+                    useWaypoints = false
+                else
+                    useWaypoints = true
+                end
+            end
+        end
+    end
+
+    local cornerSpeedCapKmh = 140.0
     if useWaypoints then
         local idx = st.waypointIndex or 1
         while idx <= #wps do
@@ -615,16 +754,35 @@ local function updateVehiclePursuit(
                 break
             end
         end
-        st.waypointIndex = idx
         if idx <= #wps then
-            goalX = wps[idx].x
-            goalY = wps[idx].y
+            local pulled = 0
+            while idx < #wps and pulled < STRING_PULL_MAX_STEPS do
+                if canStringPullToWaypoint(veh, vx, vy, vz, wps[idx + 1], targetSet, checkPeds) then
+                    idx = idx + 1
+                    pulled = pulled + 1
+                else
+                    break
+                end
+            end
+            local ppX, ppY, nextIdx, cornerCap = GtasaPoliceData.computePurePursuitLookahead(
+                vx, vy, rz, speedKmh, wps, idx
+            )
+            st.waypointIndex = nextIdx
+            goalX, goalY = ppX, ppY
+            cornerSpeedCapKmh = cornerCap
+        else
+            st.waypointIndex = idx
+            useWaypoints = false
         end
     end
 
-    local baseSteer, diff = GtasaPoliceData.computeSteerForTarget(vx, vy, rz, goalX, goalY)
+    local _, diff = GtasaPoliceData.computeSteerForTarget(vx, vy, rz, goalX, goalY)
     local absDiff = math.abs(diff)
-    local isRammingClose = (distToTarget <= 28.0 and absDiff <= 35.0)
+    local isRammingClose = (not protectOnFootTarget)
+        and (not useWaypoints)
+        and (distToTarget <= 28.0)
+        and (absDiff <= 35.0)
+
     local baseTargetKmh
     if isRammingClose then
         baseTargetKmh = 140.0
@@ -635,44 +793,101 @@ local function updateVehiclePursuit(
     else
         baseTargetKmh = 52.0
     end
-
-    local targetSet = buildTargetElementSet(st, target)
-    local centerHit, leftHit, rightHit = detectPoliceObstacles3Ray(veh, vx, vy, vz, targetSet)
-
-    local dt = (st.lastPursuitTickMs and (nowMs - st.lastPursuitTickMs)) or GtasaPoliceData.SYNC_TICK_MS
-    st.lastPursuitTickMs = nowMs
-    local isReversing = (st.reverseUntilMs ~= nil and nowMs < st.reverseUntilMs)
-    if not isReversing then
-        if speedKmh < 3.5 then
-            st.stuckMs = (st.stuckMs or 0) + dt
-        else
-            st.stuckMs = 0
-        end
+    if useWaypoints then
+        baseTargetKmh = math.min(baseTargetKmh, cornerSpeedCapKmh)
+    end
+    if protectOnFootTarget then
+        baseTargetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, baseTargetKmh)
     end
 
-    local avoid = GtasaPoliceData.computePoliceObstacleAvoidance(
-        baseSteer,
-        baseTargetKmh,
-        centerHit,
-        leftHit,
-        rightHit,
-        speedKmh,
-        st.stuckMs,
-        isReversing,
-        st.reverseSteer,
-        isRammingClose
+    -- Dynamic LOD for Context Steering (7 rays near/obstructed/unstuck, 3 rays >100m or >=3 clear straight ticks)
+    local distToLocal = 0.0
+    if isElement(localPlayer) then
+        local lpx, lpy = getElementPosition(localPlayer)
+        if type(lpx) == "number" and type(lpy) == "number" then
+            distToLocal = GtasaPoliceData.dist2D(vx, vy, lpx, lpy)
+        end
+    end
+    if distToLocal > GtasaPoliceData.CONTEXT_LOD_DIST then
+        st.isDistantLod = true
+    elseif distToLocal <= GtasaPoliceData.CONTEXT_LOD_EXPAND_DIST then
+        st.isDistantLod = false
+    end
+
+    local inUnstuck = (st.unstuckFsm ~= nil and st.unstuckFsm.state ~= "DRIVE")
+    local useFullRays = (not st.isDistantLod)
+        and ((st.clearTicks or 0) < GtasaPoliceData.CONTEXT_LOD_CLEAR_TICKS)
+    if st.lastHadObstacle or inUnstuck then
+        useFullRays = true
+    end
+    local anglesDeg = useFullRays
+        and GtasaPoliceData.CONTEXT_RAY_ANGLES_FULL
+        or GtasaPoliceData.CONTEXT_RAY_ANGLES_LOD
+
+    local rayLen = GtasaPoliceData.computeContextRayLength(speedKmh)
+    local rawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ = scanContextSteeringDangers(
+        veh, vx, vy, vz, anglesDeg, rayLen, targetSet, checkPeds
     )
+    st.lastHadObstacle = anyObstacle
+    if not anyObstacle and absDiff <= 20.0 then
+        st.clearTicks = math.min(GtasaPoliceData.CONTEXT_LOD_CLEAR_TICKS, (st.clearTicks or 0) + 1)
+    else
+        st.clearTicks = 0
+    end
 
-    if avoid.startReverse then
-        st.reverseUntilMs = nowMs + (avoid.reverseDurationMs or GtasaPoliceData.POLICE_REVERSE_DURATION_MS)
-        st.reverseSteer = avoid.steer
-        st.stuckMs = 0
-        if type(wps) == "table" and (st.waypointIndex or 1) <= #wps then
-            st.waypointIndex = (st.waypointIndex or 1) + 1
+    local cs = GtasaPoliceData.computeContextSteering(anglesDeg, rawDangers, diff, baseTargetKmh)
+
+    -- Rear ray strictly gated to REVERSE_COMMIT (castRearRay == true)
+    local rearClearDist = nil
+    if st.unstuckFsm ~= nil and st.unstuckFsm.state == "REVERSE_COMMIT" then
+        rearClearDist = castRearUnstuckRay(veh, ox, oy, oz, fwdX, fwdY, fwdZ, targetSet, checkPeds)
+    end
+
+    scratchUnstuckInput.nowMs = nowMs
+    scratchUnstuckInput.x = vx
+    scratchUnstuckInput.y = vy
+    scratchUnstuckInput.speedKmh = speedKmh
+    scratchUnstuckInput.wantsMove = (baseTargetKmh > 1.0)
+    scratchUnstuckInput.allFrontalBlocked = (cs.allFrontalBlocked == true)
+    scratchUnstuckInput.frontClearDist = frontClearDist
+    scratchUnstuckInput.rearClearDist = rearClearDist
+    scratchUnstuckInput.leftClearScore = cs.leftClearScore
+    scratchUnstuckInput.rightClearScore = cs.rightClearScore
+    scratchUnstuckInput.headingDeg = tonumber(rz) or 0
+    scratchUnstuckInput.desiredHeadingDeg = GtasaPoliceData.computeHeadingMTA(goalX - vx, goalY - vy)
+
+    local nextFsm, fsmOut = GtasaPoliceData.stepUnstuckFsm(st.unstuckFsm, scratchUnstuckInput)
+    st.unstuckFsm = nextFsm
+    clearTable(scratchTargetSet)
+
+    if fsmOut.requestReplan
+        and (nowMs - (st.lastStuckReplanSentMs or -10000)) >= STUCK_REPLAN_THROTTLE_MS
+    then
+        st.lastStuckReplanSentMs = nowMs
+        if type(triggerServerEvent) == "function" then
+            triggerServerEvent("gtasa:police:reportStuckReplan", resourceRoot, ped)
         end
     end
 
-    local steer = avoid.steer
+    local steer, driveMode, targetKmh
+    if fsmOut.mode == "reverse" then
+        steer = fsmOut.steer
+        driveMode = "reverse"
+        targetKmh = 0.0
+    elseif fsmOut.mode == "pivot" then
+        steer = fsmOut.steer
+        driveMode = "drive"
+        targetKmh = fsmOut.targetKmh
+    elseif cs.allBlocked then
+        steer = cs.steer
+        driveMode = "brake"
+        targetKmh = 0.0
+    else
+        steer = cs.steer
+        driveMode = "drive"
+        targetKmh = cs.targetKmh
+    end
+
     if steer > 0 then
         setAnalogOrBool(ped, "vehicle_left", steer)
         setAnalogOrBool(ped, "vehicle_right", 0)
@@ -684,13 +899,13 @@ local function updateVehiclePursuit(
         setAnalogOrBool(ped, "vehicle_right", 0)
     end
 
-    if avoid.mode == "reverse" then
+    if driveMode == "reverse" then
         setAnalogOrBool(ped, "accelerate", 0)
         setAnalogOrBool(ped, "brake_reverse", 1.0)
-    elseif avoid.mode == "brake" then
+    elseif driveMode == "brake" or targetKmh <= 0.1 then
         setAnalogOrBool(ped, "accelerate", 0)
         setAnalogOrBool(ped, "brake_reverse", 0.8)
-    elseif speedKmh < avoid.targetKmh then
+    elseif speedKmh < targetKmh then
         setAnalogOrBool(ped, "accelerate", 1.0)
         setAnalogOrBool(ped, "brake_reverse", 0)
     else
@@ -847,7 +1062,6 @@ local function updateIdleBehavior(ped)
     local seat = (type(getPedOccupiedVehicleSeat) == "function") and getPedOccupiedVehicleSeat(ped) or 0
     if type(setPedControlState) == "function" then
         setPedControlState(ped, "handbrake", false)
-        setPedControlState(ped, "enter_exit", false)
         setPedControlState(ped, "vehicle_fire", false)
     end
     if seat ~= 0 then
@@ -867,21 +1081,22 @@ local function updateIdleBehavior(ped)
 end
 
 local function collectLiveLosTargets(st)
-    local out = {}
-    local seen = {}
+    clearTable(scratchLosTargets)
+    clearTable(scratchLosSeen)
     if type(st.targets) == "table" then
         for i = 1, #st.targets do
             local t = st.targets[i]
-            if isElement(t) and not isPedDead(t) and not seen[t] then
-                seen[t] = true
-                out[#out + 1] = t
+            if isElement(t) and not isPedDead(t) and not scratchLosSeen[t] then
+                scratchLosSeen[t] = true
+                scratchLosTargets[#scratchLosTargets + 1] = t
             end
         end
     end
-    if #out == 0 and isElement(st.target) and not isPedDead(st.target) then
-        out[1] = st.target
+    if #scratchLosTargets == 0 and isElement(st.target) and not isPedDead(st.target) then
+        scratchLosTargets[1] = st.target
     end
-    return out
+    clearTable(scratchLosSeen)
+    return scratchLosTargets
 end
 
 local function syncTick()
@@ -889,13 +1104,13 @@ local function syncTick()
         return
     end
     local nowMs = getTickCount()
-    local stale = {}
-    local activeShootersByTarget = {}
-    local rhinoFiredByTarget = {}
+    clearTable(scratchStale)
+    clearTable(scratchActiveShooters)
+    clearTable(scratchRhinoFired)
 
     for ped, st in pairs(syncedCops) do
         if not isElement(ped) or isPedDead(ped) then
-            stale[#stale + 1] = ped
+            scratchStale[#scratchStale + 1] = ped
         else
             local occVeh = getPedOccupiedVehicle(ped)
             local isLocalSync = isElementSyncer(ped) or (isElement(occVeh) and isElementSyncer(occVeh))
@@ -921,6 +1136,9 @@ local function syncTick()
                         local px, py, pz = getElementPosition(ped)
                         local tx, ty, tz = getElementPosition(target)
                         local hasLOS = checkLineOfSight(px, py, pz, tx, ty, tz, ped)
+                        if hasLOS then
+                            st.lastSeenAtMs = nowMs
+                        end
 
                         if (nowMs - (st.lastLosSentMs or -1000)) >= GtasaPoliceData.LOS_REPORT_THROTTLE_MS then
                             st.lastLosSentMs = nowMs
@@ -948,8 +1166,8 @@ local function syncTick()
                                 targetInVeh,
                                 hasLOS,
                                 nowMs,
-                                activeShootersByTarget,
-                                rhinoFiredByTarget
+                                scratchActiveShooters,
+                                scratchRhinoFired
                             )
                         else
                             updateFootPursuit(
@@ -963,7 +1181,7 @@ local function syncTick()
                                 tz,
                                 hasLOS,
                                 nowMs,
-                                activeShootersByTarget
+                                scratchActiveShooters
                             )
                         end
                     end
@@ -972,13 +1190,18 @@ local function syncTick()
         end
     end
 
-    for i = 1, #stale do
-        local deadPed = stale[i]
+    for i = 1, #scratchStale do
+        local deadPed = scratchStale[i]
         if isElement(deadPed) then
             clearAllCopControls(deadPed)
         end
         syncedCops[deadPed] = nil
     end
+
+    clearTable(scratchStale)
+    clearTable(scratchActiveShooters)
+    clearTable(scratchRhinoFired)
+    clearTable(scratchLosTargets)
 end
 
 local function handlePoliceSyncState(payload)
@@ -1035,11 +1258,14 @@ local function handlePoliceSyncState(payload)
         meleePhase = false,
         wasLocalSync = prev and prev.wasLocalSync or false,
         losAcquiredAtMs = prev and prev.losAcquiredAtMs or nil,
+        lastSeenAtMs = prev and prev.lastSeenAtMs or nil,
         lastRhinoFireMs = prev and prev.lastRhinoFireMs or -10000,
         lastLosSentMs = prev and prev.lastLosSentMs or -1000,
-        stuckMs = prev and prev.stuckMs or 0,
-        reverseUntilMs = prev and prev.reverseUntilMs or nil,
-        reverseSteer = prev and prev.reverseSteer or 0,
+        unstuckFsm = prev and prev.unstuckFsm or nil,
+        lastStuckReplanSentMs = prev and prev.lastStuckReplanSentMs or -10000,
+        clearTicks = prev and prev.clearTicks or 0,
+        lastHadObstacle = prev and prev.lastHadObstacle or false,
+        isDistantLod = prev and prev.isDistantLod or false,
     }
 end
 
@@ -1307,6 +1533,14 @@ stopClientSync = function()
     syncedCops = {}
     lastVehicleDamageMs = {}
     lastPedAssaultMs = {}
+    clearTable(scratchStale)
+    clearTable(scratchActiveShooters)
+    clearTable(scratchRhinoFired)
+    clearTable(scratchLosTargets)
+    clearTable(scratchLosSeen)
+    clearTable(scratchTargetSet)
+    clearTable(scratchRawDangers)
+    clearTable(scratchUnstuckInput)
     evadeHud = nil
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:policeSyncState", resourceRoot, handlePoliceSyncState)

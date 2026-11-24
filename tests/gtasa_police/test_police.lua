@@ -110,6 +110,7 @@ local function installMocks(opts)
     local releaseCalls = {}
     local evictEvents = {}
     local findPathCalls = {}
+    local findPathCoordsCalls = {}
     local poolVehSlots = {}
     local poolPedSlots = {}
 
@@ -342,13 +343,40 @@ local function installMocks(opts)
         return {}
     end)
 
-    return {
+    local env = nil
+    if not opts.legacyNavMock then
+        mock.registerExport("gtasa_nav", "findPathCoords", function(nodeType, startId, goalId, maxSteps, allowWrongWay)
+            findPathCoordsCalls[#findPathCoordsCalls + 1] = {
+                nodeType = nodeType,
+                startId = startId,
+                goalId = goalId,
+                maxSteps = maxSteps,
+                allowWrongWay = allowWrongWay,
+            }
+            if nodesById[startId] and nodesById[goalId] then
+                local sNode = nodesById[startId]
+                if startId == goalId or (env and env.returnPartialPath == true) then
+                    return { { id = sNode.id, x = sNode.x, y = sNode.y, z = sNode.z } }
+                end
+                local gNode = nodesById[goalId]
+                return {
+                    { id = sNode.id, x = sNode.x, y = sNode.y, z = sNode.z },
+                    { id = gNode.id, x = gNode.x, y = gNode.y, z = gNode.z },
+                }
+            end
+            return {}
+        end)
+    end
+
+    env = {
         cfg = cfg,
         poolMgr = poolMgr,
         reserveCalls = reserveCalls,
         releaseCalls = releaseCalls,
         evictEvents = evictEvents,
         findPathCalls = findPathCalls,
+        findPathCoordsCalls = findPathCoordsCalls,
+        returnPartialPath = (opts.returnPartialPath == true),
         countVehSlots = function()
             if poolMgr then
                 return poolMgr.getPoolUsage().vehicles.police
@@ -362,6 +390,7 @@ local function installMocks(opts)
             return countMap(poolPedSlots)
         end,
     }
+    return env
 end
 
 local function loadServerMain()
@@ -943,8 +972,9 @@ describe("gtasa_police :: server adapter integration", function()
         setWantedLevel(p, 3, "test")
         mock.advanceTime(500)
         assert_eq(getActivePoliceCount(), 5)
-        assert_true(#env.findPathCalls > 0)
-        assert_true(env.findPathCalls[1].allowWrongWay == true)
+        assert_true(#env.findPathCoordsCalls > 0)
+        assert_true(env.findPathCoordsCalls[1].allowWrongWay == true)
+        assert_eq(env.findPathCoordsCalls[1].maxSteps, GtasaPoliceData.INTERCEPT_MAX_STEPS)
 
         -- Verify primary active weapon at 3* is MP5 (29, slot 4)
         for _, ped in ipairs(getElementsByType("ped")) do
@@ -2357,6 +2387,214 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(trueReleaseEvts[1].args[1].ped, v2c0)
         assert_eq(trueReleaseEvts[1].args[1].mode, "release")
     end)
+
+    it("[W1-3] uses findPathCoords, amortizes A* to <=3/tick, preserves unchanged routes, and validates stuck replan",
+        function()
+            local env = installMocks()
+            loadServerMain()
+
+            local wanted = mock.createPlayer("AmortTarget", "SERW13A", { pos = { 2495, -1688, 13.5 } })
+            local nonSyncer = mock.createPlayer("SpoofClient", "SERW13B", { pos = { 2500, -1688, 13.5 } })
+
+            -- 5* spawns 6 vehicles -> 6 initial findPathCoords calls (and 0 legacy findPath calls)
+            setWantedLevel(wanted, 5, "test_w13_amort")
+            mock.advanceTime(500)
+            assert_eq(getActivePoliceCount(), 6)
+            assert_eq(#env.findPathCoordsCalls, 6)
+            assert_eq(#env.findPathCalls, 0)
+
+            -- Clear counters, keep target stationary past INTERCEPT_REFRESH_MS (2000ms) -> 0 A* recalculations!
+            for i = #env.findPathCoordsCalls, 1, -1 do
+                env.findPathCoordsCalls[i] = nil
+            end
+            mock.clearClientEvents()
+            mock.advanceTime(2500)
+            assert_eq(#env.findPathCoordsCalls, 0, "stationary target (<=20m) must not recalculate A*")
+
+            -- Move target > 20m away and report fresh LOS so units route to the new position
+            local polVehs = {}
+            for _, v in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(v) then
+                    polVehs[#polVehs + 1] = v
+                end
+            end
+            assert_eq(#polVehs, 6)
+            local firstCop = getVehicleOccupant(polVehs[1], 0)
+            assert_not_nil(firstCop)
+            -- Place polVehs[1] 35m from wanted's new position (>22m dismount range, <=70m LOS range)
+            setElementPosition(polVehs[1], 2505, -1688, 13.5)
+            setElementPosition(firstCop, 2505, -1688, 13.5)
+            mock.setElementSyncer(firstCop, wanted)
+            mock.setElementSyncer(polVehs[1], wanted)
+            setElementPosition(wanted, 2540, -1688, 13.5) -- moved 45m (> 20m)
+            mock.triggerServerEvent(wanted, "gtasa:police:reportLOS", resourceRoot, firstCop, wanted, true)
+
+            -- Single 500ms tick must cap A* refreshes at strictly 3 units!
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 3, "amortized A* must refresh at most 3 units per 500ms tick")
+            assert_eq(env.findPathCoordsCalls[1].maxSteps, GtasaPoliceData.INTERCEPT_MAX_STEPS)
+
+            -- Next 500ms tick refreshes the remaining 3 units via round-robin cursor!
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 6, "round-robin cursor must refresh the next 3 units on tick 2")
+
+            -- Subsequent tick without further >20m movement makes 0 extra A* calls
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 6)
+
+            -- reportStuckReplan validation: non-syncer spoof is rejected (0 A* calls)
+            mock.triggerServerEvent(nonSyncer, "gtasa:police:reportStuckReplan", resourceRoot, firstCop)
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 6, "non-syncer reportStuckReplan must be rejected")
+
+            -- Valid syncer reportStuckReplan forces immediate replan on next tick, then throttles for 4s
+            mock.triggerServerEvent(wanted, "gtasa:police:reportStuckReplan", resourceRoot, firstCop)
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 7, "valid syncer reportStuckReplan must trigger replan")
+
+            -- Duplicate within 4s throttle is ignored
+            mock.triggerServerEvent(wanted, "gtasa:police:reportStuckReplan", resourceRoot, firstCop)
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 7, "reportStuckReplan must enforce 4s per-unit throttle")
+
+            -- Off-screen stuck recycle: >120m from all players and out of LOS recycles safely on next tick
+            local farVeh = polVehs[2]
+            local farCop = getVehicleOccupant(farVeh, 0)
+            assert_not_nil(farCop)
+            setElementPosition(farVeh, 2675, -1688, 13.5) -- 135m from wanted, 175m from nonSyncer (> 120m, <= 190m)
+            setElementPosition(farCop, 2675, -1688, 13.5)
+            mock.setElementSyncer(farVeh, wanted)
+            mock.advanceTime(2500) -- expire fresh LOS (> 2000ms)
+            mock.triggerServerEvent(wanted, "gtasa:police:reportStuckReplan", resourceRoot, farCop)
+            mock.advanceTime(500)
+            assert_false(isPoliceVehicle(farVeh), "far off-screen stuck unit (>120m, no LOS) should recycle safely")
+        end
+    )
+
+    it("[W1-3 R1] rejects dismounted vehicle-only syncer on reportLOS/reportStuckReplan and non-ped copPed",
+        function()
+            local env = installMocks()
+            loadServerMain()
+
+            local clientA = mock.createPlayer("FootSyncer", "SERW13FA", { pos = { 2495, -1688, 13.5 } })
+            local clientB = mock.createPlayer("VehOnlySyncer", "SERW13FB", { pos = { 2500, -1688, 13.5 } })
+
+            setWantedLevel(clientA, 1, "test_dismount_sec")
+            mock.advanceTime(500)
+
+            local cruiser = nil
+            for _, v in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(v) then
+                    cruiser = v
+                    break
+                end
+            end
+            assert_not_nil(cruiser)
+            local cop = getVehicleOccupant(cruiser, 0)
+            assert_not_nil(cop)
+
+            -- Dismount cop so getPedOccupiedVehicle(cop) == nil; clientA syncs cop, clientB syncs only unit.vehicle
+            removePedFromVehicle(cop)
+            setElementPosition(cop, 2505, -1688, 13.5)
+            setElementPosition(cruiser, 2540, -1688, 13.5)
+            mock.setElementSyncer(cop, clientA)
+            mock.setElementSyncer(cruiser, clientB)
+
+            -- Keep clear counter for A* calls
+            for i = #env.findPathCoordsCalls, 1, -1 do
+                env.findPathCoordsCalls[i] = nil
+            end
+
+            -- clientB (syncing only unit.vehicle while cop is on foot) MUST be rejected for reportStuckReplan
+            local debugBefore = #mock.getDebugLog()
+            mock.triggerServerEvent(clientB, "gtasa:police:reportStuckReplan", resourceRoot, cop)
+            mock.advanceTime(500)
+            assert_eq(#env.findPathCoordsCalls, 0, "veh-only syncer of dismounted cop must not trigger stuck replan")
+            local sawReplanReject = false
+            local logs = mock.getDebugLog()
+            for i = debugBefore + 1, #logs do
+                if string.find(logs[i].text, "reportStuckReplan rejeitado", 1, true) then
+                    sawReplanReject = true
+                    break
+                end
+            end
+            assert_true(sawReplanReject, "veh-only syncer of dismounted cop must log reportStuckReplan rejection")
+
+            -- clientB MUST also be rejected for reportLOS (must not reset 45s 1* decay timer!)
+            mock.advanceTime(40000)
+            assert_eq(getWantedLevel(clientA), 1)
+            local losLogBefore = #mock.getDebugLog()
+            mock.triggerServerEvent(clientB, "gtasa:police:reportLOS", resourceRoot, cop, clientA, true)
+            local sawLosReject = false
+            logs = mock.getDebugLog()
+            for i = losLogBefore + 1, #logs do
+                if string.find(logs[i].text, "reportLOS rejeitado", 1, true) then
+                    sawLosReject = true
+                    break
+                end
+            end
+            assert_true(sawLosReject, "veh-only syncer of dismounted cop must be rejected on reportLOS")
+
+            -- Remaining 6s without valid LOS -> decays to 0* (proving clientB's spoofed LOS was ignored)
+            mock.advanceTime(6000)
+            assert_eq(getWantedLevel(clientA), 0, "spoofed LOS from veh-only syncer must not reset wanted decay")
+
+            -- Finding 4: reportStuckReplan with a non-ped element (vehicle) must check policePeds BEFORE isPedDead
+            local origIsPedDead = _G.isPedDead
+            local nonPedCalls = 0
+            _G.isPedDead = function(el)
+                if isElement(el) and getElementType(el) ~= "ped" and getElementType(el) ~= "player" then
+                    nonPedCalls = nonPedCalls + 1
+                end
+                return origIsPedDead(el)
+            end
+            mock.triggerServerEvent(clientB, "gtasa:police:reportStuckReplan", resourceRoot, cruiser)
+            _G.isPedDead = origIsPedDead
+            assert_eq(nonPedCalls, 0, "handleReportStuckReplan must check policePeds[copPed] before calling isPedDead")
+        end
+    )
+
+    it("[W1-3 R1] replans partial A* paths periodically for stationary target and stops once complete", function()
+        local env = installMocks({ returnPartialPath = true })
+        loadServerMain()
+
+        local wanted = mock.createPlayer("PartialTarget", "SERW13PP", { pos = { 2495, -1688, 13.5 } })
+        setWantedLevel(wanted, 5, "test_partial_path") -- 6 vehicles
+        mock.advanceTime(500)
+        assert_eq(getActivePoliceCount(), 6)
+        assert_eq(#env.findPathCoordsCalls, 6)
+
+        -- Clear call counter; keep target completely stationary past INTERCEPT_REFRESH_MS (2000ms)
+        for i = #env.findPathCoordsCalls, 1, -1 do
+            env.findPathCoordsCalls[i] = nil
+        end
+        mock.advanceTime(1500) -- 1500ms < 2000ms -> 0 replans yet
+        assert_eq(#env.findPathCoordsCalls, 0)
+
+        -- At 2000ms elapsed: partial paths MUST replan, amortized to max 3 units/tick!
+        mock.advanceTime(500)
+        assert_eq(#env.findPathCoordsCalls, 3, "partial path units must replan at 2000ms (max 3/tick)")
+
+        -- Next 500ms tick replans the remaining 3 partial-path units!
+        mock.advanceTime(500)
+        assert_eq(#env.findPathCoordsCalls, 6, "remaining 3 partial-path units must replan on next tick")
+
+        -- Now A* returns complete paths ending at goalNode.id
+        env.returnPartialPath = false
+        for i = #env.findPathCoordsCalls, 1, -1 do
+            env.findPathCoordsCalls[i] = nil
+        end
+        -- Wait for periodic refresh to complete all 6 units (2000ms + 500ms)
+        mock.advanceTime(2500)
+        assert_eq(#env.findPathCoordsCalls, 6, "all 6 units should complete their paths once full route is available")
+
+        -- Once paths are complete (isPartialPath == false) and target stays stationary -> 0 further replans!
+        for i = #env.findPathCoordsCalls, 1, -1 do
+            env.findPathCoordsCalls[i] = nil
+        end
+        mock.advanceTime(3000)
+        assert_eq(#env.findPathCoordsCalls, 0, "complete paths with stationary target must not keep replanning")
+    end)
 end)
 
 -- ============================================================================
@@ -2924,7 +3162,7 @@ describe("gtasa_police :: client Syncer controller", function()
         mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
         mock.setProcessLineOfSightHandler(nil)
 
-        assert_eq(#rayCalls, 3, "3-ray obstacle detection must issue 3 processLineOfSight calls")
+        assert_eq(#rayCalls, 7, "7-ray Context Steering near localPlayer must issue 7 processLineOfSight calls")
         for r = 1, #rayCalls do
             local call = rayCalls[r]
             assert_eq(call.argc, 15, "processLineOfSight must receive 6 coords + 8 booleans + ignoredElement = 15 args")
@@ -3370,6 +3608,533 @@ describe("gtasa_police :: client Syncer controller", function()
             assert_near(ay, 306.0, 0.01)
             assert_false(rectsIntersect(ax, ay, ax + aw, ay + ah, apiStars.left, apiStars.top, apiStars.right,
                 apiStars.bottom))
+        end
+    )
+
+    it("[W1-3] enforces Driveable LOS (|dz| > 4.5m viaduct stays in PATH_FOLLOW even at <38m with visual LOS)",
+        function()
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalViaduct", "SERW13V", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function() return true end
+            mock.setProcessLineOfSightHandler(function() return false end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- Suspect is 20m North (< 38m) on a viaduct 8.5m above the cruiser (|dz| = 8.5 > 4.5m)
+            local suspect = mock.createPlayer("ViaductSuspect", "SERW13VS", { pos = { 100, 120, 22.0 } })
+            local suspectCar = createVehicle(411, 100, 120, 22.0)
+            setElementVelocity(suspectCar, 0, 0.2, 0)
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local patrolVeh = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            local copDriver = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(copDriver, patrolVeh, 0)
+            syncerMap[patrolVeh] = true
+
+            -- Waypoints route East (+X, which is RIGHT of North) toward the overpass ramp
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copDriver,
+                vehicle = patrolVeh,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {
+                    { id = 1, x = 140, y = 100, z = 13.5 },
+                    { id = 2, x = 180, y = 100, z = 13.5 },
+                },
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            -- Must stay in PATH_FOLLOW (steer RIGHT/East toward waypoint) instead of driving North under viaduct!
+            assert_true(
+                (analogControls[copDriver]["vehicle_right"] or 0) > 0.5,
+                "with |tz - vz| > 4.5m, cruiser must stay in PATH_FOLLOW and steer right toward ramp waypoints"
+            )
+
+            -- Same elevation (dz = 0) with a wall blocking the right bumper ray still stays in PATH_FOLLOW
+            setElementPosition(suspectCar, 100, 120, 13.5)
+            setElementPosition(suspect, 100, 120, 13.5)
+            mock.setProcessLineOfSightHandler(function(sx, _sy, _sz, ex, ey)
+                -- Block the right bumper corridor ray (x ~ 100.95) heading toward y=120
+                if sx > 100.4 and ex > 100.4 and ey >= 118.0 then
+                    return true, 100.95, 110.0, 13.95, nil, 0, -1, 0
+                end
+                return false
+            end)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[copDriver]["vehicle_right"] or 0) > 0.5,
+                "blocked bumper corridor ray must prevent DIRECT_PURSUIT and keep PATH_FOLLOW"
+            )
+
+            -- Same elevation with clear corridor -> switches to DIRECT_PURSUIT straight North (steer == 0)
+            mock.setProcessLineOfSightHandler(function() return false end)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[copDriver]["vehicle_left"] or 0, 0, 1e-4)
+            assert_near(analogControls[copDriver]["vehicle_right"] or 0, 0, 1e-4)
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[W1-3] prevents normal cruisers from ramming on-foot targets (25m) while Rhino (432) keeps direct ramming",
+        function()
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalOnFoot", "SERW13OF", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function() return true end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- On-foot suspect 25m North (outside <=22m hard dismount stop, inside <=35m brake band)
+            local suspect = mock.createPlayer("FootSuspect", "SERW13FS", { pos = { 100, 125, 13.5 } })
+
+            -- 1) Normal cruiser (596) moving at 65 km/h toward on-foot suspect at 25m
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
+            setElementVelocity(cruiser, 0, 65.0 / 180.0, 0)
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            -- Center ray hits the on-foot suspect ped at 6m ahead
+            mock.setProcessLineOfSightHandler(function(sx, _sy, _sz, ex, _ey, _ez, _b, _v, checkPeds)
+                if math.abs(ex - sx) < 0.5 and checkPeds == true then
+                    return true, 100, 106, 13.85, suspect, 0, -1, 0
+                end
+                return false
+            end)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            -- Cruiser MUST NOT activate 140 km/h ramming: approach speed at 25m (~50.4 km/h) < 65 km/h -> brakes!
+            assert_near(analogControls[cop]["accelerate"] or 0, 0, 1e-4, "cruiser at 65 km/h / 25m must decelerate")
+            assert_true((analogControls[cop]["brake_reverse"] or 0) > 0, "cruiser must brake approaching foot target")
+            -- On-foot ped is NOT excluded from Danger Map -> cruiser steers away to avoid running ped over!
+            assert_true(
+                (analogControls[cop]["vehicle_left"] or 0) > 0.3
+                    or (analogControls[cop]["vehicle_right"] or 0) > 0.3,
+                "normal cruiser must include on-foot target in Danger Map and steer away"
+            )
+
+            -- 2) Rhino (432) in the exact same scenario (25m, 65 km/h, center ray hits suspect ped)
+            local rhino = createVehicle(432, 100, 100, 13.5, 0, 0, 0)
+            setElementVelocity(rhino, 0, 65.0 / 180.0, 0)
+            local tankDriver = createPed(287, 100, 100, 13.5)
+            warpPedIntoVehicle(tankDriver, rhino, 0)
+            syncerMap[cruiser] = false
+            syncerMap[rhino] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = tankDriver,
+                vehicle = rhino,
+                target = suspect,
+                targets = { suspect },
+                stars = 6,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            -- Rhino excludes on-foot target from rays and maintains direct ramming acceleration!
+            assert_near(analogControls[tankDriver]["vehicle_left"] or 0, 0, 1e-4, "Rhino must ignore foot ped in rays")
+            assert_near(analogControls[tankDriver]["vehicle_right"] or 0, 0, 1e-4, "Rhino must drive straight at ped")
+            assert_near(analogControls[tankDriver]["accelerate"] or 0, 1.0, 1e-4, "Rhino must keep full throttle")
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[W1-3] runs K-Turn FSM in Syncer, preserves state across refreshes, gates rear ray, and reports replan",
+        function()
+            local analogControls = {}
+            local syncerMap = {}
+            local rearRayCount = 0
+            local blockFront = true
+            local rearHitDist = nil
+
+            _G.localPlayer = mock.createPlayer("LocalKTurn", "SERW13KT", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function() return true end
+
+            mock.setProcessLineOfSightHandler(function(_sx, sy, _sz, _ex, ey)
+                -- Facing North (rz = 0): forward rays have ey > sy, rear ray has ey < sy
+                if ey < sy then
+                    rearRayCount = rearRayCount + 1
+                    if rearHitDist ~= nil then
+                        return true, 100, sy - rearHitDist, 13.85, nil, 0, 1, 0
+                    end
+                    return false
+                end
+                if blockFront then
+                    return true, 100, 103.8, 13.85, nil, 0, -1, 0
+                end
+                return false
+            end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = mock.createPlayer("KTurnSuspect", "SERW13KS", { pos = { 100, 160, 13.5 } })
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            local syncPayload = {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            }
+            triggerEvent("gtasa:policeSyncState", resourceRoot, syncPayload)
+
+            -- Tick 1: allFrontalBlocked -> enters STUCK_CHECK (NO rear ray cast yet!)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(rearRayCount, 0, "rear ray must NOT be cast in DRIVE or STUCK_CHECK")
+
+            -- Advance through UNSTUCK_CONFIRM_MS (1000ms) -> enters REVERSE_COMMIT!
+            mock.advanceTime(1080)
+            assert_near(analogControls[cop]["brake_reverse"] or 0, 1.0, 1e-4, "FSM must enter REVERSE_COMMIT")
+            assert_near(analogControls[cop]["accelerate"] or 0, 0, 1e-4)
+
+            -- Send a fresh gtasa:policeSyncState refresh while reversing -> unstuckFsm must be PRESERVED!
+            triggerEvent("gtasa:policeSyncState", resourceRoot, syncPayload)
+            rearRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(rearRayCount >= 1, "rear ray MUST be cast during REVERSE_COMMIT")
+            assert_near(
+                analogControls[cop]["brake_reverse"] or 0,
+                1.0,
+                1e-4,
+                "gtasa:policeSyncState refresh must preserve unstuckFsm in REVERSE_COMMIT"
+            )
+
+            -- Rear wall appears at 1.5m (< 2.5m) while front is STILL blocked (< 7.5m) -> aborts reverse via rear ray!
+            rearHitDist = 1.5
+            blockFront = true
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[cop]["accelerate"] or 0, 1.0, 1e-4, "rear <2.5m must abort into PIVOT_EXIT")
+
+            -- In PIVOT_EXIT (front cleared during pivot), rear ray must NOT be cast!
+            blockFront = false
+            rearHitDist = nil
+            rearRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(rearRayCount, 0, "rear ray must NOT be cast during PIVOT_EXIT")
+
+            -- Frontal wall blocks again during PIVOT_EXIT -> 2nd REVERSE_COMMIT triggers reportStuckReplan!
+            mock.clearServerEvents()
+            blockFront = true
+            rearHitDist = nil
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+
+            local sawReplan = false
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:police:reportStuckReplan" and ev.args[1] == cop then
+                    sawReplan = true
+                    break
+                end
+            end
+            assert_true(sawReplan, "2nd unstuck attempt within 12s must emit gtasa:police:reportStuckReplan")
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[W1-3] applies Context Steering Dynamic LOD (3 rays >100m or >=3 clear ticks; 7 rays <90m with obstacle)",
+        function()
+            local syncerMap = {}
+            local tickRayCount = 0
+            local obstaclePresent = true
+
+            _G.localPlayer = mock.createPlayer("LocalLod", "SERW13LD", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function() return true end
+            _G.isLineOfSightClear = function() return true end
+
+            mock.setProcessLineOfSightHandler(function(sx, _sy, _sz, ex)
+                tickRayCount = tickRayCount + 1
+                if obstaclePresent and math.abs(ex - sx) < 0.5 then
+                    return true, 100, 106, 13.85, nil, 0, -1, 0
+                end
+                return false
+            end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = mock.createPlayer("LodSuspect", "SERW13LS", { pos = { 100, 160, 13.5 } })
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            -- 1) Near (<90m) with obstacle -> 7 rays
+            tickRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(tickRayCount, 7, "near (<90m) with obstacle must use 7-ray Context Steering")
+
+            -- 2) Clear straight for 3 ticks -> drops to 3-ray LOD on 4th tick!
+            obstaclePresent = false
+            for _ = 1, 3 do
+                tickRayCount = 0
+                mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            end
+            tickRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(tickRayCount, 3, "after 3 clear straight ticks, Context Steering must drop to 3-ray LOD")
+
+            -- 3) Obstacle reappears -> expands back to 7 rays on the next tick!
+            obstaclePresent = true
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- detects obstacle on 3-ray scan
+            tickRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- expands to 7 rays
+            assert_eq(tickRayCount, 7, "obstacle detection must expand back to 7 rays")
+
+            -- 4) Distant (>100m from localPlayer) with clear road -> 3-ray LOD!
+            obstaclePresent = false
+            setElementPosition(localPlayer, 100, 230, 13.5) -- 130m away (> 100m)
+            setElementPosition(cruiser, 100, 100, 13.5)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- clears lastHadObstacle
+            tickRayCount = 0
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(tickRayCount, 3, "unit >100m from localPlayer without obstacles must use 3-ray LOD")
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[W1-3 R1] validates Driveable LOS to directGoal (lead fallback to target, LKP keeps PATH_FOLLOW)",
+        function()
+            local analogControls = {}
+            local syncerMap = {}
+            local losClear = true
+
+            _G.localPlayer = mock.createPlayer("LocalLeadLos", "SERW13LL", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function() return losClear end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- Suspect vehicle 40m North (> 28m) moving fast East -> lead point projects East (x > 105, y = 140)
+            local suspect = mock.createPlayer("LeadSuspect", "SERW13LS2", { pos = { 100, 140, 13.5 } })
+            local suspectCar = createVehicle(411, 100, 140, 13.5, 0, 0, 270)
+            setElementVelocity(suspectCar, 0.25, 0, 0) -- 45 km/h East
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            -- Waypoints route West (LEFT, vehicle_left > 0)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {
+                    { id = 1, x = 60, y = 100, z = 13.5 },
+                    { id = 2, x = 20, y = 100, z = 13.5 },
+                },
+            })
+
+            -- 1) Lead point corridor (East, ex > 103) is blocked by a building, while (tx, ty) = (100, 140) is clear:
+            -- Must fall back to (tx, ty) straight North (steer == 0), NOT steer East into building!
+            mock.setProcessLineOfSightHandler(function(_sx, _sy, _sz, ex, ey)
+                if ey >= 135 and ex > 103 then
+                    return true, 104, 120, 13.95, nil, -1, 0, 0
+                end
+                return false
+            end)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[cop]["vehicle_right"] or 0,
+                0,
+                1e-4,
+                "blocked lead point must fall back to clear (tx, ty) straight North instead of steering into lead"
+            )
+            assert_near(analogControls[cop]["vehicle_left"] or 0, 0, 1e-4)
+
+            -- 2) Both lead point AND (tx, ty) corridors are blocked -> stays in PATH_FOLLOW (steers West/left)
+            mock.setProcessLineOfSightHandler(function(_sx, _sy, _sz, _ex, ey)
+                if ey >= 135 then
+                    return true, 100, 120, 13.95, nil, 0, -1, 0
+                end
+                return false
+            end)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop]["vehicle_left"] or 0) > 0.5,
+                "blocked lead and target corridors must keep PATH_FOLLOW"
+            )
+
+            -- 3) usingLkp (hasLOS = false with server-synced lkpX/lkpY, even within 22m recent-LOS window)
+            -- must keep PATH_FOLLOW instead of cutting directly to LKP!
+            setElementPosition(suspectCar, 100, 118, 13.5)
+            setElementPosition(suspect, 100, 118, 13.5)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                lkpX = 100,
+                lkpY = 118,
+                lkpZ = 13.5,
+                waypoints = {
+                    { id = 1, x = 60, y = 100, z = 13.5 },
+                    { id = 2, x = 20, y = 100, z = 13.5 },
+                },
+            })
+            mock.setProcessLineOfSightHandler(function() return false end)
+            losClear = false
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop]["vehicle_left"] or 0) > 0.5,
+                "usingLkp without LOS must keep PATH_FOLLOW instead of cutting directly"
+            )
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[W1-3 R1] uses 2 parallel chassis-width rays in canStringPullToWaypoint to prevent corner cutting",
+        function()
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalStrPull", "SERW13SP", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+            end
+            _G.isLineOfSightClear = function() return false end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- Distant suspect with no LOS -> stays in PATH_FOLLOW
+            local suspect = mock.createPlayer("CornerSuspect", "SERW13CS", { pos = { 200, 200, 13.5 } })
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            -- wp1 is straight North at (100, 118); wp2 turns East at (140, 118).
+            -- Building corner clips ONLY one lateral (+-0.95m) bumper ray to wp2 while the center line is clear!
+            local distWp2 = math.sqrt((40 * 40) + (18 * 18))
+            local perpX = 18.0 / distWp2
+            local perpY = -40.0 / distWp2
+            mock.setProcessLineOfSightHandler(function(sx, sy, _sz, ex, _ey)
+                if ex > 135 then
+                    local latOffset = math.abs(((sx - 100) * perpX) + ((sy - 100) * perpY))
+                    if latOffset > 0.5 then
+                        return true, 120, 109, 13.95, nil, 0, -1, 0
+                    end
+                end
+                return false
+            end)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {
+                    { id = 1, x = 100, y = 118, z = 13.5 },
+                    { id = 2, x = 140, y = 118, z = 13.5 },
+                },
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            -- Must NOT string-pull to wp2 (East); stays on wp1 straight North (steer ~ 0)!
+            assert_near(
+                analogControls[cop]["vehicle_right"] or 0,
+                0,
+                1e-4,
+                "blocked lateral bumper ray must prevent string-pulling across building corner to wp2"
+            )
+            assert_near(analogControls[cop]["vehicle_left"] or 0, 0, 1e-4)
+            mock.setProcessLineOfSightHandler(nil)
         end
     )
 end)

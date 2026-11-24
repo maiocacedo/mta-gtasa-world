@@ -31,6 +31,7 @@ local function loadNavMain()
         "getNodesInRing",
         "getNextNode",
         "findPath",
+        "findPathCoords",
     }
     for i = 1, #exportedNames do
         local fnName = exportedNames[i]
@@ -370,7 +371,7 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(southNext.id, 102)
     end)
 
-    it("findPath finds shortest path, handles disconnected graphs, and enforces maxSteps", function()
+    it("findPath finds shortest path, returns partial path on progress, and {} without progress", function()
         -- Shortest path from 101 to 106: 101 -> 102 -> 105 -> 106 (or 101 -> 104 -> 105 -> 106)
         local path = logic.findPath(graph, "vehicle", 101, 106, 200)
         assert_eq(#path, 4)
@@ -378,13 +379,65 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(path[3], 105)
         assert_eq(path[4], 106)
 
-        -- Disconnected cyclic component (201..203) to 106 must terminate and return {}
-        local disconnected = logic.findPath(graph, "vehicle", 201, 106, 200)
-        assert_eq(#disconnected, 0)
+        -- Disconnected cyclic component (201..203) to 106: 202 is closer to 106 than 201 -> partial { 201, 202 }
+        local disconnectedProgress = logic.findPath(graph, "vehicle", 201, 106, 200)
+        assert_eq(#disconnectedProgress, 2)
+        assert_eq(disconnectedProgress[1], 201)
+        assert_eq(disconnectedProgress[2], 202)
 
-        -- Bounded maxSteps = 1 cannot reach 106 from 101 (3 hops away)
+        -- Starting at 202 (already closest node in disconnected component to 106) -> {}
+        local disconnectedNoProgress = logic.findPath(graph, "vehicle", 202, 106, 200)
+        assert_eq(#disconnectedNoProgress, 0)
+
+        -- Totally isolated node 301 has no neighbors -> {}
+        local isolated = logic.findPath(graph, "vehicle", 301, 106, 200)
+        assert_eq(#isolated, 0)
+
+        -- Bounded maxSteps = 1 cannot reach 106 from 101, but reaches closer node 102 -> partial { 101, 102 }
         local limited = logic.findPath(graph, "vehicle", 101, 106, 1)
-        assert_eq(#limited, 0)
+        assert_eq(#limited, 2)
+        assert_eq(limited[1], 101)
+        assert_eq(limited[2], 102)
+    end)
+
+    it("findPath returns best partial path on long chains and exhausted dead-ends", function()
+        local chainLines = { "GTASANAV 1" }
+        for i = 1, 10 do
+            local nbrs = {}
+            if i > 1 then
+                nbrs[#nbrs + 1] = tostring(i - 1)
+            end
+            if i < 10 then
+                nbrs[#nbrs + 1] = tostring(i + 1)
+            end
+            chainLines[#chainLines + 1] = string.format(
+                "V,%d,%.2f,0.00,10.00,2,1,0,%s",
+                i, (i - 1) * 50.0, table.concat(nbrs, ";")
+            )
+        end
+        -- Disconnected dead-end branch that bends away from goal (10 at x=450, y=0):
+        -- 20(0, 100) -> 21(100, 100) -> 22(100, 300)
+        chainLines[#chainLines + 1] = "V,20,0.00,100.00,10.00,2,1,0,21"
+        chainLines[#chainLines + 1] = "V,21,100.00,100.00,10.00,2,1,0,20;22"
+        chainLines[#chainLines + 1] = "V,22,100.00,300.00,10.00,2,1,0,21"
+        chainLines[#chainLines + 1] = "P,1,0.00,0.00,10.00,1,1,0,"
+
+        local chainGraph = assert(logic.parseGraph(table.concat(chainLines, "\n"), "file"))
+
+        -- Long chain with maxSteps = 4 (< 10): returns partial path advancing from 1 toward 10
+        local partialChain = logic.findPath(chainGraph, "vehicle", 1, 10, 4)
+        assert_true(#partialChain >= 2 and #partialChain < 10)
+        assert_eq(partialChain[1], 1)
+        assert_eq(partialChain[#partialChain], 5)
+
+        -- Exhausted search on branch 20 -> 21 -> 22 toward goal 10: node 21 is closest, NOT 22
+        local partialBranch = logic.findPath(chainGraph, "vehicle", 20, 10, 50)
+        assert_eq(#partialBranch, 2)
+        assert_eq(partialBranch[1], 20)
+        assert_eq(partialBranch[2], 21)
+
+        -- Invalid step budget still returns {}
+        assert_eq(#logic.findPath(chainGraph, "vehicle", 1, 10, 0), 0)
     end)
 
     it("findPath uses Min-Heap A* with decrease-key and scales cleanly on a 25x25 grid", function()
@@ -556,7 +609,7 @@ describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
         mock.installGlobals()
     end)
 
-    it("loads assets/nav_graph.dat on onResourceStart when valid and exposes all 7 exports", function()
+    it("loads assets/nav_graph.dat on onResourceStart when valid and exposes all 8 exports", function()
         mock.setVirtualFile("assets/nav_graph.dat", SAMPLE_GRAPH_TEXT)
         loadNavMain()
         triggerEvent("onResourceStart", resourceRoot, resource)
@@ -584,6 +637,32 @@ describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
 
         local path = exports.gtasa_nav:findPath("vehicle", 101, 106, 50)
         assert_eq(#path, 4)
+
+        local pathCoords = exports.gtasa_nav:findPathCoords("vehicle", 101, 106, 50)
+        assert_eq(#pathCoords, 4)
+        assert_eq(pathCoords[1].id, 101)
+        assert_near(pathCoords[1].x, 2495.0, 0.01)
+        assert_near(pathCoords[1].y, -1688.0, 0.01)
+        assert_near(pathCoords[1].z, 13.5, 0.01)
+        assert_eq(pathCoords[3].id, 105)
+        assert_eq(pathCoords[4].id, 106)
+        assert_near(pathCoords[4].x, 2750.0, 0.01)
+        assert_near(pathCoords[4].y, -1588.0, 0.01)
+        assert_near(pathCoords[4].z, 14.0, 0.01)
+
+        local singleCoords = exports.gtasa_nav:findPathCoords("vehicle", 101, 101, 50)
+        assert_eq(#singleCoords, 1)
+        assert_eq(singleCoords[1].id, 101)
+
+        local partialCoords = exports.gtasa_nav:findPathCoords("vehicle", 101, 106, 1)
+        assert_eq(#partialCoords, 2)
+        assert_eq(partialCoords[1].id, 101)
+        assert_eq(partialCoords[2].id, 102)
+
+        assert_eq(#exports.gtasa_nav:findPathCoords("invalid_type", 101, 106, 50), 0)
+        assert_eq(#exports.gtasa_nav:findPathCoords("vehicle", 999999, 106, 50), 0)
+        assert_eq(#exports.gtasa_nav:findPathCoords("vehicle", 301, 106, 50), 0)
+        assert_eq(#exports.gtasa_nav:findPathCoords("vehicle", 101, 106, 0), 0)
 
         mock.setVirtualFile("assets/nav_graph.dat", table.concat({
             "GTASANAV 1",

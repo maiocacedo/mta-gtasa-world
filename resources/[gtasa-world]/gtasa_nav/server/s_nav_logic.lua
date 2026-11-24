@@ -633,6 +633,20 @@ function GtasaNavLogic.getNextNode(graph, nodeType, currentNodeId, prevNodeId, p
     return attachEdgeMeta(cloneNode(pool[1]), curNode)
 end
 
+local function reconstructPath(cameFrom, targetId)
+    local rev = {}
+    local curr = targetId
+    while curr ~= nil do
+        rev[#rev + 1] = curr
+        curr = cameFrom[curr]
+    end
+    local path = {}
+    for i = #rev, 1, -1 do
+        path[#path + 1] = rev[i]
+    end
+    return path
+end
+
 function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)
     if not GtasaNavLogic.isLoaded(graph) then
         return {}
@@ -669,8 +683,11 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
 
     local closed = {}
     local cameFrom = {}
+    local startDist = dist2D(startNode.x, startNode.y, goalNode.x, goalNode.y)
     local gScore = { [startId] = 0.0 }
-    local fScore = { [startId] = dist2D(startNode.x, startNode.y, goalNode.x, goalNode.y) }
+    local fScore = { [startId] = startDist }
+    local bestPartialId = nil
+    local bestPartialDist = startDist
 
     -- Indexed binary Min-Heap (O(log N) push, decrease-key, pop)
     local heap = { startId }
@@ -760,27 +777,26 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
         local bestId = heapPop()
 
         if bestId == goalId then
-            local rev = {}
-            local curr = goalId
-            while curr ~= nil do
-                rev[#rev + 1] = curr
-                curr = cameFrom[curr]
+            return reconstructPath(cameFrom, goalId)
+        end
+
+        local curNode = typeMap[bestId]
+        if bestId ~= startId and curNode then
+            local hDist = dist2D(curNode.x, curNode.y, goalNode.x, goalNode.y)
+            if hDist < bestPartialDist
+                or (bestPartialId ~= nil and hDist == bestPartialDist and bestId < bestPartialId) then
+                bestPartialDist = hDist
+                bestPartialId = bestId
             end
-            local path = {}
-            for i = #rev, 1, -1 do
-                path[#path + 1] = rev[i]
-            end
-            return path
         end
 
         closed[bestId] = true
 
         expansions = expansions + 1
         if expansions > stepLimit then
-            return {}
+            break
         end
 
-        local curNode = typeMap[bestId]
         local curG = gScore[bestId] or 0.0
         for i = 1, #curNode.neighbors do
             local nbrId = curNode.neighbors[i]
@@ -819,6 +835,9 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
         end
     end
 
+    if bestPartialId ~= nil and bestPartialId ~= startId and bestPartialDist < startDist then
+        return reconstructPath(cameFrom, bestPartialId)
+    end
     return {}
 end
 

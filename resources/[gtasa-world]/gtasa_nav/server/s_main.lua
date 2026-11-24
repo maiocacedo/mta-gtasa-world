@@ -1,6 +1,6 @@
 -- luacheck: globals GtasaNavLogic GtasaFallbackGraph
 -- luacheck: globals fileExists fileOpen fileGetSize fileRead fileClose outputDebugString addEventHandler resourceRoot
--- luacheck: globals isLoaded getStats getNodeById findNearestNode getNodesInRing getNextNode findPath
+-- luacheck: globals isLoaded getStats getNodeById findNearestNode getNodesInRing getNextNode findPath findPathCoords
 -- Adaptador MTA:SA 1.6.0 Server para gtasa_nav
 
 local NAV_GRAPH_FILE_PATH = "assets/nav_graph.dat"
@@ -92,6 +92,30 @@ function findPath(nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)
     return GtasaNavLogic.findPath(
         ensureGraphLoaded(), nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay
     )
+end
+
+function findPathCoords(nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)
+    local graph = ensureGraphLoaded()
+    local pathIds = GtasaNavLogic.findPath(
+        graph, nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay
+    )
+    if type(pathIds) ~= "table" or #pathIds == 0 then
+        return {}
+    end
+    local coords = {}
+    for i = 1, #pathIds do
+        local nid = pathIds[i]
+        local node = GtasaNavLogic.getNodeById(graph, nodeType, nid)
+        if node then
+            coords[#coords + 1] = {
+                id = nid,
+                x = node.x,
+                y = node.y,
+                z = node.z,
+            }
+        end
+    end
+    return coords
 end
 
 if type(addEventHandler) == "function" and resourceRoot ~= nil then

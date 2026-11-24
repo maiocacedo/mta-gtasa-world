@@ -29,12 +29,17 @@ addEvent("gtasa:police:reportLOS", true)
 addEvent("gtasa:police:reportPublicShot", true)
 addEvent("gtasa:police:reportVehicleDamage", true)
 addEvent("gtasa:police:reportPedAssault", true)
+addEvent("gtasa:police:reportStuckReplan", true)
 addEvent("gtasa:police:evadeStatus", false)
 addEvent("gtasa:police:requestEvadeStatus", true)
 
 local SPAWN_Z_OFFSET = 0.5
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
+local STUCK_REPLAN_THROTTLE_MS = 4000
+local STUCK_RECYCLE_MIN_DIST = 120.0
+local MAX_ASTAR_REFRESHES_PER_TICK = 3
+local WAYPOINT_GOAL_MOVE_THRESHOLD = 20.0
 local ENTER_LOCK_DURATION_MS = 3000
 local FIREARM_SLOTS = { 5, 4, 3, 2 }
 
@@ -46,6 +51,7 @@ local policeState = GtasaPoliceLogic.createState()
 local nextUnitId = 0
 local spawnPickCursor = 0
 local modelPickCursor = 0
+local waypointRefreshCursor = 0
 
 local activeUnits = {}           -- [unitId] = unit
 local policeVehicles = {}        -- [vehElem] = unit
@@ -58,6 +64,7 @@ local losThrottle = {}           -- [clientPlayer][copPed][targetPlayer] = lastM
 local shotThrottle = {}          -- [clientPlayer] = lastMs
 local vehicleDamageThrottle = {} -- [clientPlayer][vehElem] = lastMs
 local pedAssaultThrottle = {}    -- [clientPlayer][pedElem] = lastMs
+local stuckReplanThrottle = {}   -- [unitId] = lastMs
 local corpseTimers = {}          -- [timer] = true
 local wreckTimers = {}           -- [vehElem] = timer
 local playerEvadeStatusCache = {} -- [player] = last status sent
@@ -143,12 +150,35 @@ end
 local function computeInterceptWaypoints(startNodeId, targetX, targetY, targetZ)
     local waypoints = {}
     if not isResourceAvailable("gtasa_nav") or startNodeId == nil then
-        return waypoints
+        return waypoints, false
     end
     local goalNode = exports.gtasa_nav:findNearestNode("vehicle", targetX, targetY, targetZ, 200)
     if not goalNode or goalNode.id == nil then
-        return waypoints
+        return waypoints, false
     end
+    local coords = exports.gtasa_nav:findPathCoords(
+        "vehicle",
+        startNodeId,
+        goalNode.id,
+        GtasaPoliceData.INTERCEPT_MAX_STEPS,
+        true
+    )
+    if type(coords) == "table" then
+        for i = 1, #coords do
+            local node = coords[i]
+            if type(node) == "table" and type(node.x) == "number" and type(node.y) == "number" then
+                waypoints[#waypoints + 1] = {
+                    id = node.id,
+                    x = node.x,
+                    y = node.y,
+                    z = tonumber(node.z) or 0,
+                }
+            end
+        end
+        local isPartial = (#waypoints > 0) and (waypoints[#waypoints].id ~= goalNode.id)
+        return waypoints, isPartial
+    end
+    -- Graceful fallback for legacy nav mocks that only expose findPath + getNodeById
     local pathIds = exports.gtasa_nav:findPath(
         "vehicle",
         startNodeId,
@@ -157,7 +187,7 @@ local function computeInterceptWaypoints(startNodeId, targetX, targetY, targetZ)
         true
     )
     if type(pathIds) ~= "table" then
-        return waypoints
+        return waypoints, false
     end
     for i = 1, #pathIds do
         local node = exports.gtasa_nav:getNodeById("vehicle", pathIds[i])
@@ -170,7 +200,55 @@ local function computeInterceptWaypoints(startNodeId, targetX, targetY, targetZ)
             }
         end
     end
-    return waypoints
+    local isPartial = (#waypoints > 0) and (waypoints[#waypoints].id ~= goalNode.id)
+    return waypoints, isPartial
+end
+
+local function sameWaypoints(a, b)
+    local listA = type(a) == "table" and a or {}
+    local listB = type(b) == "table" and b or {}
+    if #listA ~= #listB then
+        return false
+    end
+    for i = 1, #listA do
+        local wa, wb = listA[i], listB[i]
+        if wa.id ~= wb.id
+            or math.abs((tonumber(wa.x) or 0) - (tonumber(wb.x) or 0)) > 0.5
+            or math.abs((tonumber(wa.y) or 0) - (tonumber(wb.y) or 0)) > 0.5 then
+            return false
+        end
+    end
+    return true
+end
+
+local function isPedSyncedByClient(copPed, unit, sender)
+    if not isElement(copPed) or not unit or not isElement(sender) then
+        return false
+    end
+    if getElementSyncer(copPed) == sender then
+        return true
+    end
+    local occVeh = getPedOccupiedVehicle(copPed)
+    if isElement(occVeh) and policeVehicles[occVeh] == unit and getElementSyncer(occVeh) == sender then
+        return true
+    end
+    return false
+end
+
+local function unitHasOccupiedVehicle(unit)
+    if not unit or not isElement(unit.vehicle) or policeVehicles[unit.vehicle] ~= unit then
+        return false
+    end
+    if type(unit.peds) ~= "table" then
+        return false
+    end
+    for i = 1, #unit.peds do
+        local ped = unit.peds[i]
+        if isElement(ped) and not isPedDead(ped) and getPedOccupiedVehicle(ped) == unit.vehicle then
+            return true
+        end
+    end
+    return false
 end
 
 local function copyWaypoints(wps)
@@ -523,6 +601,7 @@ local function despawnUnit(unit, forceDestroyVeh)
     end
     unit.despawning = true
     activeUnits[unit.id] = nil
+    stuckReplanThrottle[unit.id] = nil
 
     local veh = unit.vehicle
     local hadVehSlot = unit.slotVehReserved == true
@@ -777,6 +856,11 @@ local function setUnitIdle(unit, allPlayerPos)
     unit.target = nil
     unit.eligibleTargets = {}
     unit.waypoints = {}
+    unit.waypointGoalX = nil
+    unit.waypointGoalY = nil
+    unit.waypointGoalZ = nil
+    unit.forceReplan = false
+    unit.pendingRecycle = false
     local clearedShoot = {}
     if type(unit.peds) == "table" then
         for i = 1, #unit.peds do
@@ -1153,9 +1237,9 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         return nil
     end
 
-    local waypoints = {}
+    local waypoints, isPartialPath = {}, false
     if type(tx) == "number" and type(ty) == "number" then
-        waypoints = computeInterceptWaypoints(spawnNode.id, tx, ty, tonumber(tz) or 0)
+        waypoints, isPartialPath = computeInterceptWaypoints(spawnNode.id, tx, ty, tonumber(tz) or 0)
     end
 
     local resolvedEligible = copyElementList(eligibleTargets)
@@ -1178,6 +1262,12 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         mode = "chase",
         pedCanShoot = {},
         waypoints = waypoints,
+        isPartialPath = (isPartialPath == true),
+        waypointGoalX = type(tx) == "number" and tx or nil,
+        waypointGoalY = type(ty) == "number" and ty or nil,
+        waypointGoalZ = type(tx) == "number" and (tonumber(tz) or 0) or nil,
+        forceReplan = false,
+        pendingRecycle = false,
         lastInterceptAt = getTickCount(),
         despawning = false,
     }
@@ -1290,6 +1380,9 @@ local function policeTick()
     for _, unit in pairs(activeUnits) do
         unitSnapshot[#unitSnapshot + 1] = unit
     end
+    table.sort(unitSnapshot, function(a, b)
+        return (a.id or 0) < (b.id or 0)
+    end)
     local dirtyUnits = {}
 
     for i = 1, #unitSnapshot do
@@ -1310,131 +1403,199 @@ local function policeTick()
                 despawnUnit(unit)
             else
                 local anchor = isElement(unit.vehicle) and unit.vehicle or unit.peds[1]
-                local ux, uy, uz = getElementPosition(anchor)
-                if GtasaPoliceLogic.shouldDespawnUnit(ux, uy, allPlayerPos, GtasaPoliceData.DESPAWN_RADIUS) then
-                    despawnUnit(unit)
-                elseif #extWantedPosList == 0 then
-                    setUnitIdle(unit, allPlayerPos)
-                else
-                    local nearestCluster = findNearestCluster(ux, uy, clusters)
-                    if nearestCluster and unit.clusterId ~= nearestCluster.id then
-                        rebindUnitCluster(unit, nearestCluster.id)
+                local ux, uy = getElementPosition(anchor)
+                local recycled = false
+                if unit.pendingRecycle then
+                    local farFromAll = GtasaPoliceLogic.shouldDespawnUnit(ux, uy, allPlayerPos, STUCK_RECYCLE_MIN_DIST)
+                    local targetHasLOS = isElement(unit.target) and hasFreshLOS(unit.target, nowMs)
+                    if farFromAll and not targetHasLOS then
+                        despawnUnit(unit)
+                        recycled = true
+                    else
+                        unit.pendingRecycle = false
                     end
+                end
 
-                    local needSync = false
-                    local targetInvalid = (unit.mode == "idle")
-                        or (not isElement(unit.target))
-                        or isPedDead(unit.target)
-                        or (getElementInterior(unit.target) ~= 0)
-                        or (GtasaPoliceLogic.getWantedLevel(policeState, unit.target) < 1)
-
-                    if not targetInvalid and isElement(unit.target) then
-                        local tx, ty = getElementPosition(unit.target)
-                        if GtasaPoliceData.dist2D(ux, uy, tx, ty) > GtasaPoliceData.DESPAWN_RADIUS then
-                            targetInvalid = true
-                        end
-                    end
-
-                    if targetInvalid then
-                        local nearest = GtasaPoliceLogic.findNearestWanted(ux, uy, extWantedPosList)
-                        local maxR = GtasaPoliceData.DESPAWN_RADIUS
-                        if nearest and GtasaPoliceData.dist2D(ux, uy, nearest.x, nearest.y) <= maxR then
-                            unit.mode = "chase"
-                            unit.target = nearest.player
-                            local previousStars = unit.stars or 0
-                            unit.stars = nearest.stars
-                            if unit.stars > previousStars then upgradeUnitWeapons(unit, unit.stars) end
-                            unit.intercept = (nearest.stars >= 3)
-                            unit.eligibleTargets = collectClusterEligibleTargets(nearestCluster, unit.target)
-                            needSync = true
-                        else
-                            setUnitIdle(unit, allPlayerPos)
-                            needSync = false
-                        end
-                    elseif activeUnits[unit.id] then
-                        local newEligible = collectClusterEligibleTargets(nearestCluster, unit.target)
-                        if not sameElementList(unit.eligibleTargets, newEligible) then
-                            unit.eligibleTargets = newEligible
-                            needSync = true
-                        end
-                        local curTargetStars = GtasaPoliceLogic.getWantedLevel(policeState, unit.target)
-                        if curTargetStars ~= unit.stars then
-                            if curTargetStars > (unit.stars or 0) then upgradeUnitWeapons(unit, curTargetStars) end
-                            unit.stars = curTargetStars
-                            unit.intercept = (curTargetStars >= 3)
-                            needSync = true
+                if not recycled then
+                    if GtasaPoliceLogic.shouldDespawnUnit(ux, uy, allPlayerPos, GtasaPoliceData.DESPAWN_RADIUS) then
+                        despawnUnit(unit)
+                    elseif #extWantedPosList == 0 then
+                        setUnitIdle(unit, allPlayerPos)
+                    else
+                        local nearestCluster = findNearestCluster(ux, uy, clusters)
+                        if nearestCluster and unit.clusterId ~= nearestCluster.id then
+                            rebindUnitCluster(unit, nearestCluster.id)
                         end
 
-                        -- Server-side Dismount & Reboard evaluation
-                        local veh = unit.vehicle
-                        if isElement(veh) and policeVehicles[veh] == unit and isElement(unit.target) then
-                            local hasOccupiedCop = false
-                            local hasFootCop = false
-                            for pIdx = 1, #unit.peds do
-                                local ped = unit.peds[pIdx]
-                                if getPedOccupiedVehicle(ped) == veh then
-                                    hasOccupiedCop = true
-                                else
-                                    hasFootCop = true
-                                end
+                        local needSync = false
+                        local targetInvalid = (unit.mode == "idle")
+                            or (not isElement(unit.target))
+                            or isPedDead(unit.target)
+                            or (getElementInterior(unit.target) ~= 0)
+                            or (GtasaPoliceLogic.getWantedLevel(policeState, unit.target) < 1)
+
+                        if not targetInvalid and isElement(unit.target) then
+                            local tx, ty = getElementPosition(unit.target)
+                            if GtasaPoliceData.dist2D(ux, uy, tx, ty) > GtasaPoliceData.DESPAWN_RADIUS then
+                                targetInvalid = true
+                            end
+                        end
+
+                        if targetInvalid then
+                            local nearest = GtasaPoliceLogic.findNearestWanted(ux, uy, extWantedPosList)
+                            local maxR = GtasaPoliceData.DESPAWN_RADIUS
+                            if nearest and GtasaPoliceData.dist2D(ux, uy, nearest.x, nearest.y) <= maxR then
+                                unit.mode = "chase"
+                                unit.target = nearest.player
+                                local previousStars = unit.stars or 0
+                                unit.stars = nearest.stars
+                                if unit.stars > previousStars then upgradeUnitWeapons(unit, unit.stars) end
+                                unit.intercept = (nearest.stars >= 3)
+                                unit.eligibleTargets = collectClusterEligibleTargets(nearestCluster, unit.target)
+                                unit.waypointGoalX = nil
+                                unit.waypointGoalY = nil
+                                unit.waypointGoalZ = nil
+                                needSync = true
+                            else
+                                setUnitIdle(unit, allPlayerPos)
+                                needSync = false
+                            end
+                        elseif activeUnits[unit.id] then
+                            local newEligible = collectClusterEligibleTargets(nearestCluster, unit.target)
+                            if not sameElementList(unit.eligibleTargets, newEligible) then
+                                unit.eligibleTargets = newEligible
+                                needSync = true
+                            end
+                            local curTargetStars = GtasaPoliceLogic.getWantedLevel(policeState, unit.target)
+                            if curTargetStars ~= unit.stars then
+                                if curTargetStars > (unit.stars or 0) then upgradeUnitWeapons(unit, curTargetStars) end
+                                unit.stars = curTargetStars
+                                unit.intercept = (curTargetStars >= 3)
+                                needSync = true
                             end
 
-                            if hasOccupiedCop then
-                                local vx, vy = getElementPosition(veh)
-                                local rx, ry = getElementRotation(veh)
-                                local cvx, cvy, cvz = getElementVelocity(veh)
-                                local copSpd = GtasaPoliceLogic.computeVehicleSpeedKmh(cvx, cvy, cvz)
-                                local tx, ty = getElementPosition(unit.target)
-                                local distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
-                                local targetInVeh = isElement(getPedOccupiedVehicle(unit.target))
-                                local targetSpd = computePlayerSpeedKmh(unit.target)
-                                local flipped = GtasaPoliceData.isVehicleFlipped(rx, ry)
-                                local vehModel = (type(getElementModel) == "function" and getElementModel(veh)) or 596
+                            -- Server-side Dismount & Reboard evaluation
+                            local veh = unit.vehicle
+                            if isElement(veh) and policeVehicles[veh] == unit and isElement(unit.target) then
+                                local hasOccupiedCop = false
+                                local hasFootCop = false
+                                for pIdx = 1, #unit.peds do
+                                    local ped = unit.peds[pIdx]
+                                    if getPedOccupiedVehicle(ped) == veh then
+                                        hasOccupiedCop = true
+                                    else
+                                        hasFootCop = true
+                                    end
+                                end
 
-                                if GtasaPoliceLogic.shouldUnitDismount(
-                                    vehModel,
-                                    distToTarget,
-                                    copSpd,
-                                    targetInVeh,
-                                    targetSpd,
-                                    flipped
-                                ) then
-                                    if dismountUnitPeds(unit, nowMs) then
+                                if hasOccupiedCop then
+                                    local vx, vy = getElementPosition(veh)
+                                    local rx, ry = getElementRotation(veh)
+                                    local cvx, cvy, cvz = getElementVelocity(veh)
+                                    local copSpd = GtasaPoliceLogic.computeVehicleSpeedKmh(cvx, cvy, cvz)
+                                    local tx, ty = getElementPosition(unit.target)
+                                    local distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
+                                    local targetInVeh = isElement(getPedOccupiedVehicle(unit.target))
+                                    local targetSpd = computePlayerSpeedKmh(unit.target)
+                                    local flipped = GtasaPoliceData.isVehicleFlipped(rx, ry)
+                                    local vehModel = (type(getElementModel) == "function"
+                                        and getElementModel(veh)) or 596
+
+                                    if GtasaPoliceLogic.shouldUnitDismount(
+                                        vehModel,
+                                        distToTarget,
+                                        copSpd,
+                                        targetInVeh,
+                                        targetSpd,
+                                        flipped
+                                    ) then
+                                        if dismountUnitPeds(unit, nowMs) then
+                                            needSync = true
+                                        end
+                                    end
+                                elseif hasFootCop and unit.dismountedAt then
+                                    if reboardUnitPeds(unit, nowMs) then
                                         needSync = true
                                     end
                                 end
-                            elseif hasFootCop and unit.dismountedAt then
-                                if reboardUnitPeds(unit, nowMs) then
-                                    needSync = true
-                                end
                             end
                         end
 
-                        if (unit.intercept or unit.stars < 3)
-                            and isElement(unit.vehicle)
-                            and isResourceAvailable("gtasa_nav")
-                            and (nowMs - (unit.lastInterceptAt or 0)) >= GtasaPoliceData.INTERCEPT_REFRESH_MS then
-                            unit.lastInterceptAt = nowMs
-                            local startNode = exports.gtasa_nav:findNearestNode("vehicle", ux, uy, uz, 150)
-                            if startNode and isElement(unit.target) then
-                                local tx, ty, tz
-                                if not hasFreshLOS(unit.target, nowMs) then
-                                    tx, ty, tz = GtasaPoliceLogic.getLastKnownPosition(policeState, unit.target)
-                                end
-                                if type(tx) ~= "number" then
-                                    tx, ty, tz = getElementPosition(unit.target)
-                                end
-                                unit.waypoints = computeInterceptWaypoints(startNode.id, tx, ty, tz)
-                                needSync = true
-                            end
+                        if needSync and activeUnits[unit.id] then
+                            dirtyUnits[unit] = true
                         end
-                    end
-
-                    if needSync and activeUnits[unit.id] then
-                        dirtyUnits[unit] = true
                     end
                 end
             end
+        end
+    end
+
+    -- 3b. Amortized vehicle pursuit A* waypoint refresh (max 3 units per 500ms tick via round-robin cursor)
+    if isResourceAvailable("gtasa_nav") and #unitSnapshot > 0 then
+        local count = #unitSnapshot
+        local refreshesDone = 0
+        local startCursor = waypointRefreshCursor % count
+        local lastCheckedOffset = -1
+
+        for offset = 0, count - 1 do
+            if refreshesDone >= MAX_ASTAR_REFRESHES_PER_TICK then
+                break
+            end
+            local idx = ((startCursor + offset) % count) + 1
+            local unit = unitSnapshot[idx]
+            if activeUnits[unit.id]
+                and not unit.despawning
+                and unit.mode ~= "idle"
+                and isElement(unit.target)
+                and not isPedDead(unit.target)
+                and unitHasOccupiedVehicle(unit)
+            then
+                local wantReplan = (unit.forceReplan == true)
+                local periodicDue = (nowMs - (unit.lastInterceptAt or 0)) >= GtasaPoliceData.INTERCEPT_REFRESH_MS
+                if wantReplan or periodicDue then
+                    local tx, ty, tz
+                    if not hasFreshLOS(unit.target, nowMs) then
+                        tx, ty, tz = GtasaPoliceLogic.getLastKnownPosition(policeState, unit.target)
+                    end
+                    if type(tx) ~= "number" or type(ty) ~= "number" then
+                        tx, ty, tz = getElementPosition(unit.target)
+                    end
+                    local hasWaypoints = (type(unit.waypoints) == "table" and #unit.waypoints > 0)
+                    local goalMoved = (type(unit.waypointGoalX) ~= "number"
+                        or type(unit.waypointGoalY) ~= "number")
+                        or (
+                            GtasaPoliceData.dist2D(unit.waypointGoalX, unit.waypointGoalY, tx, ty)
+                            > WAYPOINT_GOAL_MOVE_THRESHOLD
+                        )
+
+                    if wantReplan or (not hasWaypoints) or goalMoved or (unit.isPartialPath == true) then
+                        local vx, vy, vz = getElementPosition(unit.vehicle)
+                        local startNode = exports.gtasa_nav:findNearestNode("vehicle", vx, vy, vz, 150)
+                        unit.lastInterceptAt = nowMs
+                        unit.forceReplan = false
+                        refreshesDone = refreshesDone + 1
+                        lastCheckedOffset = offset
+
+                        if startNode then
+                            local newWps, newIsPartial = computeInterceptWaypoints(
+                                startNode.id, tx, ty, tonumber(tz) or 0
+                            )
+                            unit.isPartialPath = (newIsPartial == true)
+                            unit.waypointGoalX = tx
+                            unit.waypointGoalY = ty
+                            unit.waypointGoalZ = tonumber(tz) or 0
+                            if wantReplan or not sameWaypoints(unit.waypoints, newWps) then
+                                unit.waypoints = newWps
+                                dirtyUnits[unit] = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if lastCheckedOffset >= 0 then
+            waypointRefreshCursor = (startCursor + lastCheckedOffset + 1) % count
         end
     end
 
@@ -2146,10 +2307,7 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     if not isElement(copPed) or not unit or unit.despawning or isPedDead(copPed) then
         return
     end
-    local occVeh = getPedOccupiedVehicle(copPed)
-    local pedSyncer = getElementSyncer(copPed)
-    local vehSyncer = (isElement(occVeh) and policeVehicles[occVeh] == unit) and getElementSyncer(occVeh) or nil
-    if pedSyncer ~= sender and vehSyncer ~= sender then
+    if not isPedSyncedByClient(copPed, unit, sender) then
         outputDebugString("[gtasa_police] reportLOS rejeitado: client ~= syncer do policial/viatura.", 2)
         return
     end
@@ -2296,6 +2454,41 @@ local function handleReportVehicleDamage(veh)
     }
 end
 
+local function handleReportStuckReplan(copPed)
+    local sender = client
+    if not isElement(sender) or getElementType(sender) ~= "player" then
+        return
+    end
+    local unit = policePeds[copPed]
+    if not isElement(copPed) or not unit or unit.despawning or isPedDead(copPed) then
+        return
+    end
+    if not isPedSyncedByClient(copPed, unit, sender) then
+        outputDebugString("[gtasa_police] reportStuckReplan rejeitado: client ~= syncer do policial/viatura.", 2)
+        return
+    end
+
+    local nowMs = getTickCount()
+    local prevTs = stuckReplanThrottle[unit.id]
+    if prevTs ~= nil and (nowMs - prevTs) < STUCK_REPLAN_THROTTLE_MS then
+        return
+    end
+    stuckReplanThrottle[unit.id] = nowMs
+
+    unit.forceReplan = true
+
+    local anchor = isElement(unit.vehicle) and unit.vehicle or copPed
+    if isElement(anchor) then
+        local ux, uy = getElementPosition(anchor)
+        local allPlayerPos = collectAllPlayerPositions(nil)
+        local farFromAll = GtasaPoliceLogic.shouldDespawnUnit(ux, uy, allPlayerPos, STUCK_RECYCLE_MIN_DIST)
+        local targetHasLOS = isElement(unit.target) and hasFreshLOS(unit.target, nowMs)
+        if farFromAll and not targetHasLOS then
+            unit.pendingRecycle = true
+        end
+    end
+end
+
 local handleResourceStop
 handleResourceStop = function()
     if tickTimer and isTimer(tickTimer) then
@@ -2361,6 +2554,8 @@ handleResourceStop = function()
     shotThrottle = {}
     vehicleDamageThrottle = {}
     pedAssaultThrottle = {}
+    stuckReplanThrottle = {}
+    waypointRefreshCursor = 0
     playerEvadeStatusCache = {}
     evadeStatusRequestThrottle = {}
 
@@ -2383,6 +2578,7 @@ handleResourceStop = function()
         removeEventHandler("gtasa:police:reportPublicShot", resourceRoot, handleReportPublicShot)
         removeEventHandler("gtasa:police:reportVehicleDamage", resourceRoot, handleReportVehicleDamage)
         removeEventHandler("gtasa:police:reportPedAssault", resourceRoot, handleReportPedAssault)
+        removeEventHandler("gtasa:police:reportStuckReplan", resourceRoot, handleReportStuckReplan)
         removeEventHandler("gtasa:police:requestEvadeStatus", resourceRoot, handleRequestEvadeStatus)
         removeEventHandler("onResourceStop", resourceRoot, handleResourceStop)
     end
@@ -2413,6 +2609,7 @@ addEventHandler("gtasa:police:reportLOS", resourceRoot, handleReportLOS)
 addEventHandler("gtasa:police:reportPublicShot", resourceRoot, handleReportPublicShot)
 addEventHandler("gtasa:police:reportVehicleDamage", resourceRoot, handleReportVehicleDamage)
 addEventHandler("gtasa:police:reportPedAssault", resourceRoot, handleReportPedAssault)
+addEventHandler("gtasa:police:reportStuckReplan", resourceRoot, handleReportStuckReplan)
 addEventHandler("gtasa:police:requestEvadeStatus", resourceRoot, handleRequestEvadeStatus)
 addEventHandler("onResourceStop", resourceRoot, handleResourceStop, false)
 

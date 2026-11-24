@@ -17,4 +17,5 @@
     <export function="getNodesInRing" type="server" http="false" />
     <export function="getNextNode" type="server" http="false" />
     <export function="findPath" type="server" http="false" />
+    <export function="findPathCoords" type="server" http="false" />
 </meta>
