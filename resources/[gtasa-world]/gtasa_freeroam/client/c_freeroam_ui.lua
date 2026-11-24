@@ -455,6 +455,9 @@ local function applyStatusToUI(data)
     if isElement(uiRefs.ragdollKnockbackCheck) and cfg.ragdoll_knockback ~= nil then
         guiCheckBoxSetSelected(uiRefs.ragdollKnockbackCheck, cfg.ragdoll_knockback == true)
     end
+    if isElement(uiRefs.policeRadarConesCheck) and cfg.police_radar_cones ~= nil then
+        guiCheckBoxSetSelected(uiRefs.policeRadarConesCheck, cfg.police_radar_cones == true)
+    end
     if padMenuOpen and type(rebuildPadTabItems) == "function" then
         rebuildPadTabItems()
     end
@@ -817,6 +820,24 @@ rebuildPadTabItems = function()
                     guiCheckBoxSetSelected(uiRefs.ragdollKnockbackCheck, nextVal)
                 end
                 triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "ragdoll_knockback", nextVal)
+                rebuildPadTabItems()
+            end,
+        })
+        local radarConesCur = (curCfg.police_radar_cones ~= false)
+        table.insert(items, {
+            label = "[TOGGLE] Cones Policiais no Radar: " .. (radarConesCur and "ON" or "OFF"),
+            run = function()
+                local latestCfg = type(lastStatus.config) == "table" and lastStatus.config or {}
+                local cur = (latestCfg.police_radar_cones ~= false)
+                local nextVal = not cur
+                if type(lastStatus.config) ~= "table" then
+                    lastStatus.config = {}
+                end
+                lastStatus.config.police_radar_cones = nextVal
+                if isElement(uiRefs.policeRadarConesCheck) then
+                    guiCheckBoxSetSelected(uiRefs.policeRadarConesCheck, nextVal)
+                end
+                triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "police_radar_cones", nextVal)
                 rebuildPadTabItems()
             end,
         })
@@ -1595,6 +1616,20 @@ local function buildChaosTab(tab)
     )
     local btnSuperman = guiCreateButton(348, 234, 152, 30, "Decolar / Parar Superman", false, tab)
     local btnFirstPerson = guiCreateButton(508, 234, 146, 30, "Camera 1a Pessoa (F3)", false, tab)
+    local initRadarCones = true
+    if type(lastStatus.config) == "table" and lastStatus.config.police_radar_cones ~= nil then
+        initRadarCones = (lastStatus.config.police_radar_cones == true)
+    end
+    uiRefs.policeRadarConesCheck = guiCreateCheckBox(
+        348,
+        266,
+        306,
+        24,
+        "Cones Policiais no Radar",
+        initRadarCones,
+        false,
+        tab
+    )
 
     addEventHandler("onClientGUIClick", uiRefs.supermanDoubleJumpCheck, function()
         if type(GtasaFreeroamClient.setSupermanDoubleJumpEnabled) == "function" then
@@ -1612,6 +1647,14 @@ local function buildChaosTab(tab)
         if type(GtasaFreeroamClient.toggleFirstPerson) == "function" then
             GtasaFreeroamClient.toggleFirstPerson()
         end
+    end, false)
+    addEventHandler("onClientGUIClick", uiRefs.policeRadarConesCheck, function()
+        local nextVal = guiCheckBoxGetSelected(uiRefs.policeRadarConesCheck)
+        if type(lastStatus.config) ~= "table" then
+            lastStatus.config = {}
+        end
+        lastStatus.config.police_radar_cones = nextVal
+        triggerServerEvent("gtasa:fr:setConfig", resourceRoot, "police_radar_cones", nextVal)
     end, false)
 
     guiCreateLabel(

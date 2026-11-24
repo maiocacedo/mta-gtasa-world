@@ -1,17 +1,22 @@
--- luacheck: globals root resourceRoot localPlayer source GtasaPoliceData
+-- luacheck: globals root resourceRoot localPlayer source GtasaPoliceData GtasaPoliceClient
 -- luacheck: globals addEvent addEventHandler removeEventHandler triggerServerEvent
 -- luacheck: globals isElement getElementType isElementSyncer isPedDead getElementModel getElementMatrix
+-- luacheck: globals getProjectileType
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupant
 -- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity
+-- luacheck: globals getElementData isPedDucked getVehicleEngineState
 -- luacheck: globals getPedWeapon getPedWeaponSlot setPedWeaponSlot getPedTotalAmmo
 -- luacheck: globals setPedDoingGangDriveby isPedDoingGangDriveby
 -- luacheck: globals setVehicleTurretPosition getVehicleTurretPosition
--- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation setPedAimTarget
+-- luacheck: globals setPedControlState getPedControlState setPedAnalogControlState getPedAnalogControlState
+-- luacheck: globals setPedCameraRotation setPedAimTarget
 -- luacheck: globals isLineOfSightClear processLineOfSight
 -- luacheck: globals getTickCount setTimer killTimer isTimer
 -- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor dxGetStatus getPlayerHudComponentProperty
 -- luacheck: globals outputDebugString
 -- Client Syncer pursuit & combat controller for gtasa_police (strict Lua 5.1.5, cache="false", <oop>false</oop>)
+
+GtasaPoliceClient = GtasaPoliceClient or {}
 
 addEvent("gtasa:policeSyncState", true)
 addEvent("gtasa:police:evadeStatus", true)
@@ -24,6 +29,23 @@ local DRIVEABLE_RECENT_LOS_MS = 1500
 local STRING_PULL_MAX_DIST = 65.0
 local STRING_PULL_MAX_STEPS = 2
 local REAR_RAY_BUMPER_OFFSET = 2.6
+local LOUD_ACTION_WINDOW_MS = 3000
+local LOUD_SPEED_KMH = 60.0
+local STEALTH_STATIONARY_MAX_KMH = 3.0
+local EXPLOSIVE_WEAPONS = {
+    [16] = true,
+    [18] = true,
+    [35] = true,
+    [36] = true,
+    [39] = true,
+}
+local EXPLOSIVE_PROJECTILE_TYPES = {
+    [16] = true, -- Grenade
+    [18] = true, -- Molotov
+    [19] = true, -- Rocket (simple)
+    [20] = true, -- Rocket (heat-seeking)
+    [39] = true, -- Satchel
+}
 -- Native gang drive-by control is reliable with the SMG slot; rifles/shotguns
 -- can be carried by cops but are not valid fallback drive-by weapons.
 local PASSENGER_DRIVEBY_SLOTS = { 4 }
@@ -33,6 +55,11 @@ local FOOT_FIREARM_SLOTS = { 5, 4, 3, 2 }
 local syncedCops = {}        -- [ped] = state
 local syncTimer = nil
 local lastShotReportedMs = -10000
+local lastExplosiveFireMs = -10000
+local lastExplosiveReportMs = -10000
+local lastExplosionReportedMs = -10000
+local EXPLOSIVE_REPORT_THROTTLE_MS = 250
+local recentLoudActionMs = {}  -- [player] = ms
 local lastVehicleDamageMs = {} -- [veh] = ms
 local lastPedAssaultMs = {}    -- [ped] = ms
 local evadeHud = nil
@@ -44,6 +71,7 @@ local scratchActiveShooters = {}
 local scratchRhinoFired = {}
 local scratchLosTargets = {}
 local scratchLosSeen = {}
+local scratchConfirmedLos = {}
 local scratchTargetSet = {}
 local scratchRawDangers = {}
 local scratchUnstuckInput = {}
@@ -616,8 +644,13 @@ local function updateVehiclePursuit(
     hasLOS,
     nowMs,
     activeShootersByTarget,
-    rhinoFiredByTarget
+    rhinoFiredByTarget,
+    hasCombatLOS
 )
+    local combatLOS = hasLOS
+    if hasCombatLOS ~= nil then
+        combatLOS = (hasCombatLOS == true)
+    end
     local seat = (type(getPedOccupiedVehicleSeat) == "function") and getPedOccupiedVehicleSeat(ped) or 0
     local vx, vy, vz = getElementPosition(veh)
     local rx, ry, rz = getElementRotation(veh)
@@ -657,7 +690,7 @@ local function updateVehiclePursuit(
                 ty,
                 tz,
                 distToTarget,
-                hasLOS,
+                combatLOS,
                 0,
                 nowMs,
                 targetInVeh,
@@ -679,7 +712,7 @@ local function updateVehiclePursuit(
                 ty,
                 tz,
                 distToTarget,
-                hasLOS,
+                combatLOS,
                 0,
                 nowMs,
                 targetInVeh,
@@ -927,7 +960,7 @@ local function updateVehiclePursuit(
             tx,
             ty,
             tz,
-            hasLOS,
+            combatLOS,
             nowMs,
             rhinoFiredByTarget,
             target
@@ -942,7 +975,7 @@ local function updateVehiclePursuit(
             ty,
             tz,
             distToTarget,
-            hasLOS,
+            combatLOS,
             diff,
             nowMs,
             targetInVeh,
@@ -1080,6 +1113,164 @@ local function updateIdleBehavior(ped)
     end
 end
 
+local function evaluatePolicePerception(
+    copX,
+    copY,
+    copZ,
+    copRotZ,
+    targetX,
+    targetY,
+    targetZ,
+    targetStealth,
+    targetLoud,
+    dist3D
+)
+    local dx = (tonumber(targetX) or 0) - (tonumber(copX) or 0)
+    local dy = (tonumber(targetY) or 0) - (tonumber(copY) or 0)
+    local dz = (tonumber(targetZ) or 0) - (tonumber(copZ) or 0)
+    local d3 = tonumber(dist3D)
+    if not d3 then
+        d3 = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+    end
+
+    local audioRange = (targetLoud == true)
+        and (GtasaPoliceData.AUDIO_RANGE_LOUD or 35.0)
+        or (GtasaPoliceData.AUDIO_RANGE_QUIET or 16.0)
+    if d3 <= audioRange then
+        return true, "audio"
+    end
+
+    local visionRange = (targetStealth == true)
+        and (GtasaPoliceData.VISION_RANGE_STEALTH or 40.0)
+        or (GtasaPoliceData.VISION_RANGE_NORMAL or 75.0)
+    if d3 > visionRange then
+        return false, "out_of_range"
+    end
+
+    local dist2D = math.sqrt((dx * dx) + (dy * dy))
+    if dist2D < 1e-4 then
+        return false, "out_of_cone"
+    end
+
+    local rad = math.rad(tonumber(copRotZ) or 0)
+    local fwdX = -math.sin(rad)
+    local fwdY = math.cos(rad)
+    local dot = ((dx / dist2D) * fwdX) + ((dy / dist2D) * fwdY)
+    local minDot = math.cos(math.rad(GtasaPoliceData.VISION_CONE_HALF_ANGLE_DEG or 60.0))
+    if dot >= (minDot - 1e-6) then
+        return true, "vision"
+    end
+    return false, "out_of_cone"
+end
+
+GtasaPoliceClient.evaluatePolicePerception = evaluatePolicePerception
+
+local function isTargetStealth(target, st)
+    if not isElement(target) then
+        return false
+    end
+    if st.vehicleSwapStealth == true then
+        return true
+    end
+    if type(st.targetStealthByPlayer) == "table" and st.targetStealthByPlayer[target] == true then
+        return true
+    end
+    if type(getElementData) == "function" and getElementData(target, "gtasa:vehicleSwapStealth") == true then
+        return true
+    end
+    local targetVeh = getPedOccupiedVehicle(target)
+    if isElement(targetVeh) then
+        local speedKmh = computeElementSpeedKmh(targetVeh)
+        if speedKmh <= STEALTH_STATIONARY_MAX_KMH
+            and type(getVehicleEngineState) == "function"
+            and getVehicleEngineState(targetVeh) == false
+        then
+            return true
+        end
+        return false
+    end
+    if type(isPedDucked) == "function" and isPedDucked(target) == true then
+        return true
+    end
+    if type(getPedControlState) == "function" and getPedControlState(target, "crouch") == true then
+        return true
+    end
+    return false
+end
+
+local function isTargetLoud(target, nowMs)
+    if not isElement(target) then
+        return false
+    end
+    local loudTs = recentLoudActionMs[target]
+    if loudTs ~= nil and (nowMs - loudTs) <= LOUD_ACTION_WINDOW_MS then
+        return true
+    end
+    if type(getPedControlState) == "function" then
+        if getPedControlState(target, "vehicle_fire") == true then
+            return true
+        end
+        if getPedControlState(target, "fire") == true and isTargetArmedWithFirearm(target) then
+            return true
+        end
+    end
+    local targetVeh = getPedOccupiedVehicle(target)
+    if isElement(targetVeh) then
+        if type(getPedControlState) == "function" and getPedControlState(target, "horn") == true then
+            return true
+        end
+        if computeElementSpeedKmh(targetVeh) >= LOUD_SPEED_KMH then
+            return true
+        end
+        local engineOn = (type(getVehicleEngineState) ~= "function")
+            or (getVehicleEngineState(targetVeh) ~= false)
+        if engineOn then
+            if type(getPedAnalogControlState) == "function"
+                and (tonumber(getPedAnalogControlState(target, "accelerate")) or 0) >= 0.75
+            then
+                return true
+            end
+            if type(getPedControlState) == "function" and getPedControlState(target, "accelerate") == true then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function checkTargetPerceptionAndLOS(ped, px, py, pz, copRotZ, cand, cx, cy, cz, st, nowMs)
+    local dist3D = GtasaPoliceData.dist3D(px, py, pz, cx, cy, cz)
+    local stealth = isTargetStealth(cand, st)
+    local loud = isTargetLoud(cand, nowMs)
+    local perceived = evaluatePolicePerception(px, py, pz, copRotZ, cx, cy, cz, stealth, loud, dist3D)
+    if not perceived then
+        return false, dist3D
+    end
+    return checkLineOfSight(px, py, pz, cx, cy, cz, ped), dist3D
+end
+
+local function evaluateTargetAwareness(st, cand, detectedNow, dist3D, nowMs)
+    if not detectedNow then
+        if st.awarenessStartMs then
+            st.awarenessStartMs[cand] = nil
+        end
+        return false
+    end
+    local graceDist = GtasaPoliceData.AWARENESS_GRACE_DIST or 25.0
+    local graceMs = GtasaPoliceData.AWARENESS_GRACE_MS or 500
+    st.awarenessStartMs = st.awarenessStartMs or {}
+    if dist3D <= graceDist then
+        st.awarenessStartMs[cand] = st.awarenessStartMs[cand] or nowMs
+        return true
+    end
+    local startMs = st.awarenessStartMs[cand]
+    if startMs == nil then
+        st.awarenessStartMs[cand] = nowMs
+        return false
+    end
+    return (nowMs - startMs) >= graceMs
+end
+
 local function collectLiveLosTargets(st)
     clearTable(scratchLosTargets)
     clearTable(scratchLosSeen)
@@ -1134,22 +1325,78 @@ local function syncTick()
                         clearAllCopControls(ped)
                     else
                         local px, py, pz = getElementPosition(ped)
+                        local _, _, copRotZ = getElementRotation(isElement(occVeh) and occVeh or ped)
+                        copRotZ = tonumber(copRotZ) or 0
                         local tx, ty, tz = getElementPosition(target)
-                        local hasLOS = checkLineOfSight(px, py, pz, tx, ty, tz, ped)
-                        if hasLOS then
+                        local primaryDetected, primaryDist3D = checkTargetPerceptionAndLOS(
+                            ped, px, py, pz, copRotZ, target, tx, ty, tz, st, nowMs
+                        )
+                        local primaryConfirmed = evaluateTargetAwareness(
+                            st, target, primaryDetected, primaryDist3D, nowMs
+                        )
+
+                        clearTable(scratchConfirmedLos)
+                        scratchConfirmedLos[target] = primaryConfirmed
+                        for tIdx = 1, #losTargets do
+                            local cand = losTargets[tIdx]
+                            if cand ~= target then
+                                local cx, cy, cz = getElementPosition(cand)
+                                local candDetected, candDist3D = checkTargetPerceptionAndLOS(
+                                    ped, px, py, pz, copRotZ, cand, cx, cy, cz, st, nowMs
+                                )
+                                scratchConfirmedLos[cand] = evaluateTargetAwareness(
+                                    st, cand, candDetected, candDist3D, nowMs
+                                )
+                            end
+                        end
+
+                        local inSearchOrCooldown = (st.pursuitPhase == "SEARCH" or st.pursuitPhase == "COOLDOWN")
+                        local hasPerceptionLOS
+                        if inSearchOrCooldown then
+                            hasPerceptionLOS = primaryConfirmed
+                        else
+                            hasPerceptionLOS = primaryDetected
+                        end
+                        if hasPerceptionLOS then
                             st.lastSeenAtMs = nowMs
                         end
 
-                        if (nowMs - (st.lastLosSentMs or -1000)) >= GtasaPoliceData.LOS_REPORT_THROTTLE_MS then
-                            st.lastLosSentMs = nowMs
-                            for tIdx = 1, #losTargets do
-                                local cand = losTargets[tIdx]
-                                local candLOS = hasLOS
-                                if cand ~= target then
-                                    local cx, cy, cz = getElementPosition(cand)
-                                    candLOS = checkLineOfSight(px, py, pz, cx, cy, cz, ped)
-                                end
-                                triggerServerEvent("gtasa:police:reportLOS", resourceRoot, ped, cand, candLOS)
+                        -- Separate combat LOS (raw line-of-sight inside weapon range in ACTIVE_PURSUIT)
+                        -- so lateral drive-by windows (90 deg) and 360 deg Rhino turret aren't blocked by hull cone,
+                        -- while SEARCH/COOLDOWN remain strictly gated behind hasPerceptionLOS.
+                        local hasCombatLOS = hasPerceptionLOS
+                        if not inSearchOrCooldown and not hasCombatLOS and isElement(occVeh) then
+                            local vehModel = (type(getElementModel) == "function" and getElementModel(occVeh)) or 596
+                            local combatRange = nil
+                            if vehModel == 432 then
+                                combatRange = GtasaPoliceData.RHINO_MAX_FIRE_DIST
+                            elseif (st.stars or 1) >= 3 then
+                                combatRange = GtasaPoliceData.DRIVEBY_RANGE
+                            end
+                            if combatRange and primaryDist3D <= combatRange then
+                                hasCombatLOS = checkLineOfSight(px, py, pz, tx, ty, tz, ped)
+                            end
+                        end
+
+                        st.lastLosSentByTarget = st.lastLosSentByTarget or {}
+                        st.lastReportedLos = st.lastReportedLos or {}
+                        for tIdx = 1, #losTargets do
+                            local cand = losTargets[tIdx]
+                            local candConfirmed = (scratchConfirmedLos[cand] == true)
+                            local lastSent = st.lastLosSentByTarget[cand] or -1000
+                            local prevReported = st.lastReportedLos[cand]
+                            local needsSend = candConfirmed or (prevReported ~= candConfirmed)
+                            if needsSend and (nowMs - lastSent) >= GtasaPoliceData.LOS_REPORT_THROTTLE_MS then
+                                st.lastLosSentByTarget[cand] = nowMs
+                                st.lastReportedLos[cand] = candConfirmed
+                                st.lastLosSentMs = nowMs
+                                triggerServerEvent(
+                                    "gtasa:police:reportLOS",
+                                    resourceRoot,
+                                    ped,
+                                    cand,
+                                    candConfirmed
+                                )
                             end
                         end
 
@@ -1164,10 +1411,11 @@ local function syncTick()
                                 ty,
                                 tz,
                                 targetInVeh,
-                                hasLOS,
+                                hasPerceptionLOS,
                                 nowMs,
                                 scratchActiveShooters,
-                                scratchRhinoFired
+                                scratchRhinoFired,
+                                hasCombatLOS
                             )
                         else
                             updateFootPursuit(
@@ -1179,7 +1427,7 @@ local function syncTick()
                                 tx,
                                 ty,
                                 tz,
-                                hasLOS,
+                                hasPerceptionLOS,
                                 nowMs,
                                 scratchActiveShooters
                             )
@@ -1202,6 +1450,7 @@ local function syncTick()
     clearTable(scratchActiveShooters)
     clearTable(scratchRhinoFired)
     clearTable(scratchLosTargets)
+    clearTable(scratchConfirmedLos)
 end
 
 local function handlePoliceSyncState(payload)
@@ -1249,6 +1498,9 @@ local function handlePoliceSyncState(payload)
         targets = type(payload.targets) == "table" and payload.targets or {},
         stars = tonumber(payload.stars) or 1,
         mode = payload.mode or "chase",
+        pursuitPhase = payload.pursuitPhase or (prev and prev.pursuitPhase) or "ACTIVE_PURSUIT",
+        vehicleSwapStealth = (payload.vehicleSwapStealth == true),
+        targetStealthByPlayer = type(payload.targetStealthByPlayer) == "table" and payload.targetStealthByPlayer or nil,
         canShoot = canShoot,
         waypoints = waypoints,
         lkpX = type(payload.lkpX) == "number" and payload.lkpX or nil,
@@ -1259,6 +1511,9 @@ local function handlePoliceSyncState(payload)
         wasLocalSync = prev and prev.wasLocalSync or false,
         losAcquiredAtMs = prev and prev.losAcquiredAtMs or nil,
         lastSeenAtMs = prev and prev.lastSeenAtMs or nil,
+        awarenessStartMs = prev and prev.awarenessStartMs or {},
+        lastLosSentByTarget = prev and prev.lastLosSentByTarget or {},
+        lastReportedLos = prev and prev.lastReportedLos or {},
         lastRhinoFireMs = prev and prev.lastRhinoFireMs or -10000,
         lastLosSentMs = prev and prev.lastLosSentMs or -1000,
         unstuckFsm = prev and prev.unstuckFsm or nil,
@@ -1391,15 +1646,23 @@ local function renderEvadeHud()
         return
     end
 
+    local phase = status.phase
     local label
     local accent = tocolor(225, 55, 55, 255)
-    if status.phase == "search" then
-        label = string.format("BUSCA POLICIAL: procurando local visto (%ds)", tonumber(status.remainingSec) or 0)
+    if phase == "SEARCH" or phase == "search" then
+        label = string.format(
+            "POLICIA PROCURANDO NA AREA: %ds (SAIA DO CIRCULO)",
+            tonumber(status.remainingSec) or 0
+        )
         accent = tocolor(245, 190, 45, 255)
-    elseif status.phase == "evading" then
-        label = string.format("DESPISTANDO A POLICIA: %ds", tonumber(status.remainingSec) or 0)
+    elseif phase == "COOLDOWN" or phase == "evading" then
+        if status.cooldownBoosted == true then
+            label = string.format("DESPISTANDO A POLICIA: %ds (ESCONDIDO)", tonumber(status.remainingSec) or 0)
+        else
+            label = string.format("DESPISTANDO A POLICIA: %ds", tonumber(status.remainingSec) or 0)
+        end
         accent = tocolor(70, 210, 110, 255)
-    elseif status.phase == "clear" or status.phase == "escaped" then
+    elseif phase == "ESCAPED" or phase == "escaped" or phase == "clear" then
         label = "VOCE DESPISTOU A POLICIA"
         accent = tocolor(70, 210, 110, 255)
     else
@@ -1415,7 +1678,8 @@ end
 
 local function handleEvadeStatus(status)
     if type(status) ~= "table" then return end
-    if status.phase == "clear" or status.phase == "escaped" or (tonumber(status.stars) or 0) < 1 then
+    local ph = status.phase
+    if ph == "clear" or ph == "escaped" or ph == "ESCAPED" or (tonumber(status.stars) or 0) < 1 then
         evadeHud = { phase = "clear", clearUntilMs = getTickCount() + 2200 }
     else
         evadeHud = status
@@ -1426,6 +1690,42 @@ local function handleEvadeStatus(status)
     end
 end
 
+function GtasaPoliceClient.getRadarSnapshot()
+    local st = evadeHud
+    local ph = (st and st.phase) or "clear"
+    local stars = (st and tonumber(st.stars)) or 0
+    if ph == "clear" or ph == "ESCAPED" or ph == "escaped" then
+        stars = 0
+    end
+    local units = {}
+    local seenVeh = {}
+    for ped, copState in pairs(syncedCops) do
+        if isElement(ped) and not isPedDead(ped) and copState.mode ~= "idle" then
+            local veh = getPedOccupiedVehicle(ped)
+            if not isElement(veh) and isElement(copState.vehicle) then
+                veh = copState.vehicle
+            end
+            if isElement(veh) then
+                if not seenVeh[veh] then
+                    seenVeh[veh] = true
+                    units[#units + 1] = { veh = veh, ped = ped }
+                end
+            else
+                units[#units + 1] = { veh = nil, ped = ped }
+            end
+        end
+    end
+    return {
+        stars = stars,
+        phase = ph,
+        searchCenterX = st and st.searchCenterX or nil,
+        searchCenterY = st and st.searchCenterY or nil,
+        searchRadius = st and st.searchRadius or nil,
+        cooldownBoosted = (st and st.cooldownBoosted == true) or false,
+        units = units,
+    }
+end
+
 local function handleLocalPlayerWasted()
     evadeHud = nil
     if evadeHudBound and type(removeEventHandler) == "function" then
@@ -1434,12 +1734,31 @@ local function handleLocalPlayerWasted()
     evadeHudBound = false
 end
 
+local function markLocalExplosiveFire(nowMs)
+    if localPlayer ~= nil then
+        recentLoudActionMs[localPlayer] = nowMs
+    end
+    lastExplosiveFireMs = nowMs
+    if (nowMs - lastExplosiveReportMs) >= EXPLOSIVE_REPORT_THROTTLE_MS then
+        lastExplosiveReportMs = nowMs
+        if type(triggerServerEvent) == "function" then
+            triggerServerEvent("gtasa:police:reportExplosiveFire", resourceRoot)
+        end
+    end
+end
+
 local function handleClientWeaponFire(weapon)
     if type(weapon) ~= "number" then
         return
     end
     if (weapon >= 22 and weapon <= 39) or weapon == 16 or weapon == 18 then
         local nowMs = getTickCount()
+        if localPlayer ~= nil then
+            recentLoudActionMs[localPlayer] = nowMs
+        end
+        if EXPLOSIVE_WEAPONS[weapon] then
+            markLocalExplosiveFire(nowMs)
+        end
         if (nowMs - lastShotReportedMs) >= GtasaPoliceData.PUBLIC_SHOT_THROTTLE_MS then
             lastShotReportedMs = nowMs
             triggerServerEvent("gtasa:police:reportPublicShot", resourceRoot, false)
@@ -1447,14 +1766,39 @@ local function handleClientWeaponFire(weapon)
     end
 end
 
-local function handleClientExplosion()
+local function handleClientProjectileCreation(creator)
+    if localPlayer == nil or creator ~= localPlayer then
+        return
+    end
+    if type(getProjectileType) == "function" and isElement(source) then
+        local projType = getProjectileType(source)
+        if type(projType) == "number" and EXPLOSIVE_PROJECTILE_TYPES[projType] ~= true then
+            return
+        end
+    end
+    markLocalExplosiveFire(getTickCount())
+end
+
+local function handleClientExplosion(x, y, z, theType)
     if source ~= localPlayer then
         return
     end
     local nowMs = getTickCount()
-    if (nowMs - lastShotReportedMs) >= GtasaPoliceData.PUBLIC_SHOT_THROTTLE_MS then
-        lastShotReportedMs = nowMs
-        triggerServerEvent("gtasa:police:reportPublicShot", resourceRoot, true)
+    local expType = tonumber(theType)
+    local vehTypes = GtasaPoliceData.VEHICLE_EXPLOSION_TYPES
+    if expType ~= nil and type(vehTypes) == "table" and vehTypes[expType] == true then
+        local recentWindow = GtasaPoliceData.EXPLOSION_VEHICLE_RECENT_SHOT_MS or 3000
+        if (nowMs - lastExplosiveFireMs) > recentWindow then
+            return
+        end
+    end
+    if localPlayer ~= nil then
+        recentLoudActionMs[localPlayer] = nowMs
+    end
+    local expThrottle = GtasaPoliceData.PUBLIC_EXPLOSION_THROTTLE_MS or GtasaPoliceData.PUBLIC_SHOT_THROTTLE_MS
+    if (nowMs - lastExplosionReportedMs) >= expThrottle then
+        lastExplosionReportedMs = nowMs
+        triggerServerEvent("gtasa:police:reportPublicShot", resourceRoot, true, x, y, z, expType)
     end
 end
 
@@ -1506,6 +1850,18 @@ local function handleClientElementDestroy()
     if syncedCops[source] ~= nil then
         syncedCops[source] = nil
     end
+    for _, st in pairs(syncedCops) do
+        if st.awarenessStartMs then
+            st.awarenessStartMs[source] = nil
+        end
+        if st.lastLosSentByTarget then
+            st.lastLosSentByTarget[source] = nil
+        end
+        if st.lastReportedLos then
+            st.lastReportedLos[source] = nil
+        end
+    end
+    recentLoudActionMs[source] = nil
     lastVehicleDamageMs[source] = nil
     lastPedAssaultMs[source] = nil
 end
@@ -1531,6 +1887,11 @@ stopClientSync = function()
         end
     end
     syncedCops = {}
+    recentLoudActionMs = {}
+    lastShotReportedMs = -10000
+    lastExplosiveFireMs = -10000
+    lastExplosiveReportMs = -10000
+    lastExplosionReportedMs = -10000
     lastVehicleDamageMs = {}
     lastPedAssaultMs = {}
     clearTable(scratchStale)
@@ -1538,6 +1899,7 @@ stopClientSync = function()
     clearTable(scratchRhinoFired)
     clearTable(scratchLosTargets)
     clearTable(scratchLosSeen)
+    clearTable(scratchConfirmedLos)
     clearTable(scratchTargetSet)
     clearTable(scratchRawDangers)
     clearTable(scratchUnstuckInput)
@@ -1549,6 +1911,7 @@ stopClientSync = function()
         removeEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
         removeEventHandler("onClientVehicleDamage", root, handleClientVehicleDamage)
         removeEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
+        removeEventHandler("onClientProjectileCreation", root, handleClientProjectileCreation)
         removeEventHandler("onClientResourceStart", resourceRoot, startClientSync)
         removeEventHandler("onClientResourceStop", resourceRoot, stopClientSync)
         if localPlayer ~= nil then
@@ -1565,6 +1928,7 @@ addEventHandler("gtasa:police:evadeStatus", resourceRoot, handleEvadeStatus)
 addEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
 addEventHandler("onClientVehicleDamage", root, handleClientVehicleDamage)
 addEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
+addEventHandler("onClientProjectileCreation", root, handleClientProjectileCreation)
 addEventHandler("onClientResourceStart", resourceRoot, startClientSync)
 addEventHandler("onClientResourceStop", resourceRoot, stopClientSync)
 if localPlayer ~= nil then

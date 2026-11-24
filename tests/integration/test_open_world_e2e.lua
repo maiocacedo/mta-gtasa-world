@@ -10,7 +10,12 @@
 -- luacheck: globals dbConnect dbQuery dbPoll
 -- Strict Lua 5.1.5 Cross-Resource E2E Integration Suite (6 isolated MTA VMs)
 
+local runner = require("tests.harness.test_runner")
 local mock = require("tests.harness.mta_mock")
+if not _G.__RUN_TESTS_ACTIVE then
+    runner.installGlobals()
+    mock.installGlobals()
+end
 
 local RESOURCE_BASE = "resources/[gtasa-world]/"
 
@@ -48,6 +53,7 @@ local RESOURCE_DEFS = {
             "getNodesInRing",
             "getNextNode",
             "findPath",
+            "findPathCoords",
         },
     },
     {
@@ -861,4 +867,68 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             assert_eq(exports.gtasa_police:getWantedLevel(p1), 0, "self-defense kill must not trigger kill_civilian")
         end
     )
+
+    it("8) GTA IV 3-phase pursuit: LKP Search Zone, Cooldown zero spawns, full clearance & coop isolation",
+        function()
+            local graphText = buildSyntheticGridGraph({
+                { x = 2495, y = -1688, z = 13.5 },
+                { x = 3100, y = -1688, z = 13.5 },
+            })
+            mock.setVirtualFile("assets/nav_graph.dat", graphText)
+            loadWorldStack()
+
+            local pA = mock.createPlayer("ActiveFugitive", "SER_G4A", { pos = { 2495, -1688, 13.5 } })
+            local pB = mock.createPlayer("QuietEscaper", "SER_G4B", { pos = { 2500, -1688, 13.5 } })
+            triggerEvent("onPlayerJoin", pA)
+            triggerEvent("onPlayerJoin", pB)
+            setElementPosition(pA, 2495, -1688, 13.5)
+            setElementPosition(pB, 2500, -1688, 13.5)
+
+            exports.gtasa_police:setWantedLevel(pA, 3, "e2e_gta4")
+            exports.gtasa_police:setWantedLevel(pB, 3, "e2e_gta4")
+            mock.advanceTime(500)
+            assert_eq(exports.gtasa_police:getActivePoliceCount(), 4, "3* must spawn 4 units per official curve")
+
+            local copA = nil
+            for _, ped in ipairs(getElementsByType("ped")) do
+                if exports.gtasa_police:isPolicePed(ped) then
+                    copA = ped
+                    break
+                end
+            end
+            assert_not_nil(copA)
+            setElementPosition(copA, 2515, -1688, 13.5)
+            mock.setElementSyncer(copA, pA)
+
+            -- Player B leaves the 210m Search Zone while Player A remains actively pursued
+            setElementPosition(pB, 3100, -1688, 13.5)
+            for _ = 1, 12 do
+                mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
+                mock.advanceTime(1000)
+            end
+
+            -- Verify Player B received COOLDOWN and then completes full 3* -> 0* clearance independently
+            local sawBCooldown = false
+            for _, ev in ipairs(findClientEventsByName("gtasa:police:evadeStatus")) do
+                if ev.target == pB and ev.args[1].phase == "COOLDOWN" then
+                    sawBCooldown = true
+                end
+            end
+            assert_true(sawBCooldown, "Player B exiting Search Zone must enter COOLDOWN")
+
+            for _ = 1, 42 do
+                mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
+                mock.advanceTime(1000)
+            end
+            assert_eq(exports.gtasa_police:getWantedLevel(pA), 3, "Player A stays at 3* in ACTIVE_PURSUIT")
+            assert_eq(exports.gtasa_police:getWantedLevel(pB), 0, "Player B clears 3* -> 0* after COOLDOWN")
+        end
+    )
 end)
+
+if not _G.__RUN_TESTS_ACTIVE then
+    local summary = runner.getSummary()
+    if summary.failed > 0 then
+        os.exit(1)
+    end
+end

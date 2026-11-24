@@ -14,6 +14,7 @@
     <script src="server/s_main.lua" type="server" />
 
     <script src="client/c_police_sync.lua" type="client" cache="false" />
+    <script src="client/c_police_radar.lua" type="client" cache="false" />
 
     <export function="getWantedLevel" type="server" http="false" />
     <export function="setWantedLevel" type="server" http="false" />
@@ -22,4 +23,5 @@
     <export function="isPolicePed" type="server" http="false" />
     <export function="isPoliceVehicle" type="server" http="false" />
     <export function="getActivePoliceCount" type="server" http="false" />
+    <export function="getPoliceMapOverlay" type="client" http="false" />
 </meta>

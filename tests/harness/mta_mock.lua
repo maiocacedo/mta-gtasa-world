@@ -674,6 +674,19 @@ function api.setElementModel(elem, model)
     return true
 end
 
+function api.getProjectileType(elem)
+    if not isValidElement(elem) or elem._type ~= "projectile" then
+        return false
+    end
+    if type(elem.projectileType) == "number" then
+        return elem.projectileType
+    end
+    if type(elem.model) == "number" and elem.model > 0 then
+        return elem.model
+    end
+    return false
+end
+
 function api.getElementData(elem, key)
     if not isValidElement(elem) then
         return false

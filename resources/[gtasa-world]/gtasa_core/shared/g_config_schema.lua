@@ -14,6 +14,7 @@ M.KEYS = {
     "robbery_cooldown_sec",
     "armed_ped_chance",
     "ragdoll_knockback",
+    "police_radar_cones",
 }
 
 M.SCHEMA = {
@@ -72,6 +73,10 @@ M.SCHEMA = {
         default = 0.12,
     },
     ragdoll_knockback = {
+        type = "boolean",
+        default = true,
+    },
+    police_radar_cones = {
         type = "boolean",
         default = true,
     },

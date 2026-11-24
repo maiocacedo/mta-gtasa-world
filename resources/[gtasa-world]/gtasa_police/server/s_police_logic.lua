@@ -1,5 +1,5 @@
 -- luacheck: globals GtasaPoliceLogic GtasaPoliceData
--- Pure Lua 5.1.5 wanted, crime, accomplice, dismount/reboard, decay, and escalation logic
+-- Pure Lua 5.1.5 wanted, crime, accomplice, dismount/reboard, 3-phase GTA IV pursuit FSM, and spawn policy logic
 GtasaPoliceLogic = GtasaPoliceLogic or {}
 local M = GtasaPoliceLogic
 
@@ -11,15 +11,85 @@ local function isFinite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
+local function applyLkpToRecord(rec, lkp)
+    if type(lkp) ~= "table" then
+        return
+    end
+    if isFinite(lkp.x) and isFinite(lkp.y) then
+        rec.lastKnownX = lkp.x
+        rec.lastKnownY = lkp.y
+        if isFinite(lkp.z) then
+            rec.lastKnownZ = lkp.z
+        elseif rec.lastKnownZ == nil then
+            rec.lastKnownZ = 0
+        end
+    end
+    if isFinite(lkp.vx) then
+        rec.lastKnownVx = lkp.vx
+    elseif lkp.vx ~= nil then
+        rec.lastKnownVx = 0
+    end
+    if isFinite(lkp.vy) then
+        rec.lastKnownVy = lkp.vy
+    elseif lkp.vy ~= nil then
+        rec.lastKnownVy = 0
+    end
+end
+
+local function enterActivePursuit(rec, now, resetGrace, lkp)
+    local Data = getData()
+    rec.phase = "ACTIVE_PURSUIT"
+    rec.lastSeenMs = now
+    rec.lastPhaseTickMs = now
+    if resetGrace then
+        rec.arrivalGraceUntilMs = now + (Data.ARRIVAL_GRACE_MS or 10000)
+    end
+    rec.searchStartedAt = nil
+    rec.searchCenterX = nil
+    rec.searchCenterY = nil
+    rec.searchRadius = nil
+    rec.cooldownStartedAt = nil
+    rec.cooldownElapsedMs = 0
+    applyLkpToRecord(rec, lkp)
+end
+
+local function buildStatus(stars, phase, remainingSec, searchCenterX, searchCenterY, searchRadius, cooldownBoosted)
+    return {
+        stars = stars or 0,
+        phase = phase or "clear",
+        remainingSec = remainingSec or 0,
+        searchCenterX = searchCenterX,
+        searchCenterY = searchCenterY,
+        searchRadius = searchRadius,
+        cooldownBoosted = (cooldownBoosted == true),
+    }
+end
+
 local function ensurePlayerRecord(state, playerId, nowMs)
     local rec = state.players[playerId]
     if not rec then
+        local Data = getData()
+        local now = tonumber(nowMs) or 0
         rec = {
             stars = 0,
             civKills = 0,
             copKills = 0,
             vehKills = 0,
-            lastSeenMs = tonumber(nowMs) or 0,
+            phase = "ACTIVE_PURSUIT",
+            lastSeenMs = now,
+            lastPhaseTickMs = now,
+            arrivalGraceUntilMs = now + (Data.ARRIVAL_GRACE_MS or 10000),
+            searchStartedAt = nil,
+            searchCenterX = nil,
+            searchCenterY = nil,
+            searchRadius = nil,
+            cooldownStartedAt = nil,
+            cooldownElapsedMs = 0,
+            lastKnownX = nil,
+            lastKnownY = nil,
+            lastKnownZ = nil,
+            lastKnownVx = 0,
+            lastKnownVy = 0,
             crimeCooldowns = {},
         }
         state.players[playerId] = rec
@@ -53,7 +123,7 @@ function M.clearPlayer(state, playerId)
     return prev ~= nil and (prev.stars or 0) > 0
 end
 
-function M.setWantedLevel(state, playerId, stars, nowMs)
+function M.setWantedLevel(state, playerId, stars, nowMs, lkp)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
         return false, 0, "invalid_state"
@@ -74,11 +144,11 @@ function M.setWantedLevel(state, playerId, stars, nowMs)
 
     local rec = ensurePlayerRecord(state, playerId, now)
     rec.stars = stars
-    rec.lastSeenMs = now
+    enterActivePursuit(rec, now, stars > prevStars, lkp)
     return true, stars, (prevStars ~= stars)
 end
 
-function M.addCrime(state, playerId, crimeType, nowMs)
+function M.addCrime(state, playerId, crimeType, nowMs, lkp)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
         return 0, false, "invalid_state"
@@ -127,7 +197,7 @@ function M.addCrime(state, playerId, crimeType, nowMs)
 
     targetStars = math.min(Data.MAX_WANTED, math.max(Data.MIN_WANTED, targetStars))
     rec.stars = targetStars
-    rec.lastSeenMs = now
+    enterActivePursuit(rec, now, targetStars > prevStars, lkp)
 
     return targetStars, (targetStars ~= prevStars)
 end
@@ -154,33 +224,51 @@ local function collectUniqueOccupants(occupantIds)
     return list
 end
 
-function M.applyVehicleAccompliceOnEnter(state, enteringPlayerId, occupantIds, nowMs)
+local function extractRecordLkp(rec)
+    if type(rec) ~= "table" or not isFinite(rec.lastKnownX) or not isFinite(rec.lastKnownY) then
+        return nil
+    end
+    return {
+        x = rec.lastKnownX,
+        y = rec.lastKnownY,
+        z = rec.lastKnownZ or 0,
+        vx = rec.lastKnownVx or 0,
+        vy = rec.lastKnownVy or 0,
+    }
+end
+
+function M.applyVehicleAccompliceOnEnter(state, enteringPlayerId, occupantIds, nowMs, lkp)
     if type(state) ~= "table" or enteringPlayerId == nil then
         return false, 0
     end
     local now = tonumber(nowMs) or 0
     local currentStars = M.getWantedLevel(state, enteringPlayerId)
     local maxStars = currentStars
+    local inheritedLkp = lkp
 
     local list = collectUniqueOccupants(occupantIds)
     for i = 1, #list do
-        local occStars = M.getWantedLevel(state, list[i])
+        local occId = list[i]
+        local occStars = M.getWantedLevel(state, occId)
         if occStars > maxStars then
             maxStars = occStars
+            if not inheritedLkp and state.players[occId] then
+                inheritedLkp = extractRecordLkp(state.players[occId])
+            end
         end
     end
 
     if maxStars > currentStars then
         local rec = ensurePlayerRecord(state, enteringPlayerId, now)
         rec.stars = maxStars
-        rec.lastSeenMs = now
+        enterActivePursuit(rec, now, true, inheritedLkp)
         return true, maxStars
     end
 
     return false, currentStars
 end
 
-function M.propagateCrimeToVehicleOccupants(state, offenderId, occupantIds, nowMs)
+function M.propagateCrimeToVehicleOccupants(state, offenderId, occupantIds, nowMs, lkp)
     local affected = {}
     if type(state) ~= "table" or offenderId == nil then
         return affected
@@ -191,6 +279,7 @@ function M.propagateCrimeToVehicleOccupants(state, offenderId, occupantIds, nowM
     end
 
     local now = tonumber(nowMs) or 0
+    local effectiveLkp = lkp or extractRecordLkp(state.players[offenderId])
     local list = collectUniqueOccupants(occupantIds)
     for i = 1, #list do
         local occId = list[i]
@@ -200,13 +289,13 @@ function M.propagateCrimeToVehicleOccupants(state, offenderId, occupantIds, nowM
             if nextStars > curStars then
                 local rec = ensurePlayerRecord(state, occId, now)
                 rec.stars = nextStars
-                rec.lastSeenMs = now
+                enterActivePursuit(rec, now, true, effectiveLkp)
                 affected[#affected + 1] = {
                     playerId = occId,
                     newStars = nextStars,
                 }
             elseif curStars > 0 and state.players[occId] then
-                state.players[occId].lastSeenMs = now
+                enterActivePursuit(state.players[occId], now, false, effectiveLkp)
             end
         end
     end
@@ -258,65 +347,282 @@ function M.shouldUnitReboard(vehModel, distToTarget, dismountedAtMs, nowMs)
     return dist > Data.REBOARD_DIST
 end
 
-function M.updateLastKnownPosition(state, playerId, x, y, z, nowMs)
+function M.updateLastKnownPosition(state, playerId, x, y, z, nowMs, vx, vy)
     local rec = type(state) == "table" and type(state.players) == "table" and state.players[playerId]
-    if not rec or (rec.stars or 0) < 1 then return false end
-    local now = tonumber(nowMs) or 0
+    if not rec or (rec.stars or 0) < 1 then
+        return false
+    end
     if isFinite(x) and isFinite(y) then
         rec.lastKnownX, rec.lastKnownY = x, y
         rec.lastKnownZ = isFinite(z) and z or (rec.lastKnownZ or 0)
     end
-    rec.lastSeenMs = now
+    if isFinite(vx) and isFinite(vy) then
+        rec.lastKnownVx = vx
+        rec.lastKnownVy = vy
+    elseif vx ~= nil or vy ~= nil then
+        rec.lastKnownVx = isFinite(vx) and vx or 0
+        rec.lastKnownVy = isFinite(vy) and vy or 0
+    end
+    if isFinite(nowMs) then
+        rec.lastSeenMs = nowMs
+    end
     return true
 end
 
 function M.getLastKnownPosition(state, playerId)
     local rec = type(state) == "table" and type(state.players) == "table" and state.players[playerId]
-    if not rec then return nil, nil, nil end
-    return rec.lastKnownX, rec.lastKnownY, rec.lastKnownZ
+    if not rec then
+        return nil, nil, nil, 0, 0
+    end
+    return rec.lastKnownX, rec.lastKnownY, rec.lastKnownZ, rec.lastKnownVx or 0, rec.lastKnownVy or 0
 end
 
-function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs, lastSightMs)
+function M.getPursuitStatusSnapshot(state, playerId, nowMs)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false, 0, { stars = 0, phase = "clear", remainingDist = 0, remainingSec = 0 }
+        return buildStatus(0, "clear", 0, nil, nil, nil, false)
     end
     local rec = state.players[playerId]
     if not rec or (rec.stars or 0) < 1 then
-        return false, 0, { stars = 0, phase = "clear", remainingDist = 0, remainingSec = 0 }
+        return buildStatus(0, "clear", 0, nil, nil, nil, false)
     end
+    local stars = rec.stars
+    local phase = rec.phase or "ACTIVE_PURSUIT"
+    local now = isFinite(nowMs) and nowMs or (rec.lastPhaseTickMs or 0)
+    if phase == "SEARCH" then
+        local timeoutMs = (Data.SEARCH_TIMEOUT_MS and Data.SEARCH_TIMEOUT_MS[stars]) or 45000
+        local elapsed = math.max(0, now - (rec.searchStartedAt or now))
+        local remSec = math.ceil(math.max(0, timeoutMs - elapsed) / 1000)
+        return buildStatus(
+            stars,
+            "SEARCH",
+            remSec,
+            rec.searchCenterX,
+            rec.searchCenterY,
+            rec.searchRadius or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[stars]) or 260),
+            false
+        )
+    elseif phase == "COOLDOWN" then
+        local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
+        local remSec = math.ceil(math.max(0, cooldownMs - (rec.cooldownElapsedMs or 0)) / 1000)
+        return buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, false)
+    end
+    return buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+end
+
+function M.updatePursuitPhase(state, playerId, hasAnyLOS, playerX, playerY, nowMs, lastSightMs, opts)
+    local Data = getData()
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
+        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false)
+    end
+    local rec = state.players[playerId]
+    if not rec or (rec.stars or 0) < 1 then
+        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false)
+    end
+
     local now = tonumber(nowMs) or 0
+    local prevTickMs = tonumber(rec.lastPhaseTickMs)
+    if prevTickMs == nil then
+        prevTickMs = now
+    end
+    local dtMs = math.max(0, now - prevTickMs)
+    rec.lastPhaseTickMs = now
+
+    local stars = rec.stars
+    local rate = (type(opts) == "table" and tonumber(opts.cooldownRate)) or 1.0
+    if not isFinite(rate) or rate <= 0 then
+        rate = 1.0
+    end
+    local boosted = (type(opts) == "table" and opts.cooldownBoosted == true) or (rate > 1.0 + 1e-6)
+
+    if rec.lastKnownX == nil and isFinite(playerX) and isFinite(playerY) then
+        rec.lastKnownX = playerX
+        rec.lastKnownY = playerY
+        if rec.lastKnownZ == nil then
+            rec.lastKnownZ = 0
+        end
+    end
+
     if hasAnyLOS == true then
         local sightAt = tonumber(lastSightMs) or now
-        if sightAt > now then sightAt = now end
-        if sightAt > (rec.lastSeenMs or 0) then rec.lastSeenMs = sightAt end
-        return false, rec.stars, {
-            stars = rec.stars, phase = "chase", remainingDist = 0,
-            remainingSec = 0,
-        }
-    end
-    local tier = Data.ESCALATION[rec.stars]
-    local decayMs = (tier and tier.decayMs) or 150000
-    local elapsed = math.max(0, now - (rec.lastSeenMs or 0))
-    local remainingSec = math.ceil(math.max(0, decayMs - elapsed) / 1000)
-    local phase = elapsed <= Data.LOS_EXPIRE_MS and "search" or "evading"
-    if elapsed >= decayMs then
-        local newStars = rec.stars - 1
-        if newStars <= 0 then
-            state.players[playerId] = nil
-            return true, 0, { stars = 0, phase = "escaped", remainingDist = 0, remainingSec = 0 }
+        if sightAt > now then
+            sightAt = now
         end
-        rec.stars = newStars
-        rec.lastSeenMs = now
-        return true, newStars, {
-            stars = newStars, phase = "evading", remainingDist = 0,
-            remainingSec = math.ceil(((Data.ESCALATION[newStars] or {}).decayMs or 150000) / 1000),
-        }
+        rec.phase = "ACTIVE_PURSUIT"
+        if rec.lastSeenMs == nil or sightAt > rec.lastSeenMs then
+            rec.lastSeenMs = sightAt
+        end
+        if isFinite(playerX) and isFinite(playerY) then
+            rec.lastKnownX = playerX
+            rec.lastKnownY = playerY
+        end
+        rec.searchStartedAt = nil
+        rec.searchCenterX = nil
+        rec.searchCenterY = nil
+        rec.searchRadius = nil
+        rec.cooldownStartedAt = nil
+        rec.cooldownElapsedMs = 0
+        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
     end
-    return false, rec.stars, {
-        stars = rec.stars, phase = phase, remainingDist = 0,
-        remainingSec = remainingSec,
-    }
+
+    local phase = rec.phase or "ACTIVE_PURSUIT"
+
+    if phase == "ACTIVE_PURSUIT" then
+        if rec.arrivalGraceUntilMs ~= nil and now < rec.arrivalGraceUntilMs then
+            return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+        end
+        local activeToSearchMs = Data.ACTIVE_TO_SEARCH_MS or 3000
+        local unseenMs = math.max(0, now - (rec.lastSeenMs or 0))
+        if unseenMs > activeToSearchMs then
+            local searchRadius = (Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[stars]) or 260
+            local centerX = isFinite(rec.lastKnownX) and rec.lastKnownX or (isFinite(playerX) and playerX or 0)
+            local centerY = isFinite(rec.lastKnownY) and rec.lastKnownY or (isFinite(playerY) and playerY or 0)
+            rec.phase = "SEARCH"
+            rec.searchStartedAt = now
+            rec.searchRadius = searchRadius
+            rec.searchCenterX = centerX
+            rec.searchCenterY = centerY
+            rec.cooldownStartedAt = nil
+            rec.cooldownElapsedMs = 0
+            local timeoutMs = (Data.SEARCH_TIMEOUT_MS and Data.SEARCH_TIMEOUT_MS[stars]) or 45000
+            local remSec = math.ceil(timeoutMs / 1000)
+            return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false)
+        end
+        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+    elseif phase == "SEARCH" then
+        local searchRadius = rec.searchRadius or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[stars]) or 260)
+        local centerX = isFinite(rec.searchCenterX) and rec.searchCenterX or rec.lastKnownX
+        local centerY = isFinite(rec.searchCenterY) and rec.searchCenterY or rec.lastKnownY
+        local timeoutMs = (Data.SEARCH_TIMEOUT_MS and Data.SEARCH_TIMEOUT_MS[stars]) or 45000
+        local searchElapsed = math.max(0, now - (rec.searchStartedAt or now))
+
+        local exitedZone = isFinite(playerX) and isFinite(playerY)
+            and isFinite(centerX) and isFinite(centerY)
+            and (Data.dist2D(playerX, playerY, centerX, centerY) > searchRadius)
+        local timedOut = (searchElapsed >= timeoutMs)
+
+        if exitedZone or timedOut then
+            rec.phase = "COOLDOWN"
+            rec.cooldownStartedAt = now
+            rec.cooldownElapsedMs = 0
+            local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
+            local remSec = math.ceil(cooldownMs / (1000 * rate))
+            return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted)
+        end
+
+        local remSec = math.ceil(math.max(0, timeoutMs - searchElapsed) / 1000)
+        return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false)
+    elseif phase == "COOLDOWN" then
+        rec.cooldownElapsedMs = (rec.cooldownElapsedMs or 0) + (dtMs * rate)
+        local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
+        if rec.cooldownElapsedMs >= cooldownMs then
+            state.players[playerId] = nil
+            return true, 0, buildStatus(0, "ESCAPED", 0, nil, nil, nil, false)
+        end
+        local remSec = math.ceil(math.max(0, cooldownMs - rec.cooldownElapsedMs) / (1000 * rate))
+        return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted)
+    end
+
+    rec.phase = "ACTIVE_PURSUIT"
+    return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+end
+
+-- Legacy compatibility wrapper delegating to the 3-phase GTA IV pursuit FSM
+function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs, lastSightMs)
+    return M.updatePursuitPhase(state, playerId, hasAnyLOS, nil, nil, nowMs, lastSightMs, nil)
+end
+
+function M.computeExtrapolatedLkp(lkpX, lkpY, lkvX, lkvY)
+    local Data = getData()
+    local x = isFinite(lkpX) and lkpX or 0.0
+    local y = isFinite(lkpY) and lkpY or 0.0
+    local vx = isFinite(lkvX) and lkvX or 0.0
+    local vy = isFinite(lkvY) and lkvY or 0.0
+    local sec = Data.LKP_EXTRAPOLATION_SEC or 2.5
+    local maxDist = Data.LKP_EXTRAPOLATION_MAX_DIST or 45.0
+
+    local dx = vx * sec
+    local dy = vy * sec
+    local dist = math.sqrt((dx * dx) + (dy * dy))
+    if dist > maxDist and dist > 1e-6 then
+        local scale = maxDist / dist
+        dx = dx * scale
+        dy = dy * scale
+    end
+    return x + dx, y + dy
+end
+
+function M.pickDistributedSearchNode(candidates, nodeLastSearchedAt, assignedTargets, _nowMs)
+    local Data = getData()
+    if type(candidates) ~= "table" or #candidates == 0 then
+        return nil
+    end
+    local minSpacing = Data.SEARCH_NODE_MIN_UNIT_SPACING or 40.0
+    local history = type(nodeLastSearchedAt) == "table" and nodeLastSearchedAt or {}
+    local assigned = type(assignedTargets) == "table" and assignedTargets or {}
+
+    local function minDistToAssigned(nx, ny)
+        local best = math.huge
+        for i = 1, #assigned do
+            local t = assigned[i]
+            if type(t) == "table" and isFinite(t.x) and isFinite(t.y) then
+                local d = Data.dist2D(nx, ny, t.x, t.y)
+                if d < best then
+                    best = d
+                end
+            end
+        end
+        return best
+    end
+
+    local bestSpaced = nil
+    local bestSpacedVisit = math.huge
+    local bestSpacedDist = -1.0
+
+    local bestFallback = nil
+    local bestFallbackDist = -1.0
+    local bestFallbackVisit = math.huge
+
+    for i = 1, #candidates do
+        local node = candidates[i]
+        if type(node) == "table" and isFinite(node.x) and isFinite(node.y) then
+            local lastVisit = history[node.id]
+            local visitScore = isFinite(lastVisit) and lastVisit or -math.huge
+            local minDist = minDistToAssigned(node.x, node.y)
+
+            if minDist > minSpacing then
+                local better = false
+                if bestSpaced == nil then
+                    better = true
+                elseif visitScore < bestSpacedVisit then
+                    better = true
+                elseif visitScore == bestSpacedVisit and minDist > (bestSpacedDist + 1e-4) then
+                    better = true
+                end
+                if better then
+                    bestSpaced = node
+                    bestSpacedVisit = visitScore
+                    bestSpacedDist = minDist
+                end
+            else
+                local betterFb = false
+                if bestFallback == nil then
+                    betterFb = true
+                elseif minDist > (bestFallbackDist + 1e-4) then
+                    betterFb = true
+                elseif math.abs(minDist - bestFallbackDist) <= 1e-4 and visitScore < bestFallbackVisit then
+                    betterFb = true
+                end
+                if betterFb then
+                    bestFallback = node
+                    bestFallbackDist = minDist
+                    bestFallbackVisit = visitScore
+                end
+            end
+        end
+    end
+
+    return bestSpaced or bestFallback
 end
 
 function M.getEscalationProfile(stars, region, enableArmyRhino)
@@ -405,28 +711,67 @@ function M.shouldDespawnUnit(ux, uy, allPlayersPosList, despawnRadius)
     return true
 end
 
-function M.pickSpawnNode(candidates, occupiedPositions, playerPosList, minPlayerDist, minSep, cursor)
+function M.pickSpawnNode(
+    candidates,
+    occupiedPositions,
+    playerPosList,
+    minPlayerDist,
+    minSep,
+    cursor,
+    frontalConeDist,
+    maxPlayerDist,
+    maxDistPlayers
+)
     local Data = getData()
     if type(candidates) ~= "table" or #candidates == 0 then
         return nil
     end
     local minPD = tonumber(minPlayerDist) or Data.SPAWN_MIN_RADIUS
+    local maxPD = (isFinite(maxPlayerDist) and maxPlayerDist > 0) and maxPlayerDist or nil
+    local maxCheckList = (type(maxDistPlayers) == "table" and #maxDistPlayers > 0) and maxDistPlayers or playerPosList
     local sep = tonumber(minSep) or Data.MIN_SPAWN_SEPARATION
+    local coneDist = (isFinite(frontalConeDist) and frontalConeDist > 0) and frontalConeDist or nil
+    local coneCos = math.cos(math.rad(Data.VISION_CONE_HALF_ANGLE_DEG or 60.0))
     local count = #candidates
     local startIdx = ((math.floor(tonumber(cursor) or 1) - 1) % count) + 1
+    local fallbackNode = nil
 
     for offset = 0, count - 1 do
         local idx = ((startIdx + offset - 1) % count) + 1
         local node = candidates[idx]
         if type(node) == "table" and type(node.x) == "number" and type(node.y) == "number" then
             local valid = true
+            local inFrontalCone = false
             if type(playerPosList) == "table" then
                 for pIdx = 1, #playerPosList do
                     local p = playerPosList[pIdx]
-                    if Data.dist2D(node.x, node.y, p.x, p.y) < minPD then
+                    local d = Data.dist2D(node.x, node.y, p.x, p.y)
+                    if d < minPD then
                         valid = false
                         break
                     end
+                    if coneDist and not inFrontalCone and d < coneDist and d > 1e-3 and isFinite(p.rotZ) then
+                        local rad = math.rad(p.rotZ)
+                        local fwdX = -math.sin(rad)
+                        local fwdY = math.cos(rad)
+                        local dot = (((node.x - p.x) * fwdX) + ((node.y - p.y) * fwdY)) / d
+                        if dot > coneCos then
+                            inFrontalCone = true
+                        end
+                    end
+                end
+            end
+            if valid and maxPD and type(maxCheckList) == "table" and #maxCheckList > 0 then
+                local withinMax = false
+                for mIdx = 1, #maxCheckList do
+                    local mp = maxCheckList[mIdx]
+                    if Data.dist2D(node.x, node.y, mp.x, mp.y) <= maxPD then
+                        withinMax = true
+                        break
+                    end
+                end
+                if not withinMax then
+                    valid = false
                 end
             end
             if valid and type(occupiedPositions) == "table" then
@@ -439,35 +784,64 @@ function M.pickSpawnNode(candidates, occupiedPositions, playerPosList, minPlayer
                 end
             end
             if valid then
-                return node
+                if not inFrontalCone then
+                    return node
+                elseif fallbackNode == nil then
+                    fallbackNode = node
+                end
             end
         end
     end
-    return nil
+    return fallbackNode
 end
 
-function M.getPoliceSpawnPolicy(isEvading, profileMaxVehicles)
+function M.getPoliceSpawnPolicy(phase, maxVehicles, searchRadius)
     local Data = getData()
-    local profileCap = tonumber(profileMaxVehicles) or 0
+    local profileCap = tonumber(maxVehicles) or 0
     if not isFinite(profileCap) then
         profileCap = 0
     end
     profileCap = math.max(0, math.floor(profileCap))
 
-    if isEvading == true then
+    if phase == "COOLDOWN" then
         return {
-            minRadius = Data.EVASION_SPAWN_MIN_RADIUS,
-            maxRadius = Data.EVASION_SPAWN_MAX_RADIUS,
-            minPlayerDistance = Data.EVASION_SPAWN_MIN_RADIUS,
-            maxVehicles = math.max(1, math.floor(profileCap / 2)),
+            allowSpawn = false,
+            minRadius = 0,
+            maxRadius = 0,
+            minPlayerDistance = Data.SEARCH_SPAWN_MIN_PLAYER_DIST or 110,
+            anchor = "none",
+            maxVehicles = 0,
+            despawnRadius = Data.COOLDOWN_DESPAWN_RADIUS or 340,
+        }
+    end
+
+    if phase == "SEARCH" then
+        local r = (isFinite(searchRadius) and searchRadius > 0)
+            and searchRadius
+            or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[1]) or 140)
+        local cap = (profileCap > 0) and math.max(2, math.ceil(profileCap * 0.6)) or 0
+        local despawnR = Data.COOLDOWN_DESPAWN_RADIUS or 340
+        local minPlayerDist = Data.SEARCH_SPAWN_MIN_PLAYER_DIST or 110
+        return {
+            allowSpawn = true,
+            minRadius = r * 0.75,
+            maxRadius = r * 1.15,
+            minPlayerDistance = minPlayerDist,
+            maxPlayerDistance = math.max(minPlayerDist, despawnR - 40),
+            anchor = "lkp",
+            maxVehicles = cap,
+            despawnRadius = despawnR,
         }
     end
 
     return {
+        allowSpawn = true,
         minRadius = Data.SPAWN_MIN_RADIUS,
         maxRadius = Data.SPAWN_MAX_RADIUS,
         minPlayerDistance = Data.SPAWN_MIN_RADIUS,
+        anchor = "cluster",
         maxVehicles = profileCap,
+        despawnRadius = Data.DESPAWN_RADIUS,
     }
 end
 

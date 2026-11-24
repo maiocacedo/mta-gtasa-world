@@ -6,14 +6,67 @@ local M = GtasaPoliceData
 M.MIN_WANTED = 0
 M.MAX_WANTED = 6
 
-M.SPAWN_MIN_RADIUS = 80
-M.SPAWN_MAX_RADIUS = 160
-M.EVASION_SPAWN_MIN_RADIUS = 180
-M.EVASION_SPAWN_MAX_RADIUS = 300
-M.DESPAWN_RADIUS = 190
+M.SPAWN_MIN_RADIUS = 90
+M.SPAWN_MAX_RADIUS = 170
+M.DESPAWN_RADIUS = 300
+M.COOLDOWN_DESPAWN_RADIUS = 340
+M.SEARCH_SPAWN_MIN_PLAYER_DIST = 110
+M.SPAWN_FRONTAL_CONE_DIST = 140.0
 M.CLUSTER_RADIUS = 200
 M.MIN_SPAWN_SEPARATION = 14
 M.POLICE_PRIORITY = 10
+
+-- Wave 2: GTA IV 3-phase pursuit, Search Zone, LKP extrapolation & perception constants
+M.SEARCH_ZONE_RADIUS = {
+    [1] = 140,
+    [2] = 170,
+    [3] = 210,
+    [4] = 260,
+    [5] = 260,
+    [6] = 260,
+}
+M.SEARCH_TIMEOUT_MS = {
+    [1] = 25000,
+    [2] = 30000,
+    [3] = 35000,
+    [4] = 40000,
+    [5] = 45000,
+    [6] = 45000,
+}
+M.COOLDOWN_MS = {
+    [1] = 20000,
+    [2] = 30000,
+    [3] = 40000,
+    [4] = 50000,
+    [5] = 60000,
+    [6] = 70000,
+}
+M.ACTIVE_TO_SEARCH_MS = 3000
+M.ARRIVAL_GRACE_MS = 10000
+M.LKP_EXTRAPOLATION_SEC = 2.5
+M.LKP_EXTRAPOLATION_MAX_DIST = 45.0
+M.SEARCH_NODE_REACH_DIST = 18.0
+M.SEARCH_NODE_MIN_UNIT_SPACING = 40.0
+M.MTA_VEL_TO_MPS = 50.0
+M.RADAR_BLIP_RANGE = 250.0
+
+M.VISION_CONE_HALF_ANGLE_DEG = 60.0
+M.VISION_RANGE_NORMAL = 75.0
+M.VISION_RANGE_STEALTH = 40.0
+M.AUDIO_RANGE_QUIET = 16.0
+M.AUDIO_RANGE_LOUD = 35.0
+M.AWARENESS_GRACE_DIST = 25.0
+M.AWARENESS_GRACE_MS = 500
+
+M.EXPLOSION_REPORT_MAX_DIST = 120.0
+M.PUBLIC_EXPLOSION_THROTTLE_MS = 1000
+M.EXPLOSION_VEHICLE_RECENT_SHOT_MS = 3000
+M.VEHICLE_EXPLOSION_TYPES = {
+    [4] = true,
+    [5] = true,
+    [6] = true,
+    [7] = true,
+}
 
 -- Dismount & Reboard constants
 M.DISMOUNT_DIST = 22.0
@@ -54,7 +107,7 @@ M.POLICE_REVERSE_DURATION_MS = 1350
 -- Timing & distances
 M.LOS_REPORT_THROTTLE_MS = 500
 M.LOS_EXPIRE_MS = 2000
-M.POLICE_DETECTION_RADIUS = 70.0
+M.POLICE_DETECTION_RADIUS = 75.0
 M.PUBLIC_SHOT_WITNESS_RADIUS = 65.0
 M.PUBLIC_SHOT_THROTTLE_MS = 1000
 M.INTERCEPT_REFRESH_MS = 2000
@@ -204,31 +257,31 @@ M.REGIONAL_POLICE = {
 
 M.ESCALATION = {
     [1] = {
-        maxVehicles = 3,
+        maxVehicles = 2,
         pedsPerVeh = 2,
         force = "regional",
         intercept = false,
         weapons = { 3, 22 },
-        decayMs = 45000,
+        decayMs = 20000,
     },
     [2] = {
-        maxVehicles = 5,
+        maxVehicles = 3,
         pedsPerVeh = 2,
         force = "regional",
         intercept = false,
         weapons = { 22, 25 },
-        decayMs = 75000,
+        decayMs = 30000,
     },
     [3] = {
-        maxVehicles = 5,
+        maxVehicles = 4,
         pedsPerVeh = 2,
         force = "regional",
         intercept = true,
         weapons = { 25, 29 },
-        decayMs = 150000,
+        decayMs = 40000,
     },
     [4] = {
-        maxVehicles = 6,
+        maxVehicles = 5,
         pedsPerVeh = 2,
         force = "swat",
         intercept = true,
@@ -236,7 +289,7 @@ M.ESCALATION = {
         includeRegional = true,
         pedSkin = 285,
         weapons = { 29, 31 },
-        decayMs = 150000,
+        decayMs = 50000,
     },
     [5] = {
         maxVehicles = 6,
@@ -246,7 +299,7 @@ M.ESCALATION = {
         vehicleModels = { 490 },
         pedSkin = 286,
         weapons = { 31, 29 },
-        decayMs = 150000,
+        decayMs = 60000,
     },
     [6] = {
         maxVehicles = 7,
@@ -257,7 +310,7 @@ M.ESCALATION = {
         rhinoModel = 432,
         pedSkin = 287,
         weapons = { 29, 31 },
-        decayMs = 150000,
+        decayMs = 70000,
     },
 }
 

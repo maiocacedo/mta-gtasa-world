@@ -3,7 +3,7 @@
 -- luacheck: globals createBlip destroyElement fileExists guiGetScreenSize getCursorPosition isCursorShowing
 -- luacheck: globals dxDrawRectangle dxDrawImage dxDrawText dxDrawLine tocolor
 -- luacheck: globals bindKey addCommandHandler addEventHandler removeEventHandler outputChatBox
--- luacheck: globals getKeyState getAnalogControlState getTickCount
+-- luacheck: globals getKeyState getAnalogControlState getTickCount getResourceFromName getResourceState
 
 GtasaFreeroamClient = GtasaFreeroamClient or {}
 
@@ -18,6 +18,10 @@ local poisFromWorld = false
 local categoryFilter = {}
 local waypointState = nil
 local mapRenderRegistered = false
+local POLICE_OVERLAY_CACHE_TTL_MS = 250
+local cachedPoliceOverlay = nil
+local cachedPoliceOverlayAtMs = -10000
+local cachedPoliceOverlayValid = false
 
 local MAP_BASE_LOCKED_CONTROLS = {
     "fire",
@@ -140,6 +144,195 @@ local function mapPxToWorld(px, py, mx, my, size)
     wx = math.max(-3000.0, math.min(3000.0, wx))
     wy = math.max(-3000.0, math.min(3000.0, wy))
     return wx, wy
+end
+
+local function clearPoliceOverlayCache()
+    cachedPoliceOverlay = nil
+    cachedPoliceOverlayAtMs = -10000
+    cachedPoliceOverlayValid = false
+end
+
+local function fetchPoliceMapOverlayRaw()
+    return exports.gtasa_police:getPoliceMapOverlay()
+end
+
+local function getPoliceMapOverlaySafe(nowMs)
+    local now = tonumber(nowMs) or ((type(getTickCount) == "function" and getTickCount()) or 0)
+    if cachedPoliceOverlayValid and (now - cachedPoliceOverlayAtMs) < POLICE_OVERLAY_CACHE_TTL_MS then
+        return cachedPoliceOverlay
+    end
+    local result = nil
+    local canQuery = true
+    if type(getResourceFromName) == "function" then
+        local res = getResourceFromName("gtasa_police")
+        if not res then
+            canQuery = false
+        elseif type(getResourceState) == "function" and getResourceState(res) ~= "running" then
+            canQuery = false
+        end
+    end
+    if canQuery and exports and exports.gtasa_police then
+        local ok, overlay = pcall(fetchPoliceMapOverlayRaw)
+        if ok and type(overlay) == "table" and (tonumber(overlay.stars) or 0) >= 1 then
+            result = overlay
+        end
+    end
+    cachedPoliceOverlay = result
+    cachedPoliceOverlayAtMs = now
+    cachedPoliceOverlayValid = true
+    return result
+end
+
+local function clipEdge(p, q, t0, t1)
+    if math.abs(p) < 1e-9 then
+        if q < 0.0 then
+            return false, t0, t1
+        end
+        return true, t0, t1
+    end
+    local r = q / p
+    if p < 0.0 then
+        if r > t1 then
+            return false, t0, t1
+        end
+        if r > t0 then
+            t0 = r
+        end
+    else
+        if r < t0 then
+            return false, t0, t1
+        end
+        if r < t1 then
+            t1 = r
+        end
+    end
+    return true, t0, t1
+end
+
+local function drawClippedMapLine(x1, y1, x2, y2, minX, minY, maxX, maxY, col, width)
+    if type(dxDrawLine) ~= "function" then
+        return
+    end
+    local dx = x2 - x1
+    local dy = y2 - y1
+    local ok, t0, t1 = clipEdge(-dx, x1 - minX, 0.0, 1.0)
+    if not ok then
+        return
+    end
+    ok, t0, t1 = clipEdge(dx, maxX - x1, t0, t1)
+    if not ok then
+        return
+    end
+    ok, t0, t1 = clipEdge(-dy, y1 - minY, t0, t1)
+    if not ok then
+        return
+    end
+    ok, t0, t1 = clipEdge(dy, maxY - y1, t0, t1)
+    if not ok then
+        return
+    end
+    dxDrawLine(x1 + (dx * t0), y1 + (dy * t0), x1 + (dx * t1), y1 + (dy * t1), col, width)
+end
+
+local function drawPoliceMapOverlay(overlay, mx, my, size)
+    local nowMs = (type(getTickCount) == "function" and getTickCount()) or 0
+    local maxX = mx + size
+    local maxY = my + size
+    local flashRed = (math.floor(nowMs / 350) % 2) == 0
+
+    -- 1. Search Zone circle (when in SEARCH phase)
+    local phase = overlay.phase
+    if (phase == "SEARCH" or phase == "search")
+        and type(overlay.searchCenterX) == "number"
+        and type(overlay.searchCenterY) == "number"
+        and type(overlay.searchRadius) == "number"
+        and overlay.searchRadius > 0
+    then
+        local scx, scy = worldToMapPx(overlay.searchCenterX, overlay.searchCenterY, mx, my, size)
+        local rPx = math.max(6.0, overlay.searchRadius * (size / 6000.0))
+        local pulse = 0.5 + (0.5 * math.sin(nowMs * 0.0055))
+        local cr = math.floor(60 + (175 * pulse) + 0.5)
+        local cg = math.floor(140 - (85 * pulse) + 0.5)
+        local cb = math.floor(255 - (200 * pulse) + 0.5)
+        local fillCol = tocolor(cr, cg, cb, math.floor(45 + (25 * pulse) + 0.5))
+        local borderCol = tocolor(cr, cg, cb, 225)
+
+        local scanlines = 12
+        local stepY = (2.0 * rPx) / scanlines
+        for i = 0, scanlines - 1 do
+            local ly = (scy - rPx) + ((i + 0.5) * stepY)
+            local dy = ly - scy
+            local rem = (rPx * rPx) - (dy * dy)
+            if rem > 0.0 then
+                local hw = math.sqrt(rem)
+                drawClippedMapLine(scx - hw, ly, scx + hw, ly, mx, my, maxX, maxY, fillCol, math.max(1.0, stepY + 0.5))
+            end
+        end
+
+        local segs = 28
+        local stepAng = (2.0 * math.pi) / segs
+        local px0 = scx + rPx
+        local py0 = scy
+        for i = 1, segs do
+            local ang = i * stepAng
+            local nx = scx + (math.cos(ang) * rPx)
+            local ny = scy + (math.sin(ang) * rPx)
+            drawClippedMapLine(px0, py0, nx, ny, mx, my, maxX, maxY, borderCol, 2.0)
+            px0, py0 = nx, ny
+        end
+    end
+
+    local units = overlay.units
+    if type(units) ~= "table" or #units == 0 then
+        return
+    end
+
+    -- 2. Vision cones (when conesEnabled == true)
+    if overlay.conesEnabled == true then
+        local edgeCol = tocolor(255, 215, 75, 170)
+        local rayCol = tocolor(255, 195, 65, 80)
+        local halfDeg = 60.0
+        local arcSteps = 5
+        for i = 1, #units do
+            local u = units[i]
+            if type(u) == "table" and type(u.x) == "number" and type(u.y) == "number" then
+                local ux, uy = worldToMapPx(u.x, u.y, mx, my, size)
+                local rotZ = tonumber(u.rotZ) or 0.0
+                local range = tonumber(u.range) or 75.0
+                local prevX, prevY = nil, nil
+                for s = 0, arcSteps do
+                    local deg = rotZ - halfDeg + ((s / arcSteps) * 2.0 * halfDeg)
+                    local rad = math.rad(deg)
+                    local tipWx = u.x + (-math.sin(rad) * range)
+                    local tipWy = u.y + (math.cos(rad) * range)
+                    local tx, ty = worldToMapPx(tipWx, tipWy, mx, my, size)
+                    if s == 0 or s == arcSteps then
+                        drawClippedMapLine(ux, uy, tx, ty, mx, my, maxX, maxY, edgeCol, 1.5)
+                    else
+                        drawClippedMapLine(ux, uy, tx, ty, mx, my, maxX, maxY, rayCol, 1.0)
+                    end
+                    if prevX ~= nil then
+                        drawClippedMapLine(prevX, prevY, tx, ty, mx, my, maxX, maxY, edgeCol, 1.5)
+                    end
+                    prevX, prevY = tx, ty
+                end
+            end
+        end
+    end
+
+    -- 3. Flashing police vehicle icons
+    local iconCol = flashRed and tocolor(235, 55, 55, 255) or tocolor(60, 140, 255, 255)
+    local borderCol = flashRed and tocolor(60, 140, 255, 235) or tocolor(235, 55, 55, 235)
+    for i = 1, #units do
+        local u = units[i]
+        if type(u) == "table" and type(u.x) == "number" and type(u.y) == "number" then
+            local ux, uy = worldToMapPx(u.x, u.y, mx, my, size)
+            if ux >= mx and ux <= maxX and uy >= my and uy <= maxY then
+                dxDrawRectangle(ux - 5, uy - 5, 10, 10, borderCol)
+                dxDrawRectangle(ux - 4, uy - 4, 8, 8, iconCol)
+            end
+        end
+    end
 end
 
 local function readMapControllerAxis()
@@ -290,6 +483,7 @@ function GtasaFreeroamClient.toggleMap(forceState)
         end
         applyMapControlLocks(true)
     else
+        clearPoliceOverlayCache()
         applyMapControlLocks(false)
         if type(GtasaFreeroamClient.setCameraOwner) == "function" then
             GtasaFreeroamClient.setCameraOwner("map", false)
@@ -517,6 +711,12 @@ renderMapAndGps = function()
             0.88,
             "default-bold"
         )
+    end
+
+    -- Mirror active police Search Zone, flashing units, and vision cones from gtasa_police
+    local policeOverlay = getPoliceMapOverlaySafe()
+    if policeOverlay then
+        drawPoliceMapOverlay(policeOverlay, mx, my, size)
     end
 
     -- Draw online players with vertical label stacking when close
@@ -767,6 +967,7 @@ addEventHandler("onClientResourceStop", resourceRoot, function()
             GtasaFreeroamClient.setCameraOwner("map", false)
         end
     end
+    clearPoliceOverlayCache()
     GtasaFreeroamClient.clearWaypoint(true)
     if type(GtasaFreeroamClient.syncOverlayElementData) == "function" then
         GtasaFreeroamClient.syncOverlayElementData()

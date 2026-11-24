@@ -773,6 +773,7 @@ M.ALLOWED_CONFIG_KEYS = {
     robbery_cooldown_sec = true,
     armed_ped_chance = true,
     ragdoll_knockback = true,
+    police_radar_cones = true,
 }
 
 
