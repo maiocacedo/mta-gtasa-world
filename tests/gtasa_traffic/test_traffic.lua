@@ -1548,7 +1548,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
             target = target,
             waypoints = {},
         })
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true(controls[ped] ~= nil and controls[ped].fire == true, "should punch target within melee range")
 
         -- Switch to flee away from threat at (0, 10) -> should head South (180 deg) and sprint
@@ -1559,7 +1559,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
             threatY = 10,
             waypoints = {},
         })
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true(controls[ped].forwards == true)
         assert_true(controls[ped].sprint == true)
         assert_false(controls[ped].fire)
@@ -1627,7 +1627,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         losHit = true
         mockHitElem = nil
         mockNormalZ = 0.80
-        mock.advanceTime(100)
+        mock.advanceTime(150)
 
         assert_true(#losCalls >= 3)
         local centerCall = losCalls[1]
@@ -1648,7 +1648,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         setElementVelocity(otherVeh, 0, 0.05, 0)
         mockHitElem = otherVeh
         mockNormalZ = 0.95
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_eq(analogControls[ped].accelerate, 0, "vehicle hit with normalZ=0.95 must NOT be ignored")
         assert_true((analogControls[ped].brake_reverse or 0) > 0)
         assert_false(controls[ped].handbrake)
@@ -1657,7 +1657,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         mockHitElem = nil
         mockNormalZ = 0.0
         setElementVelocity(veh, 0, 0.01, 0) -- 1.8 km/h (<= 3)
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_eq(analogControls[ped].accelerate, 0)
         assert_eq(analogControls[ped].brake_reverse, 0, "must NEVER engage brake_reverse when speedKmh <= 3")
         assert_true(controls[ped].handbrake, "must hold handbrake when stopped for obstacle")
@@ -1684,8 +1684,8 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         })
 
         -- Advance 12 seconds at red light -> must hold handbrake, NEVER reverse, NEVER fire reportStuck!
-        for _ = 1, 120 do
-            mock.advanceTime(100)
+        for _ = 1, 80 do
+            mock.advanceTime(150)
         end
         assert_eq(analogControls[ped].accelerate, 0)
         assert_eq(analogControls[ped].brake_reverse, 0)
@@ -1700,7 +1700,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
 
         -- Light turns green (state 0) -> vehicle accelerates immediately
         setTrafficLightState(0)
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true((analogControls[ped].accelerate or 0) > 0, "must accelerate when N-S light turns green")
 
         -- 2) Abandoned vehicle (no driver in seat 0) in center ray only -> classified as "object", contours on 1 lane
@@ -1715,7 +1715,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
             return false
         end
         setElementVelocity(veh, 0, 0.1, 0) -- 18 km/h
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true(
             (analogControls[ped].vehicle_left or 0) > 0.5 or (analogControls[ped].vehicle_right or 0) > 0.5,
             "abandoned vehicle without driver must be contoured as object even on 1-lane road"
@@ -1727,8 +1727,8 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         end
         setElementVelocity(veh, 0, 0, 0)
         mock.clearServerEvents()
-        for _ = 1, 105 do
-            mock.advanceTime(100)
+        for _ = 1, 70 do
+            mock.advanceTime(150)
         end
         local reportCount = 0
         for _, ev in ipairs(mock.getServerEvents()) do
@@ -1788,53 +1788,53 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         })
 
         -- Tick 1 (t=100): immediate first punch + single initial rotation
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true(controls[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
-        -- Ticks at t=200..700 (all < 800): fire false, no setElementRotation snap
-        for _ = 1, 6 do
-            mock.advanceTime(100)
+        -- Ticks before the 700ms cooldown expires: fire false, no rotation snap.
+        for _ = 1, 4 do
+            mock.advanceTime(150)
             assert_false(controls[ped].fire)
             assert_eq(setElemRotCalls, 1)
         end
 
-        -- Tick at t=800 (>= 100+700): second punch fires without rotation snap
-        mock.advanceTime(100)
+        -- The next tick after the 700ms cooldown: second punch fires without rotation snap
+        mock.advanceTime(150)
         assert_true(controls[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
-        -- Hit at t=800 triggers 750ms stagger (until t=1550)
+        -- Hit triggers a 750ms stagger.
         setElementPosition(target, 0, 6.0, 10)
         triggerEvent("onClientPedDamage", ped, target, 0, 3, 15)
 
-        -- Ticks at t=900..1500 (all < 1550): staggered -> fire/forwards/sprint false, no rotation snap
-        for _ = 1, 7 do
-            mock.advanceTime(100)
+        -- Keep the next four ticks inside the stagger window.
+        for _ = 1, 4 do
+            mock.advanceTime(150)
             assert_false(controls[ped].fire)
             assert_false(controls[ped].forwards)
             assert_false(controls[ped].sprint)
             assert_eq(setElemRotCalls, 1)
         end
 
-        -- At t=1600 (>= 1550 and >= 800+700): resumes punching
+        -- Move the target back into range before the stagger expires.
         setElementPosition(target, 0, 1.0, 10)
-        mock.advanceTime(100)
+        mock.advanceTime(150)
         assert_true(controls[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
-        -- Fallback health drop without onClientPedDamage triggers 750ms stagger (at t=1700 -> until t=2450)
+        -- Fallback health drop without onClientPedDamage triggers another 750ms stagger.
         setElementPosition(target, 0, 6.0, 10)
         setElementHealth(ped, 45)
-        for _ = 1, 8 do
-            mock.advanceTime(100) -- t=1700..2400 (< 2450)
+        for _ = 1, 4 do
+            mock.advanceTime(150) -- remains within the 750ms stagger window
             assert_false(controls[ped].fire)
             assert_false(controls[ped].forwards)
         end
 
-        -- At t=2500 (>= 2450): resumes combat
+        -- At the next sync tick after the stagger: resumes combat.
         setElementPosition(target, 0, 1.0, 10)
-        mock.advanceTime(100)
+        mock.advanceTime(300)
         assert_true(controls[ped].fire)
     end)
 end)

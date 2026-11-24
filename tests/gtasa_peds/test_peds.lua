@@ -1346,7 +1346,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
             waypoints = { { x = 20, y = 20, z = 0 } },
         })
 
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[pedSynced] and controlHistory[pedSynced].forwards == true)
         assert_true(controlHistory[pedSynced].walk == true)
         assert_nil(controlHistory[pedUnsynced], "unsynced ped must not be controlled")
@@ -1358,7 +1358,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
             threatX = 10,
             threatY = -10,
         })
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[pedSynced].sprint == true)
         local _, _, rzFlee = getElementRotation(pedSynced)
         assert_near(rzFlee, 0, 1e-4) -- facing North (+Y), away from (10, -10)
@@ -1369,7 +1369,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
             mode = "fight_melee",
             target = target,
         })
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[pedSynced].fire == true)
 
         -- Local gunfire notification is registered and throttled
@@ -1406,7 +1406,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
             },
         })
 
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         local _, _, rz = getElementRotation(ped)
         -- Heading to (0, 40) from (0, 25) is North = 0 deg (NOT 180 deg back to (0, 20) or (0, 0))
         assert_near(rz, 0, 1e-4)
@@ -1462,7 +1462,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         })
 
         -- First sync tick triggers requestWaypoints and clears controls
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_eq(#requests, 1)
         assert_eq(requests[1], ped)
         assert_false(controlHistory[ped].forwards)
@@ -1470,14 +1470,14 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         assert_false(controlHistory[ped].sprint)
         assert_false(controlHistory[ped].fire)
 
-        -- Subsequent ticks within 1000ms cooldown are throttled (at 240ms and 1080ms -> 960ms elapsed)
-        mock.advanceTime(120)
+        -- Subsequent ticks within 1000ms cooldown are throttled.
+        mock.advanceTime(160)
         assert_eq(#requests, 1)
-        mock.advanceTime(840)
+        mock.advanceTime(800)
         assert_eq(#requests, 1)
 
-        -- Once cooldown (>= 1000ms) elapses (at 1200ms -> 1080ms elapsed), requests again
-        mock.advanceTime(120)
+        -- Once cooldown (>= 1000ms) elapses, the next sync tick requests again.
+        mock.advanceTime(160)
         assert_eq(#requests, 2)
         assert_eq(requests[2], ped)
     end)
@@ -1513,13 +1513,13 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         })
 
         -- Tick 1 initializes body rotation once and sets camera rotation East (90 deg)
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_near(getPedCameraRotation(ped), 90, 1e-4)
         assert_eq(setElemRotCalls, 1)
 
         -- Subsequent walk ticks update camera rotation smoothly without re-snapping setElementRotation
-        mock.advanceTime(120)
-        mock.advanceTime(120)
+        mock.advanceTime(160)
+        mock.advanceTime(160)
         assert_near(getPedCameraRotation(ped), 90, 1e-4)
         assert_eq(setElemRotCalls, 1)
     end)
@@ -1613,7 +1613,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         })
 
         -- 1) LOS blocked: advances toward target without aiming or firing
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(#losCalls >= 1)
         assert_eq(losCalls[1].argc, 15, "processLineOfSight must receive 8 booleans + ignoredElement at slot 15")
         assert_eq(type(losCalls[1].arg14), "boolean")
@@ -1625,32 +1625,32 @@ describe("gtasa_peds :: client/c_peds_sync", function()
 
         -- 2) Clear LOS, still within 900ms draw delay (at 240ms): aims with spread, does NOT fire yet
         losBlocked = false
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[ped].aim_weapon)
         assert_false(controlHistory[ped].fire)
         assert_not_nil(ped.aimTarget)
 
         -- 3) Advance past 900ms draw delay -> SMG fires 3 ticks ON, 2 ticks OFF
-        mock.advanceTime(720) -- total 960ms >= 900ms (tick 1 after delay)
+        mock.advanceTime(640) -- total 960ms >= 900ms (tick 1 after delay)
         assert_true(controlHistory[ped].aim_weapon)
         assert_true(controlHistory[ped].fire)
 
-        mock.advanceTime(120) -- tick 2 ON
+        mock.advanceTime(160) -- tick 2 ON
         assert_true(controlHistory[ped].fire)
-        mock.advanceTime(120) -- tick 3 ON
+        mock.advanceTime(160) -- tick 3 ON
         assert_true(controlHistory[ped].fire)
-        mock.advanceTime(120) -- tick 4 OFF
+        mock.advanceTime(160) -- tick 4 OFF
         assert_false(controlHistory[ped].fire)
-        mock.advanceTime(120) -- tick 5 OFF
+        mock.advanceTime(160) -- tick 5 OFF
         assert_false(controlHistory[ped].fire)
-        mock.advanceTime(120) -- tick 6 ON
+        mock.advanceTime(160) -- tick 6 ON
         assert_true(controlHistory[ped].fire)
 
         -- 4) Target inside a vehicle -> LOS ray hitting target's occupied vehicle MUST still allow firing
         local targetVeh = createVehicle(411, 0, 15, 0)
         warpPedIntoVehicle(target, targetVeh, 0)
         hitVeh = targetVeh
-        mock.advanceTime(120) -- tick 7 ON
+        mock.advanceTime(160) -- tick 7 ON
         assert_true(controlHistory[ped].aim_weapon, "armed ped must aim when LOS hits target's vehicle")
         assert_true(controlHistory[ped].fire, "armed ped must fire at driver inside vehicle (runover retaliation)")
         removePedFromVehicle(target)
@@ -1669,9 +1669,9 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         mock.advanceTime(960) -- >= 900ms draw delay -> tick 1 ON
         assert_true(controlHistory[pedPistol].aim_weapon)
         assert_true(controlHistory[pedPistol].fire)
-        mock.advanceTime(120) -- tick 2 OFF
+        mock.advanceTime(160) -- tick 2 OFF
         assert_false(controlHistory[pedPistol].fire)
-        mock.advanceTime(120) -- tick 3 ON
+        mock.advanceTime(160) -- tick 3 ON
         assert_true(controlHistory[pedPistol].fire)
 
         -- Despawn clears aim_weapon and fire
@@ -1705,19 +1705,19 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         })
 
         -- Tick 1 (t=120): immediate first punch + single initial body rotation
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
-        -- Ticks 2..6 (t=240..720): fire released and waits for 700ms cooldown (nextPunchAtMs = 820), no rot snap
-        for _ = 1, 5 do
-            mock.advanceTime(120)
+        -- Ticks 2..5 remain below the 700ms cooldown, no rot snap.
+        for _ = 1, 4 do
+            mock.advanceTime(160)
             assert_false(controlHistory[ped].fire)
             assert_eq(setElemRotCalls, 1)
         end
 
         -- Tick 7 (t=840 >= 820): second punch fires without snapping setElementRotation
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
@@ -1726,8 +1726,8 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         triggerEvent("onClientPedDamage", ped, _G.localPlayer, 0, 3, 12)
 
         -- Ticks at t=960, 1080, 1200, 1320, 1440, 1560 (all < 1590): staggered
-        for _ = 1, 6 do
-            mock.advanceTime(120)
+        for _ = 1, 4 do
+            mock.advanceTime(160)
             assert_false(controlHistory[ped].fire)
             assert_false(controlHistory[ped].forwards)
             assert_false(controlHistory[ped].sprint)
@@ -1736,22 +1736,22 @@ describe("gtasa_peds :: client/c_peds_sync", function()
 
         -- At t=1680 (>= 1590 and >= 840+700): stagger over, target in punch range -> resumes punching
         setElementPosition(target, 0, 1.5, 0)
-        mock.advanceTime(120)
+        mock.advanceTime(160)
         assert_true(controlHistory[ped].fire)
         assert_eq(setElemRotCalls, 1)
 
         -- Fallback health drop without onClientPedDamage also triggers 750ms stagger (at t=1800 -> until t=2550)
         setElementPosition(target, 0, 5.0, 0)
         setElementHealth(ped, 40)
-        for _ = 1, 6 do
-            mock.advanceTime(120) -- t=1800..2400 (< 2550)
+        for _ = 1, 4 do
+            mock.advanceTime(160) -- remains within the 750ms stagger window
             assert_false(controlHistory[ped].fire)
             assert_false(controlHistory[ped].forwards)
         end
 
         -- At t=2640 (>= 2550): resumes combat
         setElementPosition(target, 0, 1.5, 0)
-        mock.advanceTime(240)
+        mock.advanceTime(320)
         assert_true(controlHistory[ped].fire)
     end)
 end)
