@@ -838,6 +838,30 @@ function M.pickSpawnNode(
     return fallbackNode
 end
 
+function M.computeCooldownScoutAnchor(px, py, vx, vy, headingDeg)
+    local Data = getData()
+    local x = isFinite(px) and px or 0.0
+    local y = isFinite(py) and py or 0.0
+    local velX = isFinite(vx) and vx or 0.0
+    local velY = isFinite(vy) and vy or 0.0
+    local anchorDist = Data.COOLDOWN_SCOUT_ANCHOR_DIST or 195.0
+
+    local dirX, dirY
+    local speedKmh = M.computeVehicleSpeedKmh(velX, velY, 0)
+    local velLen = math.sqrt((velX * velX) + (velY * velY))
+    if speedKmh > 10.0 and velLen > 1e-6 then
+        dirX = velX / velLen
+        dirY = velY / velLen
+    else
+        local heading = isFinite(headingDeg) and headingDeg or 0.0
+        local rad = math.rad(heading)
+        dirX = -math.sin(rad)
+        dirY = math.cos(rad)
+    end
+
+    return x + (dirX * anchorDist), y + (dirY * anchorDist), dirX, dirY
+end
+
 function M.getPoliceSpawnPolicy(phase, maxVehicles, searchRadius)
     local Data = getData()
     local profileCap = tonumber(maxVehicles) or 0
@@ -847,30 +871,35 @@ function M.getPoliceSpawnPolicy(phase, maxVehicles, searchRadius)
     profileCap = math.max(0, math.floor(profileCap))
 
     if phase == "COOLDOWN" then
+        local scoutMax = Data.COOLDOWN_SCOUT_MAX_UNITS or 1
+        local cap = (maxVehicles == nil) and scoutMax or ((profileCap > 0) and math.min(profileCap, scoutMax) or 0)
         return {
-            allowSpawn = false,
-            minRadius = 0,
-            maxRadius = 0,
-            minPlayerDistance = Data.SEARCH_SPAWN_MIN_PLAYER_DIST or 110,
-            anchor = "none",
-            maxVehicles = 0,
-            despawnRadius = Data.COOLDOWN_DESPAWN_RADIUS or 340,
+            allowSpawn = (cap > 0),
+            isCooldownScout = true,
+            minRadius = Data.COOLDOWN_SCOUT_MIN_DIST or 160,
+            maxRadius = Data.COOLDOWN_SCOUT_MAX_DIST or 230,
+            minPlayerDistance = Data.COOLDOWN_SCOUT_MIN_PLAYER_DIST or 140,
+            maxPlayerDistance = Data.COOLDOWN_SCOUT_MAX_PLAYER_DIST or 250,
+            anchor = "ahead",
+            maxVehicles = cap,
+            despawnRadius = Data.COOLDOWN_DESPAWN_RADIUS or 420,
         }
     end
 
     if phase == "SEARCH" then
         local r = (isFinite(searchRadius) and searchRadius > 0)
             and searchRadius
-            or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[1]) or 140)
+            or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[1]) or 220)
         local cap = (profileCap > 0) and math.max(2, math.ceil(profileCap * 0.6)) or 0
-        local despawnR = Data.COOLDOWN_DESPAWN_RADIUS or 340
+        local despawnR = Data.COOLDOWN_DESPAWN_RADIUS or 420
         local minPlayerDist = Data.SEARCH_SPAWN_MIN_PLAYER_DIST or 110
+        local maxPlayerDist = Data.SEARCH_SPAWN_MAX_PLAYER_DIST or 250
         return {
             allowSpawn = true,
             minRadius = r * 0.75,
             maxRadius = r * 1.15,
             minPlayerDistance = minPlayerDist,
-            maxPlayerDistance = math.max(minPlayerDist, despawnR - 40),
+            maxPlayerDistance = math.max(minPlayerDist, maxPlayerDist),
             anchor = "lkp",
             maxVehicles = cap,
             despawnRadius = despawnR,

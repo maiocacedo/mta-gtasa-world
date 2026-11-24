@@ -7,7 +7,12 @@ local GRID_CELL_SIZE = 250.0
 local GRID_DIM = 24
 local GRID_TOTAL_CELLS = GRID_DIM * GRID_DIM
 local DEFAULT_MAX_STEPS = 200
-local WRONG_WAY_COST_MULTIPLIER = 3.0
+local WRONG_WAY_COST_MULTIPLIER = 5.0
+local NEAREST_Z_BAND = 6.0
+local NEAREST_Z_WEIGHT = 4.0
+local EDGE_Z_JUMP_THRESHOLD = 6.0
+local EDGE_Z_JUMP_WEIGHT = 3.0
+local MAX_PREFERRED_TURN_DEG = 115.0
 
 local function trim(s)
     return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -425,6 +430,24 @@ function GtasaNavLogic.getNodeById(graph, nodeType, nodeId)
     return cloneNode(graph.nodesById[normType][id])
 end
 
+local function isBetterNearestCandidate(score, dz, nodeId, bestNode, bestScore, bestDz)
+    if not bestNode then
+        return true
+    end
+    if score < bestScore - 1e-6 then
+        return true
+    end
+    if math.abs(score - bestScore) <= 1e-6 then
+        if dz < bestDz - 1e-6 then
+            return true
+        end
+        if math.abs(dz - bestDz) <= 1e-6 and nodeId < bestNode.id then
+            return true
+        end
+    end
+    return false
+end
+
 function GtasaNavLogic.findNearestNode(graph, nodeType, x, y, z, maxRadius)
     if not GtasaNavLogic.isLoaded(graph) then
         return nil
@@ -449,9 +472,35 @@ function GtasaNavLogic.findNearestNode(graph, nodeType, x, y, z, maxRadius)
     local maxGX, maxGY = GtasaNavLogic.coordToCell(qx + radius, qy + radius)
     local typeGrid = graph.grid[normType]
 
-    local bestNode = nil
-    local bestDist2D = radius + 1.0
-    local bestDz = math.huge
+    if qz == nil then
+        local bestNode = nil
+        local bestDist2D = radius + 1.0
+        for gy = minGY, maxGY do
+            local row = typeGrid[gy]
+            for gx = minGX, maxGX do
+                local cellNodes = row[gx]
+                for i = 1, #cellNodes do
+                    local node = cellNodes[i]
+                    local d2 = dist2D(qx, qy, node.x, node.y)
+                    if d2 <= radius then
+                        if d2 < bestDist2D - 1e-6
+                            or (math.abs(d2 - bestDist2D) <= 1e-6 and bestNode and node.id < bestNode.id) then
+                            bestDist2D = d2
+                            bestNode = node
+                        end
+                    end
+                end
+            end
+        end
+        return cloneNode(bestNode)
+    end
+
+    local bestBandNode = nil
+    local bestBandScore = math.huge
+    local bestBandDz = math.huge
+    local bestAnyNode = nil
+    local bestAnyScore = math.huge
+    local bestAnyDz = math.huge
 
     for gy = minGY, maxGY do
         local row = typeGrid[gy]
@@ -461,21 +510,25 @@ function GtasaNavLogic.findNearestNode(graph, nodeType, x, y, z, maxRadius)
                 local node = cellNodes[i]
                 local d2 = dist2D(qx, qy, node.x, node.y)
                 if d2 <= radius then
-                    local dz = qz and math.abs(node.z - qz) or 0.0
-                    if d2 < bestDist2D - 1e-6
-                        or (math.abs(d2 - bestDist2D) <= 1e-6 and dz < bestDz - 1e-6)
-                        or (math.abs(d2 - bestDist2D) <= 1e-6 and math.abs(dz - bestDz) <= 1e-6
-                            and bestNode and node.id < bestNode.id) then
-                        bestDist2D = d2
-                        bestDz = dz
-                        bestNode = node
+                    local dz = math.abs((node.z or 0.0) - qz)
+                    local score = d2 + (dz * NEAREST_Z_WEIGHT)
+                    if dz <= NEAREST_Z_BAND
+                        and isBetterNearestCandidate(score, dz, node.id, bestBandNode, bestBandScore, bestBandDz) then
+                        bestBandNode = node
+                        bestBandScore = score
+                        bestBandDz = dz
+                    end
+                    if isBetterNearestCandidate(score, dz, node.id, bestAnyNode, bestAnyScore, bestAnyDz) then
+                        bestAnyNode = node
+                        bestAnyScore = score
+                        bestAnyDz = dz
                     end
                 end
             end
         end
     end
 
-    return cloneNode(bestNode)
+    return cloneNode(bestBandNode or bestAnyNode)
 end
 
 function GtasaNavLogic.getNodesInRing(graph, nodeType, x, y, _z, minRadius, maxRadius, limit)
@@ -574,7 +627,7 @@ end
 -- Uses official MTA:SA rz heading convention (getElementRotation):
 -- 0 deg = North (0, +1), 90 deg = West (-1, 0), 180 deg = South (0, -1), 270 deg = East (+1, 0).
 -- Formula: heading = (math.deg(math.atan2(-dx, dy)) + 360) % 360
-function GtasaNavLogic.getNextNode(graph, nodeType, currentNodeId, prevNodeId, preferredHeading)
+function GtasaNavLogic.getNextNode(graph, nodeType, currentNodeId, prevNodeId, preferredHeading, opts)
     if not GtasaNavLogic.isLoaded(graph) then
         return nil
     end
@@ -610,24 +663,49 @@ function GtasaNavLogic.getNextNode(graph, nodeType, currentNodeId, prevNodeId, p
     end
 
     local pool = (#nonPrevNeighbors > 0) and nonPrevNeighbors or allNeighbors
+    local excludeEmergency = (opts == true)
+        or (type(opts) == "table" and (opts.excludeEmergency == true or opts.normalOnly == true))
+    if excludeEmergency then
+        local normalPool = {}
+        for i = 1, #pool do
+            if (pool[i].flags or 0) == 0 then
+                normalPool[#normalPool + 1] = pool[i]
+            end
+        end
+        if #normalPool > 0 then
+            pool = normalPool
+        end
+    end
+
     local heading = tonumber(preferredHeading)
 
     if isFiniteNumber(heading) then
         local targetAngle = normalizeAngleDeg(heading)
-        local bestNode = pool[1]
-        local bestDiff = math.huge
+        local bestAlignedNode = nil
+        local bestAlignedDiff = math.huge
+        local bestAnyNode = pool[1]
+        local bestAnyDiff = math.huge
         for i = 1, #pool do
             local cand = pool[i]
             local dx = cand.x - curNode.x
             local dy = cand.y - curNode.y
             local bearing = (math.deg(math.atan2(-dx, dy)) + 360.0) % 360.0
             local diff = angleDiffDeg(bearing, targetAngle)
-            if diff < bestDiff - 1e-6 or (math.abs(diff - bestDiff) <= 1e-6 and cand.id < bestNode.id) then
-                bestDiff = diff
-                bestNode = cand
+            if diff <= MAX_PREFERRED_TURN_DEG then
+                if not bestAlignedNode
+                    or diff < bestAlignedDiff - 1e-6
+                    or (math.abs(diff - bestAlignedDiff) <= 1e-6 and cand.id < bestAlignedNode.id) then
+                    bestAlignedDiff = diff
+                    bestAlignedNode = cand
+                end
+            end
+            if diff < bestAnyDiff - 1e-6
+                or (math.abs(diff - bestAnyDiff) <= 1e-6 and cand.id < bestAnyNode.id) then
+                bestAnyDiff = diff
+                bestAnyNode = cand
             end
         end
-        return attachEdgeMeta(cloneNode(bestNode), curNode)
+        return attachEdgeMeta(cloneNode(bestAlignedNode or bestAnyNode), curNode)
     end
 
     return attachEdgeMeta(cloneNode(pool[1]), curNode)
@@ -803,7 +881,9 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
             if not closed[nbrId] then
                 local nbrNode = typeMap[nbrId]
                 if nbrNode then
-                    local tentativeG = curG + dist2D(curNode.x, curNode.y, nbrNode.x, nbrNode.y)
+                    local edgeDz = math.abs((nbrNode.z or 0.0) - (curNode.z or 0.0))
+                    local zPenalty = (edgeDz > EDGE_Z_JUMP_THRESHOLD) and (edgeDz * EDGE_Z_JUMP_WEIGHT) or 0.0
+                    local tentativeG = curG + dist2D(curNode.x, curNode.y, nbrNode.x, nbrNode.y) + zPenalty
                     local prevG = gScore[nbrId]
                     if prevG == nil or tentativeG < prevG - 1e-6 then
                         cameFrom[nbrId] = bestId
@@ -820,8 +900,10 @@ function GtasaNavLogic.findPath(graph, nodeType, startNodeId, goalNodeId, maxSte
                 if not closed[revId] then
                     local revNode = typeMap[revId]
                     if revNode then
+                        local edgeDz = math.abs((revNode.z or 0.0) - (curNode.z or 0.0))
+                        local zPenalty = (edgeDz > EDGE_Z_JUMP_THRESHOLD) and (edgeDz * EDGE_Z_JUMP_WEIGHT) or 0.0
                         local stepDist = dist2D(curNode.x, curNode.y, revNode.x, revNode.y)
-                        local tentativeG = curG + (stepDist * WRONG_WAY_COST_MULTIPLIER)
+                        local tentativeG = curG + (stepDist * WRONG_WAY_COST_MULTIPLIER) + zPenalty
                         local prevG = gScore[revId]
                         if prevG == nil or tentativeG < prevG - 1e-6 then
                             cameFrom[revId] = bestId

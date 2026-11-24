@@ -44,6 +44,8 @@ local STUCK_RECYCLE_MIN_DIST = 120.0
 local MAX_ASTAR_REFRESHES_PER_TICK = 3
 local WAYPOINT_GOAL_MOVE_THRESHOLD = 20.0
 local ENTER_LOCK_DURATION_MS = 3000
+local SEARCH_NODE_REASSIGN_DIST = 22.0
+local COOLDOWN_PATROL_STEPS = 5
 local FIREARM_SLOTS = { 5, 4, 3, 2 }
 
 local config = {
@@ -1324,6 +1326,125 @@ local function countUnitsInCluster(cluster, radius, anchorX, anchorY)
     return count
 end
 
+local function countUnitsNearCluster(cluster, radius)
+    local count = 0
+    local r = tonumber(radius) or (GtasaPoliceData.COOLDOWN_SCOUT_CHECK_RADIUS or 260)
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning and unit.mode ~= "idle" then
+            local anchor = isElement(unit.vehicle) and unit.vehicle or unit.peds[1]
+            if isElement(anchor) then
+                local ux, uy = getElementPosition(anchor)
+                if type(ux) == "number" and type(uy) == "number"
+                    and distanceToCluster(ux, uy, cluster) <= r
+                then
+                    count = count + 1
+                end
+            end
+        end
+    end
+    return count
+end
+
+local function buildCooldownPatrolRoute(startNode, prevNodeId, preferredHeading, stepCount)
+    local waypoints = {}
+    if not isResourceAvailable("gtasa_nav") or type(startNode) ~= "table" or startNode.id == nil then
+        return waypoints, prevNodeId
+    end
+    local steps = math.max(1, tonumber(stepCount) or COOLDOWN_PATROL_STEPS)
+    local curId = startNode.id
+    local curX = tonumber(startNode.x) or 0
+    local curY = tonumber(startNode.y) or 0
+    local prevId = prevNodeId
+    local heading = preferredHeading
+    local hasGetNext = (type(exports.gtasa_nav.getNextNode) == "function")
+    local hasGetById = (type(exports.gtasa_nav.getNodeById) == "function")
+
+    for _ = 1, steps do
+        local nextNode = nil
+        if hasGetNext then
+            nextNode = exports.gtasa_nav:getNextNode("vehicle", curId, prevId, heading)
+        elseif hasGetById then
+            local curNode = exports.gtasa_nav:getNodeById("vehicle", curId)
+            if type(curNode) == "table" and type(curNode.neighbors) == "table" and #curNode.neighbors > 0 then
+                local fallbackId = nil
+                for nIdx = 1, #curNode.neighbors do
+                    local nid = curNode.neighbors[nIdx]
+                    if nid ~= prevId then
+                        fallbackId = nid
+                        break
+                    end
+                end
+                fallbackId = fallbackId or curNode.neighbors[1]
+                nextNode = exports.gtasa_nav:getNodeById("vehicle", fallbackId)
+            end
+        end
+        if type(nextNode) ~= "table" or type(nextNode.x) ~= "number" or type(nextNode.y) ~= "number" then
+            break
+        end
+        waypoints[#waypoints + 1] = {
+            id = nextNode.id,
+            x = nextNode.x,
+            y = nextNode.y,
+            z = tonumber(nextNode.z) or 0,
+        }
+        heading = GtasaPoliceData.computeHeadingMTA(nextNode.x - curX, nextNode.y - curY)
+        prevId = curId
+        curId = nextNode.id
+        curX = nextNode.x
+        curY = nextNode.y
+    end
+
+    return waypoints, prevId
+end
+
+local function collectCooldownScoutCandidates(player, policy)
+    if not isResourceAvailable("gtasa_nav") or not isElement(player) then
+        return {}
+    end
+    local px, py, pz = getElementPosition(player)
+    if type(px) ~= "number" or type(py) ~= "number" then
+        return {}
+    end
+    local veh = getPedOccupiedVehicle(player)
+    local ref = isElement(veh) and veh or player
+    local vx, vy = getElementVelocity(ref)
+    local _, _, rz = getElementRotation(ref)
+    local anchorX, anchorY, dirX, dirY = GtasaPoliceLogic.computeCooldownScoutAnchor(px, py, vx, vy, rz)
+    local minR = policy.minRadius or GtasaPoliceData.COOLDOWN_SCOUT_MIN_DIST or 160
+    local maxR = policy.maxRadius or GtasaPoliceData.COOLDOWN_SCOUT_MAX_DIST or 230
+    local minDot = GtasaPoliceData.COOLDOWN_SCOUT_MIN_DOT or 0.35
+
+    local function filterAhead(rawNodes)
+        local filtered = {}
+        if type(rawNodes) ~= "table" then
+            return filtered
+        end
+        for i = 1, #rawNodes do
+            local n = rawNodes[i]
+            if type(n) == "table" and type(n.x) == "number" and type(n.y) == "number" then
+                local dx = n.x - px
+                local dy = n.y - py
+                local d = math.sqrt((dx * dx) + (dy * dy))
+                if d >= minR and d <= maxR and d > 1e-3 then
+                    local dot = ((dx * dirX) + (dy * dirY)) / d
+                    if dot > minDot then
+                        filtered[#filtered + 1] = n
+                    end
+                end
+            end
+        end
+        return filtered
+    end
+
+    local aroundAnchor = exports.gtasa_nav:getNodesInRing("vehicle", anchorX, anchorY, pz or 0, 0, 80, 48)
+    local filtered = filterAhead(aroundAnchor)
+    if #filtered > 0 then
+        return filtered
+    end
+    local ringNodes = exports.gtasa_nav:getNodesInRing("vehicle", px, py, pz or 0, minR, maxR, 64)
+    return filterAhead(ringNodes)
+end
+
 local function pickBalancedTargetForCluster(cluster, clusterTargets)
     if type(clusterTargets) ~= "table" or #clusterTargets == 0 then
         return nil
@@ -1363,13 +1484,23 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         and searchOpts.searchNode or nil
     local searchPhase = (type(searchOpts) == "table" and type(searchOpts.phase) == "string")
         and searchOpts.phase or "ACTIVE_PURSUIT"
+    local presetWaypoints = (type(searchOpts) == "table" and type(searchOpts.waypoints) == "table"
+        and #searchOpts.waypoints > 0) and searchOpts.waypoints or nil
+    local headingX, headingY = nil, nil
+    if presetWaypoints then
+        headingX = presetWaypoints[1].x
+        headingY = presetWaypoints[1].y
+    end
     local tx, ty, tz
     if searchNode and type(searchNode.x) == "number" and type(searchNode.y) == "number" then
         tx, ty, tz = searchNode.x, searchNode.y, tonumber(searchNode.z) or 0
+    elseif presetWaypoints then
+        local lastWp = presetWaypoints[#presetWaypoints]
+        tx, ty, tz = lastWp.x, lastWp.y, tonumber(lastWp.z) or 0
     else
         tx, ty, tz = getElementPosition(targetPlayer)
     end
-    local heading = GtasaPoliceData.computeHeadingMTA((tx or x) - x, (ty or y) - y)
+    local heading = GtasaPoliceData.computeHeadingMTA((headingX or tx or x) - x, (headingY or ty or y) - y)
 
     modelPickCursor = modelPickCursor + 1
     local models = profile.vehicleModels
@@ -1427,7 +1558,9 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
 
     local deferWaypoints = (type(searchOpts) == "table" and searchOpts.deferWaypoints == true)
     local waypoints, isPartialPath = {}, false
-    if not deferWaypoints and type(tx) == "number" and type(ty) == "number" then
+    if presetWaypoints then
+        waypoints = copyWaypoints(presetWaypoints)
+    elseif not deferWaypoints and type(tx) == "number" and type(ty) == "number" then
         waypoints, isPartialPath = computeInterceptWaypoints(spawnNode.id, tx, ty, tonumber(tz) or 0)
     end
 
@@ -1436,6 +1569,7 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         resolvedEligible[1] = targetPlayer
     end
 
+    local hasGoal = (presetWaypoints ~= nil or not deferWaypoints) and type(tx) == "number" and type(ty) == "number"
     nextUnitId = nextUnitId + 1
     local unit = {
         id = nextUnitId,
@@ -1452,13 +1586,15 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         role = (searchPhase == "SEARCH" or searchPhase == "COOLDOWN") and "SEARCHER" or nil,
         searchPhase = searchPhase,
         searchTargetNode = searchNode,
+        isCooldownScout = (type(searchOpts) == "table" and searchOpts.isCooldownScout == true),
+        patrolPrevNodeId = (type(searchOpts) == "table") and searchOpts.patrolPrevNodeId or nil,
         spawnNodeId = spawnNode.id,
         pedCanShoot = {},
         waypoints = waypoints,
         isPartialPath = (isPartialPath == true),
-        waypointGoalX = (not deferWaypoints and type(tx) == "number") and tx or nil,
-        waypointGoalY = (not deferWaypoints and type(ty) == "number") and ty or nil,
-        waypointGoalZ = (not deferWaypoints and type(tx) == "number") and (tonumber(tz) or 0) or nil,
+        waypointGoalX = hasGoal and tx or nil,
+        waypointGoalY = hasGoal and ty or nil,
+        waypointGoalZ = hasGoal and (tonumber(tz) or 0) or nil,
         forceReplan = false,
         pendingRecycle = false,
         lastInterceptAt = getTickCount(),
@@ -1605,19 +1741,76 @@ local function assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, 
         end
     end
 
-    local reachDist = GtasaPoliceData.SEARCH_NODE_REACH_DIST or 18.0
+    local reachDist = math.max(GtasaPoliceData.SEARCH_NODE_REACH_DIST or 18.0, SEARCH_NODE_REASSIGN_DIST)
     local minSpacing = GtasaPoliceData.SEARCH_NODE_MIN_UNIT_SPACING or 40.0
 
     for target, units in pairs(unitsByTarget) do
+        local searchUnits = {}
+        for i = 1, #units do
+            local u = units[i]
+            if u.searchPhase == "COOLDOWN" then
+                local curNode = u.searchTargetNode
+                local hasWps = (type(u.waypoints) == "table" and #u.waypoints > 0)
+                local anchor = isElement(u.vehicle) and u.vehicle or u.peds[1]
+                local ux, uy, uz = nil, nil, nil
+                if isElement(anchor) then
+                    ux, uy, uz = getElementPosition(anchor)
+                end
+                local reached = (type(curNode) == "table"
+                    and type(curNode.x) == "number"
+                    and type(curNode.y) == "number"
+                    and type(ux) == "number"
+                    and GtasaPoliceData.dist2D(ux, uy, curNode.x, curNode.y) < reachDist)
+                if curNode == nil or (not hasWps) or reached then
+                    local startNode = nil
+                    if reached and curNode.id ~= nil then
+                        startNode = curNode
+                    elseif type(ux) == "number" and type(uy) == "number" then
+                        startNode = exports.gtasa_nav:findNearestNode("vehicle", ux, uy, tonumber(uz) or 0, 150)
+                    end
+                    if startNode then
+                        local prefHeading = nil
+                        if isElement(anchor) then
+                            local _, _, rz = getElementRotation(anchor)
+                            prefHeading = tonumber(rz)
+                        end
+                        local patrolWps, patrolPrevId = buildCooldownPatrolRoute(
+                            startNode, u.patrolPrevNodeId, prefHeading, COOLDOWN_PATROL_STEPS
+                        )
+                        if #patrolWps > 0 then
+                            local endNode = patrolWps[#patrolWps]
+                            u.waypoints = patrolWps
+                            u.searchTargetNode = {
+                                id = endNode.id,
+                                x = endNode.x,
+                                y = endNode.y,
+                                z = endNode.z,
+                            }
+                            u.patrolPrevNodeId = patrolPrevId
+                            u.waypointGoalX = endNode.x
+                            u.waypointGoalY = endNode.y
+                            u.waypointGoalZ = endNode.z
+                            u.isPartialPath = false
+                            u.forceReplan = false
+                            u.lastInterceptAt = nowMs
+                            dirtyUnits[u] = true
+                        end
+                    end
+                end
+            else
+                searchUnits[#searchUnits + 1] = u
+            end
+        end
+
         local status = pursuitStatusByTarget[target]
         local stars = GtasaPoliceLogic.getWantedLevel(policeState, target)
         local lkpX, lkpY, lkpZ, lkvX, lkvY = GtasaPoliceLogic.getLastKnownPosition(policeState, target)
         local cx = (type(status) == "table" and type(status.searchCenterX) == "number") and status.searchCenterX or lkpX
         local cy = (type(status) == "table" and type(status.searchCenterY) == "number") and status.searchCenterY or lkpY
-        if type(cx) == "number" and type(cy) == "number" then
+        if #searchUnits > 0 and type(cx) == "number" and type(cy) == "number" then
             local sr = (type(status) == "table" and type(status.searchRadius) == "number")
                 and status.searchRadius
-                or ((GtasaPoliceData.SEARCH_ZONE_RADIUS and GtasaPoliceData.SEARCH_ZONE_RADIUS[stars]) or 260)
+                or ((GtasaPoliceData.SEARCH_ZONE_RADIUS and GtasaPoliceData.SEARCH_ZONE_RADIUS[stars]) or 320)
 
             local history = searchNodeHistory[target]
             if not history then
@@ -1627,8 +1820,8 @@ local function assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, 
 
             -- Sort units closest to LKP first so the closest unit gets the extrapolated LKP point
             local unitDists = {}
-            for i = 1, #units do
-                local u = units[i]
+            for i = 1, #searchUnits do
+                local u = searchUnits[i]
                 local anchor = isElement(u.vehicle) and u.vehicle or u.peds[1]
                 local d = math.huge
                 if isElement(anchor) then
@@ -1637,19 +1830,20 @@ local function assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, 
                 end
                 unitDists[u] = d
             end
-            table.sort(units, function(a, b)
+            table.sort(searchUnits, function(a, b)
                 if math.abs(unitDists[a] - unitDists[b]) > 1e-4 then
                     return unitDists[a] < unitDists[b]
                 end
                 return (a.id or 0) < (b.id or 0)
             end)
 
-            -- Pass 1: detect units that reached < 18m of their assigned search node
+            -- Pass 1: detect units that reached < 22m of their assigned search node or have empty waypoints
             local needAssign = {}
             local assignedTargets = {}
-            for i = 1, #units do
-                local u = units[i]
+            for i = 1, #searchUnits do
+                local u = searchUnits[i]
                 local curNode = u.searchTargetNode
+                local hasWps = (type(u.waypoints) == "table" and #u.waypoints > 0)
                 if type(curNode) == "table" and type(curNode.x) == "number" and type(curNode.y) == "number" then
                     local anchor = isElement(u.vehicle) and u.vehicle or u.peds[1]
                     local reached = false
@@ -1659,8 +1853,8 @@ local function assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, 
                             reached = true
                         end
                     end
-                    if reached then
-                        if curNode.id ~= nil then
+                    if reached or (not hasWps and unitHasOccupiedVehicle(u)) then
+                        if reached and curNode.id ~= nil then
                             history[curNode.id] = nowMs
                         end
                         u.searchTargetNode = nil
@@ -1717,7 +1911,26 @@ local function assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, 
                             y = chosen.y,
                             z = tonumber(chosen.z) or 0,
                         }
-                        u.forceReplan = true
+                        if unitHasOccupiedVehicle(u) then
+                            local vx, vy, vz = getElementPosition(u.vehicle)
+                            local startNode = exports.gtasa_nav:findNearestNode("vehicle", vx, vy, vz, 150)
+                            if startNode then
+                                local newWps, newIsPartial = computeInterceptWaypoints(
+                                    startNode.id, chosen.x, chosen.y, tonumber(chosen.z) or 0
+                                )
+                                u.waypoints = newWps
+                                u.isPartialPath = (newIsPartial == true)
+                                u.waypointGoalX = chosen.x
+                                u.waypointGoalY = chosen.y
+                                u.waypointGoalZ = tonumber(chosen.z) or 0
+                                u.lastInterceptAt = nowMs
+                                u.forceReplan = (#newWps == 0)
+                            else
+                                u.forceReplan = true
+                            end
+                        else
+                            u.forceReplan = true
+                        end
                         dirtyUnits[u] = true
                         assignedTargets[#assignedTargets + 1] = { x = chosen.x, y = chosen.y }
                     end
@@ -1743,7 +1956,7 @@ end
 
 local function getPhaseDespawnRadius(phase)
     if phase == "SEARCH" or phase == "COOLDOWN" then
-        return GtasaPoliceData.COOLDOWN_DESPAWN_RADIUS or 340
+        return GtasaPoliceData.COOLDOWN_DESPAWN_RADIUS or 420
     end
     return GtasaPoliceData.DESPAWN_RADIUS or 300
 end
@@ -2308,16 +2521,38 @@ local function policeTick()
                             lastCheckedOffset = offset
 
                             if startNode then
-                                local newWps, newIsPartial = computeInterceptWaypoints(
-                                    startNode.id, tx, ty, tonumber(tz) or 0
-                                )
-                                unit.isPartialPath = (newIsPartial == true)
-                                unit.waypointGoalX = tx
-                                unit.waypointGoalY = ty
-                                unit.waypointGoalZ = tonumber(tz) or 0
-                                if wantReplan or not sameWaypoints(unit.waypoints, newWps) then
-                                    unit.waypoints = newWps
-                                    dirtyUnits[unit] = true
+                                if unit.searchPhase == "COOLDOWN" then
+                                    local patrolWps, patrolPrevId = buildCooldownPatrolRoute(
+                                        startNode, nil, nil, COOLDOWN_PATROL_STEPS
+                                    )
+                                    if #patrolWps > 0 then
+                                        local endNode = patrolWps[#patrolWps]
+                                        unit.waypoints = patrolWps
+                                        unit.searchTargetNode = {
+                                            id = endNode.id,
+                                            x = endNode.x,
+                                            y = endNode.y,
+                                            z = endNode.z,
+                                        }
+                                        unit.patrolPrevNodeId = patrolPrevId
+                                        unit.isPartialPath = false
+                                        unit.waypointGoalX = endNode.x
+                                        unit.waypointGoalY = endNode.y
+                                        unit.waypointGoalZ = endNode.z
+                                        dirtyUnits[unit] = true
+                                    end
+                                else
+                                    local newWps, newIsPartial = computeInterceptWaypoints(
+                                        startNode.id, tx, ty, tonumber(tz) or 0
+                                    )
+                                    unit.isPartialPath = (newIsPartial == true)
+                                    unit.waypointGoalX = tx
+                                    unit.waypointGoalY = ty
+                                    unit.waypointGoalZ = tonumber(tz) or 0
+                                    if wantReplan or not sameWaypoints(unit.waypoints, newWps) then
+                                        unit.waypoints = newWps
+                                        dirtyUnits[unit] = true
+                                    end
                                 end
                             end
                         end
@@ -2333,8 +2568,8 @@ local function policeTick()
 
     -- 4. Spawn new police units per cluster with phase-specific hysteresis:
     --    ACTIVE_PURSUIT: 90-170m around cluster (prefer outside <140m frontal cone)
-    --    SEARCH: rim of LKP Search Zone (0.75R..1.15R, >=110m from every player)
-    --    COOLDOWN: ZERO new spawns
+    --    SEARCH: rim of LKP Search Zone (0.75R..1.15R, 110..250m from players)
+    --    COOLDOWN: COOLDOWN_SCOUT (max 1 unit ahead 160..230m when 0 police within 260m)
     local newlySpawnedUnits = {}
     if #extWantedPlayers > 0 and isResourceAvailable("gtasa_nav") and #clusters > 0 then
         local allVehPos = collectAllVehiclePositions()
@@ -2382,6 +2617,7 @@ local function policeTick()
             if maxStars >= 1 and #spawnTargets > 0 then
                 local anchorX, anchorY, anchorZ = cluster.cx, cluster.cy, cluster.cz or 0
                 local searchRadius = nil
+                local primaryCooldownTarget = nil
                 if clusterPhase == "SEARCH" then
                     local primarySearchTarget = pickBalancedTargetForCluster(cluster, searchTargets)
                         or searchTargets[1]
@@ -2400,7 +2636,21 @@ local function policeTick()
                     if not searchRadius then
                         local pStars = GtasaPoliceLogic.getWantedLevel(policeState, primarySearchTarget)
                         searchRadius = (GtasaPoliceData.SEARCH_ZONE_RADIUS
-                            and GtasaPoliceData.SEARCH_ZONE_RADIUS[pStars]) or 210
+                            and GtasaPoliceData.SEARCH_ZONE_RADIUS[pStars]) or 320
+                    end
+                elseif clusterPhase == "COOLDOWN" then
+                    primaryCooldownTarget = pickBalancedTargetForCluster(cluster, cooldownTargets)
+                        or cooldownTargets[1]
+                    if isElement(primaryCooldownTarget) then
+                        local px, py, pz = getElementPosition(primaryCooldownTarget)
+                        if type(px) == "number" and type(py) == "number" then
+                            local pVeh = getPedOccupiedVehicle(primaryCooldownTarget)
+                            local pRef = isElement(pVeh) and pVeh or primaryCooldownTarget
+                            local pvx, pvy = getElementVelocity(pRef)
+                            local _, _, prz = getElementRotation(pRef)
+                            anchorX, anchorY = GtasaPoliceLogic.computeCooldownScoutAnchor(px, py, pvx, pvy, prz)
+                            anchorZ = tonumber(pz) or anchorZ
+                        end
                     end
                 end
 
@@ -2411,35 +2661,49 @@ local function policeTick()
                         clusterPhase, profile.maxVehicles, searchRadius
                     )
                     if spawnPolicy.allowSpawn then
-                        local activeInCluster = countUnitsInCluster(
-                            cluster, spawnPolicy.despawnRadius, anchorX, anchorY
-                        )
+                        local activeInCluster
+                        if spawnPolicy.isCooldownScout then
+                            activeInCluster = countUnitsNearCluster(
+                                cluster, GtasaPoliceData.COOLDOWN_SCOUT_CHECK_RADIUS or 260
+                            )
+                        else
+                            activeInCluster = countUnitsInCluster(
+                                cluster, spawnPolicy.despawnRadius, anchorX, anchorY
+                            )
+                        end
                         local needed = spawnPolicy.maxVehicles - activeInCluster
                         if needed > 0 then
-                            local ringLimit = spawnPolicy.maxPlayerDistance
-                                and math.max(needed * 8, 48)
-                                or math.max(needed * 4, 24)
-                            local candidates = exports.gtasa_nav:getNodesInRing(
-                                "vehicle",
-                                anchorX,
-                                anchorY,
-                                anchorZ,
-                                spawnPolicy.minRadius,
-                                spawnPolicy.maxRadius,
-                                ringLimit
-                            )
-                            if type(candidates) == "table" and #candidates > 0 then
-                                local spawnTargetPos = nil
-                                if spawnPolicy.maxPlayerDistance then
-                                    spawnTargetPos = {}
-                                    for tIdx = 1, #spawnTargets do
-                                        local tp = spawnTargets[tIdx]
-                                        if isElement(tp) then
-                                            local tpx, tpy = getElementPosition(tp)
-                                            spawnTargetPos[#spawnTargetPos + 1] = { x = tpx, y = tpy }
-                                        end
+                            local candidates
+                            local frontalConeDist = GtasaPoliceData.SPAWN_FRONTAL_CONE_DIST
+                            if spawnPolicy.isCooldownScout then
+                                candidates = collectCooldownScoutCandidates(primaryCooldownTarget, spawnPolicy)
+                                frontalConeDist = nil
+                            else
+                                local ringLimit = spawnPolicy.maxPlayerDistance
+                                    and math.max(needed * 8, 48)
+                                    or math.max(needed * 4, 24)
+                                candidates = exports.gtasa_nav:getNodesInRing(
+                                    "vehicle",
+                                    anchorX,
+                                    anchorY,
+                                    anchorZ,
+                                    spawnPolicy.minRadius,
+                                    spawnPolicy.maxRadius,
+                                    ringLimit
+                                )
+                            end
+                            local spawnTargetPos = nil
+                            if spawnPolicy.maxPlayerDistance then
+                                spawnTargetPos = {}
+                                for tIdx = 1, #spawnTargets do
+                                    local tp = spawnTargets[tIdx]
+                                    if isElement(tp) then
+                                        local tpx, tpy = getElementPosition(tp)
+                                        spawnTargetPos[#spawnTargetPos + 1] = { x = tpx, y = tpy }
                                     end
                                 end
+                            end
+                            if type(candidates) == "table" and #candidates > 0 then
                                 for _ = 1, needed do
                                     spawnPickCursor = spawnPickCursor + 1
                                     local node = GtasaPoliceLogic.pickSpawnNode(
@@ -2449,7 +2713,7 @@ local function policeTick()
                                         spawnPolicy.minPlayerDistance,
                                         GtasaPoliceData.MIN_SPAWN_SEPARATION,
                                         spawnPickCursor,
-                                        GtasaPoliceData.SPAWN_FRONTAL_CONE_DIST,
+                                        frontalConeDist,
                                         spawnPolicy.maxPlayerDistance,
                                         spawnTargetPos
                                     )
@@ -2465,6 +2729,24 @@ local function policeTick()
                                         searchOpts.searchNode = pickSearchNodeForNewUnit(
                                             chosenTarget, pursuitStatusByTarget[chosenTarget], nowMs
                                         )
+                                    elseif clusterPhase == "COOLDOWN" then
+                                        local patrolWps, patrolPrevId = buildCooldownPatrolRoute(
+                                            node, nil, nil, COOLDOWN_PATROL_STEPS
+                                        )
+                                        searchOpts.isCooldownScout = true
+                                        searchOpts.patrolPrevNodeId = patrolPrevId
+                                        if #patrolWps > 0 then
+                                            searchOpts.waypoints = patrolWps
+                                            searchOpts.searchNode = patrolWps[#patrolWps]
+                                            searchOpts.deferWaypoints = false
+                                        else
+                                            searchOpts.searchNode = {
+                                                id = node.id,
+                                                x = node.x,
+                                                y = node.y,
+                                                z = tonumber(node.z) or 0,
+                                            }
+                                        end
                                     end
                                     local spawned = spawnPoliceUnit(
                                         cluster,
@@ -2506,7 +2788,11 @@ local function policeTick()
         if isResourceAvailable("gtasa_nav") then
             for i = 1, #newlySpawnedUnits do
                 local u = newlySpawnedUnits[i]
-                if activeUnits[u.id] and not u.despawning and u.spawnNodeId ~= nil then
+                if activeUnits[u.id]
+                    and not u.despawning
+                    and u.spawnNodeId ~= nil
+                    and (type(u.waypoints) ~= "table" or #u.waypoints == 0)
+                then
                     local tx, ty, tz = resolveUnitWaypointTarget(u, nowMs)
                     if type(tx) == "number" and type(ty) == "number" then
                         local wps, isPartial = computeInterceptWaypoints(u.spawnNodeId, tx, ty, tonumber(tz) or 0)

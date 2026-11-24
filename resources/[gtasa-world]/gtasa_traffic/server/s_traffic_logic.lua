@@ -101,12 +101,13 @@ function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
 end
 
 function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius)
-    local filtered = {}
+    local allFiltered = {}
+    local normalFiltered = {}
     if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
-        return filtered
+        return allFiltered
     end
     if type(playersPosList) ~= "table" or #playersPosList == 0 then
-        return filtered
+        return allFiltered
     end
 
     local minR = tonumber(minRadius)
@@ -126,7 +127,7 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
         end
     end
     if #validPlayers == 0 then
-        return filtered
+        return allFiltered
     end
 
     for i = 1, #candidateNodes do
@@ -147,12 +148,18 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
                 end
             end
             if not tooClose and withinMax then
-                filtered[#filtered + 1] = cand
+                allFiltered[#allFiltered + 1] = cand
+                if (cand.flags or 0) == 0 then
+                    normalFiltered[#normalFiltered + 1] = cand
+                end
             end
         end
     end
 
-    return filtered
+    if #normalFiltered > 0 then
+        return normalFiltered
+    end
+    return allFiltered
 end
 
 function M.pickSpawnNode(candidateNodes, activeVehiclesPos, minSeparation, startIndex)
@@ -173,28 +180,33 @@ function M.pickSpawnNode(candidateNodes, activeVehiclesPos, minSeparation, start
         offset = 1
     end
 
-    for step = 0, total - 1 do
-        local idx = ((offset - 1 + step) % total) + 1
-        local cand = candidateNodes[idx]
-        local cx, cy = extractXY(cand)
-        if cx ~= nil and cy ~= nil then
-            local blocked = false
-            for j = 1, #active do
-                local vx, vy = extractXY(active[j])
-                if vx ~= nil and vy ~= nil then
-                    if dist2D(cx, cy, vx, vy) < sep then
-                        blocked = true
-                        break
+    local function pickPass(onlyNormal)
+        for step = 0, total - 1 do
+            local idx = ((offset - 1 + step) % total) + 1
+            local cand = candidateNodes[idx]
+            if not onlyNormal or (cand.flags or 0) == 0 then
+                local cx, cy = extractXY(cand)
+                if cx ~= nil and cy ~= nil then
+                    local blocked = false
+                    for j = 1, #active do
+                        local vx, vy = extractXY(active[j])
+                        if vx ~= nil and vy ~= nil then
+                            if dist2D(cx, cy, vx, vy) < sep then
+                                blocked = true
+                                break
+                            end
+                        end
+                    end
+                    if not blocked then
+                        return cand
                     end
                 end
             end
-            if not blocked then
-                return cand
-            end
         end
+        return nil
     end
 
-    return nil
+    return pickPass(true) or pickPass(false)
 end
 
 function M.buildWaypointSlice(navApi, startNodeId, prevNodeId, preferredHeading, count)
@@ -224,8 +236,9 @@ function M.buildWaypointSlice(navApi, startNodeId, prevNodeId, preferredHeading,
         end
     end
 
+    local nextOpts = { excludeEmergency = true }
     for _ = 1, targetCount do
-        local nextNode = navApi.getNextNode("vehicle", curId, prevId, curHeading)
+        local nextNode = navApi.getNextNode("vehicle", curId, prevId, curHeading, nextOpts)
         if type(nextNode) ~= "table" or nextNode.id == nil or nextNode.id == curId then
             break
         end

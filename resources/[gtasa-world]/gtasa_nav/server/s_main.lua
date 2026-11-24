@@ -84,8 +84,10 @@ function getNodesInRing(nodeType, x, y, z, minRadius, maxRadius, limit)
     return GtasaNavLogic.getNodesInRing(ensureGraphLoaded(), nodeType, x, y, z, minRadius, maxRadius, limit)
 end
 
-function getNextNode(nodeType, currentNodeId, prevNodeId, preferredHeading)
-    return GtasaNavLogic.getNextNode(ensureGraphLoaded(), nodeType, currentNodeId, prevNodeId, preferredHeading)
+function getNextNode(nodeType, currentNodeId, prevNodeId, preferredHeading, opts)
+    return GtasaNavLogic.getNextNode(
+        ensureGraphLoaded(), nodeType, currentNodeId, prevNodeId, preferredHeading, opts
+    )
 end
 
 function findPath(nodeType, startNodeId, goalNodeId, maxSteps, allowWrongWay)

@@ -21,7 +21,7 @@ GtasaPoliceClient = GtasaPoliceClient or {}
 addEvent("gtasa:policeSyncState", true)
 addEvent("gtasa:police:evadeStatus", true)
 
-local WAYPOINT_REACH_DIST = 14.0
+local WAYPOINT_REACH_DIST = 9.0
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
 local STUCK_REPLAN_THROTTLE_MS = 4000
@@ -799,10 +799,10 @@ local function updateVehiclePursuit(
                     break
                 end
             end
-            local ppX, ppY, nextIdx, cornerCap = GtasaPoliceData.computePurePursuitLookahead(
+            local ppX, ppY, _, cornerCap = GtasaPoliceData.computePurePursuitLookahead(
                 vx, vy, rz, speedKmh, wps, idx
             )
-            st.waypointIndex = nextIdx
+            st.waypointIndex = idx
             goalX, goalY = ppX, ppY
             cornerSpeedCapKmh = cornerCap
         else
@@ -811,15 +811,26 @@ local function updateVehiclePursuit(
         end
     end
 
+    local distToNav = GtasaPoliceData.dist2D(vx, vy, navX, navY)
+    local cruiseAwaitSearch = usingLkp and (not useWaypoints) and (distToNav < 12.0)
+    if cruiseAwaitSearch then
+        local radZ = math.rad(tonumber(rz) or 0)
+        goalX = vx + (-math.sin(radZ) * 20.0)
+        goalY = vy + (math.cos(radZ) * 20.0)
+    end
+
     local _, diff = GtasaPoliceData.computeSteerForTarget(vx, vy, rz, goalX, goalY)
     local absDiff = math.abs(diff)
-    local isRammingClose = (not protectOnFootTarget)
+    local isRammingClose = (not cruiseAwaitSearch)
+        and (not protectOnFootTarget)
         and (not useWaypoints)
         and (distToTarget <= 28.0)
         and (absDiff <= 35.0)
 
     local baseTargetKmh
-    if isRammingClose then
+    if cruiseAwaitSearch then
+        baseTargetKmh = 25.0
+    elseif isRammingClose then
         baseTargetKmh = 140.0
     elseif absDiff <= 35.0 then
         baseTargetKmh = 125.0
@@ -939,7 +950,14 @@ local function updateVehiclePursuit(
         setAnalogOrBool(ped, "brake_reverse", 1.0)
     elseif driveMode == "brake" or targetKmh <= 0.1 then
         setAnalogOrBool(ped, "accelerate", 0)
-        setAnalogOrBool(ped, "brake_reverse", 0.8)
+        if speedKmh <= 2.5 then
+            setAnalogOrBool(ped, "brake_reverse", 0)
+            if type(setPedControlState) == "function" then
+                setPedControlState(ped, "handbrake", true)
+            end
+        else
+            setAnalogOrBool(ped, "brake_reverse", 0.8)
+        end
     elseif speedKmh < targetKmh then
         setAnalogOrBool(ped, "accelerate", 1.0)
         setAnalogOrBool(ped, "brake_reverse", 0)

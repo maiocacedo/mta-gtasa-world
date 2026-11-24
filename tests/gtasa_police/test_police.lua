@@ -301,6 +301,44 @@ local function installMocks(opts)
         return nodesById[nodeId]
     end)
 
+    mock.registerExport("gtasa_nav", "getNextNode", function(_nodeType, currentNodeId, prevNodeId, preferredHeading)
+        local cur = nodesById[currentNodeId]
+        if not cur or type(cur.neighbors) ~= "table" or #cur.neighbors == 0 then
+            return nil
+        end
+        local pool = {}
+        local all = {}
+        for i = 1, #cur.neighbors do
+            local nbr = nodesById[cur.neighbors[i]]
+            if nbr then
+                all[#all + 1] = nbr
+                if prevNodeId == nil or nbr.id ~= prevNodeId then
+                    pool[#pool + 1] = nbr
+                end
+            end
+        end
+        if #all == 0 then
+            return nil
+        end
+        local list = (#pool > 0) and pool or all
+        if type(preferredHeading) == "number" then
+            local best = list[1]
+            local bestDiff = math.huge
+            for i = 1, #list do
+                local cand = list[i]
+                local bearing = (math.deg(math.atan2(-(cand.x - cur.x), cand.y - cur.y)) + 360) % 360
+                local diff = math.abs(((bearing - preferredHeading + 180) % 360) - 180)
+                if diff < bestDiff then
+                    bestDiff = diff
+                    best = cand
+                end
+            end
+            return { id = best.id, x = best.x, y = best.y, z = best.z }
+        end
+        local picked = list[1]
+        return { id = picked.id, x = picked.x, y = picked.y, z = picked.z }
+    end)
+
     mock.registerExport("gtasa_nav", "getNodesInRing", function(_nodeType, x, y, _z, minR, maxR, limit)
         local out = {}
         for i = 1, #orderedNodes do
@@ -784,9 +822,15 @@ describe("gtasa_police :: shared data & pure logic", function()
         assert_eq(Data.SPAWN_MIN_RADIUS, 90)
         assert_eq(Data.SPAWN_MAX_RADIUS, 170)
         assert_eq(Data.DESPAWN_RADIUS, 300)
-        assert_eq(Data.COOLDOWN_DESPAWN_RADIUS, 340)
+        assert_eq(Data.COOLDOWN_DESPAWN_RADIUS, 420)
         assert_eq(Data.SEARCH_SPAWN_MIN_PLAYER_DIST, 110)
-        assert_eq(Data.SEARCH_ZONE_RADIUS, { [1] = 140, [2] = 170, [3] = 210, [4] = 260, [5] = 260, [6] = 260 })
+        assert_eq(Data.SEARCH_SPAWN_MAX_PLAYER_DIST, 250)
+        assert_eq(Data.COOLDOWN_SCOUT_MAX_UNITS, 1)
+        assert_eq(Data.COOLDOWN_SCOUT_MIN_DIST, 160)
+        assert_eq(Data.COOLDOWN_SCOUT_MAX_DIST, 230)
+        assert_eq(Data.COOLDOWN_SCOUT_MIN_PLAYER_DIST, 140)
+        assert_eq(Data.COOLDOWN_SCOUT_MAX_PLAYER_DIST, 250)
+        assert_eq(Data.SEARCH_ZONE_RADIUS, { [1] = 220, [2] = 260, [3] = 320, [4] = 380, [5] = 420, [6] = 450 })
         assert_eq(Data.SEARCH_TIMEOUT_MS, {
             [1] = 25000, [2] = 30000, [3] = 35000, [4] = 40000, [5] = 45000, [6] = 45000,
         })
@@ -840,11 +884,11 @@ describe("gtasa_police :: shared data & pure logic", function()
         assert_near(stSearch.searchCenterX, 120, 1e-4)
         assert_near(stSearch.searchCenterY, 200, 1e-4)
         assert_eq(stSearch.searchRadius, Data.SEARCH_ZONE_RADIUS[3])
-        assert_eq(stSearch.searchRadius, 210)
+        assert_eq(stSearch.searchRadius, 320)
         assert_nil(stSearch.remainingDist, "orphan remainingDist field must be removed")
 
-        -- 2) Exiting Search Zone (> 210m from LKP) without LOS transitions SEARCH -> COOLDOWN
-        local cCd1, sCd1, stCd1 = Logic.updatePursuitPhase(st, "p1", false, 350, 200, 15001)
+        -- 2) Exiting Search Zone (> 320m from LKP at x=120) without LOS transitions SEARCH -> COOLDOWN
+        local cCd1, sCd1, stCd1 = Logic.updatePursuitPhase(st, "p1", false, 460, 200, 15001)
         assert_false(cCd1)
         assert_eq(sCd1, 3)
         assert_eq(stCd1.phase, "COOLDOWN")
@@ -997,17 +1041,17 @@ describe("gtasa_police :: shared data & pure logic", function()
             assert_near(searchPol.minRadius, 150.0, 1e-4)
             assert_near(searchPol.maxRadius, 230.0, 1e-4)
             assert_eq(searchPol.minPlayerDistance, 110)
-            assert_eq(searchPol.maxPlayerDistance, 300)
+            assert_eq(searchPol.maxPlayerDistance, 250)
             assert_eq(searchPol.anchor, "lkp")
             assert_eq(searchPol.maxVehicles, 3)
-            assert_eq(searchPol.despawnRadius, 340)
-            assert_eq(Logic.getPoliceSpawnPolicy("SEARCH", 2, 140).maxVehicles, 2, "SEARCH cap floor is 2")
+            assert_eq(searchPol.despawnRadius, 420)
+            assert_eq(Logic.getPoliceSpawnPolicy("SEARCH", 2, 220).maxVehicles, 2, "SEARCH cap floor is 2")
 
-            -- pickSpawnNode enforces maxPlayerDistance (rejects far opposite-rim node >300m, picks <=300m node)
+            -- pickSpawnNode enforces maxPlayerDistance (rejects far opposite-rim node >250m, picks <=250m node)
             local farAndNearCandidates = {
-                { id = 10, x = -260, y = 0, z = 10 }, -- 494m from player at (234, 0) (> 300m)
-                { id = 11, x = 0, y = 260, z = 10 },  -- ~350m from player at (234, 0) (> 300m)
-                { id = 12, x = 180, y = 200, z = 10 }, -- ~207m from player at (234, 0) (110..300m)
+                { id = 10, x = -260, y = 0, z = 10 }, -- 494m from player at (234, 0) (> 250m)
+                { id = 11, x = 0, y = 260, z = 10 },  -- ~350m from player at (234, 0) (> 250m)
+                { id = 12, x = 180, y = 200, z = 10 }, -- ~207m from player at (234, 0) (110..250m)
             }
             local pickedWithMax = Logic.pickSpawnNode(
                 farAndNearCandidates,
@@ -1020,12 +1064,32 @@ describe("gtasa_police :: shared data & pure logic", function()
                 searchPol.maxPlayerDistance
             )
             assert_not_nil(pickedWithMax, "pickSpawnNode must find candidate within maxPlayerDistance")
-            assert_eq(pickedWithMax.id, 12, "pickSpawnNode must reject opposite-rim nodes >300m from player")
+            assert_eq(pickedWithMax.id, 12, "pickSpawnNode must reject opposite-rim nodes >250m from player")
 
-            local cooldownPol = Logic.getPoliceSpawnPolicy("COOLDOWN", 5, 200)
-            assert_false(cooldownPol.allowSpawn)
-            assert_eq(cooldownPol.maxVehicles, 0)
-            assert_eq(cooldownPol.despawnRadius, 340)
+            -- COOLDOWN_SCOUT spawn policy (max 1 evasion patrol ahead 160..230m, 140..250m from players, 420m despawn)
+            local cooldownPol = Logic.getPoliceSpawnPolicy("COOLDOWN", 5, 320)
+            assert_true(cooldownPol.allowSpawn)
+            assert_true(cooldownPol.isCooldownScout)
+            assert_eq(cooldownPol.maxVehicles, 1)
+            assert_eq(cooldownPol.minRadius, 160)
+            assert_eq(cooldownPol.maxRadius, 230)
+            assert_eq(cooldownPol.minPlayerDistance, 140)
+            assert_eq(cooldownPol.maxPlayerDistance, 250)
+            assert_eq(cooldownPol.anchor, "ahead")
+            assert_eq(cooldownPol.despawnRadius, 420)
+
+            -- computeCooldownScoutAnchor: ~195m ahead using velocity (>10 km/h) or headingDeg (<=10 km/h)
+            local axVel, ayVel = Logic.computeCooldownScoutAnchor(100, 200, 0.2, 0, 180) -- 36 km/h East (+X)
+            assert_near(axVel, 295.0, 1e-3, "moving >10 km/h East must project ~195m East ignoring heading")
+            assert_near(ayVel, 200.0, 1e-3)
+
+            local axNorth, ayNorth = Logic.computeCooldownScoutAnchor(100, 200, 0.01, 0, 0) -- 1.8 km/h -> heading North
+            assert_near(axNorth, 100.0, 1e-3, "slow/stopped <=10 km/h must use headingDeg (0 = North)")
+            assert_near(ayNorth, 395.0, 1e-3)
+
+            local axWest, ayWest = Logic.computeCooldownScoutAnchor(100, 200, 0, 0, 90) -- MTA 90 deg = West (-X)
+            assert_near(axWest, -95.0, 1e-3, "MTA heading 90 deg must project ~195m West")
+            assert_near(ayWest, 200.0, 1e-3)
         end
     )
 
@@ -1147,8 +1211,8 @@ describe("gtasa_police :: shared data & pure logic", function()
 
             -- Hidden Cooldown 1.75x in COOLDOWN after > 4000ms at < 10 km/h outside cones
             Logic.setWantedLevel(st, "p2", 1, 1000, { x = 0, y = 0, z = 10 })
-            Logic.updatePursuitPhase(st, "p2", false, 0, 0, 11000)   -- SEARCH
-            Logic.updatePursuitPhase(st, "p2", false, 200, 0, 12000) -- COOLDOWN
+            Logic.updatePursuitPhase(st, "p2", false, 0, 0, 11000)   -- SEARCH (R = 220m)
+            Logic.updatePursuitPhase(st, "p2", false, 260, 0, 12000) -- COOLDOWN (> 220m)
             local r0, b0 = Logic.updateHiddenCooldownState(st, "p2", false, false, 0.0, 12000)
             assert_near(r0, 1.0, 1e-6)
             assert_false(b0)
@@ -1475,7 +1539,7 @@ describe("gtasa_police :: server adapter integration", function()
             end
             assert_eq(latestPhase, "ACTIVE_PURSUIT", "positive LOS must snap back to ACTIVE_PURSUIT")
 
-            -- Wait > 3s after LOS expires -> enters SEARCH with 210m Search Zone around LKP (2495, -1688)
+            -- Wait > 3s after LOS expires -> enters SEARCH with 320m Search Zone around LKP (2495, -1688)
             mock.clearClientEvents()
             mock.advanceTime(3500)
             local searchPayload = nil
@@ -1486,11 +1550,11 @@ describe("gtasa_police :: server adapter integration", function()
             end
             assert_not_nil(searchPayload)
             assert_eq(searchPayload.phase, "SEARCH")
-            assert_eq(searchPayload.searchRadius, 210)
+            assert_eq(searchPayload.searchRadius, 320)
             assert_nil(searchPayload.remainingDist)
 
-            -- Move player outside Search Zone (> 210m from LKP) -> enters COOLDOWN immediately on next tick
-            setElementPosition(p, 2750, -1688, 13.5) -- 255m > 210m
+            -- Move player outside Search Zone (> 320m from LKP) -> enters COOLDOWN immediately on next tick
+            setElementPosition(p, 2850, -1688, 13.5) -- 355m > 320m
             mock.clearClientEvents()
             mock.advanceTime(500)
             local cdPayload = nil
@@ -1729,16 +1793,16 @@ describe("gtasa_police :: server adapter integration", function()
         end
     end)
 
-    it("[W2-2] spawns SEARCH units on LKP rim (>=110m, survives 3+ ticks) and zero spawns in COOLDOWN (340m despawn)",
+    it("[W2-2] spawns SEARCH units on LKP rim (110..250m, survives 3+ ticks) and enforces COOLDOWN 420m despawn",
         function()
             installMocks({
-                extraRings = { { cx = 2495, cy = -1688, radius = 200, count = 24 } },
+                extraRings = { { cx = 2495, cy = -1688, radius = 245, count = 24 } },
             })
             loadServerMain()
 
             local wanted = mock.createPlayer("SearchSpawn", "SEREVS", { pos = { 2495, -1688, 13.5 } })
-            -- Sit on the eastern 200m rim node so spawn filter must respect >= 110m from innocent coop player
-            local nearbyCoop = mock.createPlayer("NearbyCoop", "SEREVC", { pos = { 2695, -1688, 13.5 } })
+            -- Sit on the eastern 245m rim node so spawn filter must respect >= 110m from innocent coop player
+            local nearbyCoop = mock.createPlayer("NearbyCoop", "SEREVC", { pos = { 2740, -1688, 13.5 } })
             setWantedLevel(wanted, 3, "test_search_spawn")
             mock.advanceTime(500)
 
@@ -1754,7 +1818,7 @@ describe("gtasa_police :: server adapter integration", function()
             end
             assert_eq(#initialVehicles, 4, "3* ACTIVE_PURSUIT spawns 4 units")
 
-            -- Advance past 10s arrival grace -> enters SEARCH (LKP at 2495, -1688, R=210 -> rim 157.5..241.5m)
+            -- Advance past 10s arrival grace -> enters SEARCH (LKP at 2495, -1688, R=320 -> rim 240..368m, <=250m)
             mock.advanceTime(10000)
             local sawSearch = false
             for _, event in ipairs(mock.getClientEvents()) do
@@ -1786,8 +1850,11 @@ describe("gtasa_police :: server adapter integration", function()
                     local distWanted = GtasaPoliceData.dist2D(x, y, wantedX, wantedY)
                     local coopX, coopY = getElementPosition(nearbyCoop)
                     local coopDist = GtasaPoliceData.dist2D(x, y, coopX, coopY)
-                    assert_true(distLkp >= 210 * 0.75 and distLkp <= 210 * 1.15, "SEARCH unit must spawn on LKP rim")
-                    assert_true(distWanted >= 110, "SEARCH unit must keep >= 110m from wanted player")
+                    assert_true(distLkp >= 320 * 0.75 and distLkp <= 320 * 1.15, "SEARCH unit must spawn on LKP rim")
+                    assert_true(
+                        distWanted >= 110 and distWanted <= 250,
+                        "SEARCH unit must spawn in 110..250m of wanted"
+                    )
                     assert_true(coopDist >= 110, "SEARCH unit must keep >= 110m from every player")
                 end
             end
@@ -1803,8 +1870,9 @@ describe("gtasa_police :: server adapter integration", function()
                 assert_true(isPoliceVehicle(spawnedDuringSearch[i]), "SEARCH unit must remain alive across ticks")
             end
 
-            -- Exit Search Zone -> enters COOLDOWN: place 1 surviving unit at 320m (<= 340m) and destroy the rest
-            setElementPosition(wanted, 2750, -1688, 13.5) -- 255m > 210m -> COOLDOWN
+            -- Exit Search Zone -> enters COOLDOWN: place 1 surviving unit at 220m (<= 260m) and destroy the rest
+            setElementPosition(wanted, 2850, -1688, 13.5) -- 355m > 320m -> COOLDOWN
+            setElementPosition(nearbyCoop, 2855, -1688, 13.5)
             mock.advanceTime(500)
             local survivingVeh = spawnedDuringSearch[1]
             for _, veh in ipairs(getElementsByType("vehicle")) do
@@ -1815,34 +1883,41 @@ describe("gtasa_police :: server adapter integration", function()
                     triggerEvent("onVehicleExplode", veh)
                 end
             end
-            -- Position surviving unit 320m west of wanted (2430 vs 2750 = 320m <= 340m; > 300m!) and far from coop
-            setElementPosition(nearbyCoop, 2755, -1688, 13.5)
-            setElementPosition(survivingVeh, 2430, -1688, 13.5)
+            -- Position surviving unit 220m west of wanted (<= 260m scout gate -> blocks any extra spawn!)
+            setElementPosition(survivingVeh, 2630, -1688, 13.5)
             for _, copPed in pairs(getVehicleOccupants(survivingVeh)) do
-                setElementPosition(copPed, 2430, -1688, 13.5)
+                setElementPosition(copPed, 2630, -1688, 13.5)
             end
             assert_eq(getActivePoliceCount(), 1)
 
-            -- Advance 3 ticks in COOLDOWN: ZERO new spawns, AND existing unit at 320m survives (<= 340m)!
+            -- Advance 3 ticks in COOLDOWN: ZERO extra spawns while 1 unit is within 260m!
             for _ = 1, 3 do
                 mock.advanceTime(500)
             end
-            assert_eq(getActivePoliceCount(), 1, "COOLDOWN must spawn zero new units and keep existing within 340m")
-            assert_true(isPoliceVehicle(survivingVeh), "unit at 320m must survive during COOLDOWN (despawn = 340m)")
+            assert_eq(getActivePoliceCount(), 1, "COOLDOWN must not spawn extra unit when >=1 unit is within 260m")
+            assert_true(isPoliceVehicle(survivingVeh))
 
-            -- Move wanted beyond 340m (2430 -> 2785 = 355m > 340m) -> surviving unit finally despawns cleanly
-            setElementPosition(wanted, 2785, -1688, 13.5)
-            setElementPosition(nearbyCoop, 2785, -1688, 13.5)
+            -- Move surviving unit to 380m (<= 420m COOLDOWN_DESPAWN_RADIUS) -> survives despawn!
+            setElementPosition(survivingVeh, 2470, -1688, 13.5)
+            for _, copPed in pairs(getVehicleOccupants(survivingVeh)) do
+                setElementPosition(copPed, 2470, -1688, 13.5)
+            end
             mock.advanceTime(500)
-            assert_eq(getActivePoliceCount(), 0, "COOLDOWN unit beyond 340m must despawn")
+            assert_true(isPoliceVehicle(survivingVeh), "unit at 380m must survive during COOLDOWN (despawn = 420m)")
+
+            -- Move wanted beyond 420m (2470 -> 2905 = 435m > 420m) -> surviving unit finally despawns cleanly
+            setElementPosition(wanted, 2905, -1688, 13.5)
+            setElementPosition(nearbyCoop, 2905, -1688, 13.5)
+            mock.advanceTime(500)
+            assert_false(isPoliceVehicle(survivingVeh), "COOLDOWN unit beyond 420m must despawn")
         end
     )
 
-    it("[W2-2 R1] prevents SEARCH spawn/despawn loop when player is ~0.9R from LKP at 4* (<=300m, survives 3+ ticks)",
+    it("[W2-2 R1] prevents SEARCH spawn/despawn loop when player is ~0.9R from LKP at 4* (<=250m, survives 3+ ticks)",
         function()
-            -- 4* SEARCH radius R = 260m (rim 195..299m). Ring at 260m around LKP (2495, -1688).
+            -- 4* SEARCH radius R = 380m (rim 285..437m). Ring at 380m around LKP (2495, -1688).
             installMocks({
-                extraRings = { { cx = 2495, cy = -1688, radius = 260, count = 24 } },
+                extraRings = { { cx = 2495, cy = -1688, radius = 380, count = 24 } },
             })
             loadServerMain()
 
@@ -1850,7 +1925,7 @@ describe("gtasa_police :: server adapter integration", function()
             setWantedLevel(wanted, 4, "test_search_edge")
             mock.advanceTime(500)
 
-            -- Advance past 10s arrival grace -> enters SEARCH around LKP (2495, -1688) with R=260m
+            -- Advance past 10s arrival grace -> enters SEARCH around LKP (2495, -1688) with R=380m
             mock.advanceTime(10000)
             local sawSearch = false
             for _, event in ipairs(mock.getClientEvents()) do
@@ -1861,8 +1936,8 @@ describe("gtasa_police :: server adapter integration", function()
             end
             assert_true(sawSearch, "after 10s arrival grace without LOS, target must enter SEARCH")
 
-            -- Move wanted to ~0.9R East of LKP (234m < 260m -> still in SEARCH; opposite West rim is 494m > 340m!)
-            setElementPosition(wanted, 2495 + 234, -1688, 13.5)
+            -- Move wanted to ~0.9R East of LKP (342m < 380m -> still in SEARCH; opposite West rim is 722m > 420m!)
+            setElementPosition(wanted, 2495 + 342, -1688, 13.5)
 
             -- Destroy all existing units so SEARCH must spawn fresh rim units
             for _, veh in ipairs(getElementsByType("vehicle")) do
@@ -1875,7 +1950,7 @@ describe("gtasa_police :: server adapter integration", function()
             end
             assert_eq(getActivePoliceCount(), 0)
 
-            -- Spawn tick: every new SEARCH unit MUST be <= 300m from the displaced player (and >= 110m)
+            -- Spawn tick: every new SEARCH unit MUST be <= 250m from the displaced player (and >= 110m)
             mock.advanceTime(500)
             local spawned = {}
             local wx, wy = getElementPosition(wanted)
@@ -1885,14 +1960,14 @@ describe("gtasa_police :: server adapter integration", function()
                     local vx, vy = getElementPosition(veh)
                     local distLkp = GtasaPoliceData.dist2D(vx, vy, 2495, -1688)
                     assert_true(
-                        distLkp >= 0.75 * 260 and distLkp <= 1.15 * 260,
+                        distLkp >= 0.75 * 380 and distLkp <= 1.15 * 380,
                         "SEARCH unit must spawn on LKP rim [0.75R, 1.15R] (got " .. tostring(distLkp) .. "m)"
                     )
                     local dPlayer = GtasaPoliceData.dist2D(vx, vy, wx, wy)
                     assert_true(dPlayer >= 110, "SEARCH unit must stay >= 110m from player")
                     assert_true(
-                        dPlayer <= 300,
-                        "SEARCH unit must stay <= 300m from displaced player (got " .. tostring(dPlayer) .. "m)"
+                        dPlayer <= 250,
+                        "SEARCH unit must stay <= 250m from displaced player (got " .. tostring(dPlayer) .. "m)"
                     )
                 end
             end
@@ -3127,8 +3202,8 @@ describe("gtasa_police :: server adapter integration", function()
             setWantedLevel(p, 2, "reset_for_r15")
 
             -- 2) R1-15: New crime updates LKP to new player position & resets COOLDOWN -> ACTIVE_PURSUIT
-            mock.advanceTime(10500) -- enters SEARCH
-            setElementPosition(p, 2750, -1688, 13.5) -- exits 170m Search Zone -> COOLDOWN
+            mock.advanceTime(10500) -- enters SEARCH (2* R = 260m)
+            setElementPosition(p, 2780, -1688, 13.5) -- exits 260m Search Zone (285m > 260m) -> COOLDOWN
             mock.advanceTime(500)
             setElementPosition(p, 2850, -1688, 13.5)
             addCrime(p, "rob_ammu_nation")
@@ -3716,6 +3791,122 @@ describe("gtasa_police :: server adapter integration", function()
                 getWantedLevel(p),
                 0,
                 "1* COOLDOWN (20s) hidden at 1.75x after 4s must finish within 14s (well under 20s)"
+            )
+        end
+    )
+
+    it("[P3] spawns max 1 COOLDOWN_SCOUT ahead (140..250m) with street patrol and renews waypoints at <22m",
+        function()
+            -- Main ring around initial LKP (2495, -1688), plus a 190m ring around COOLDOWN escape area (3200, -1688)
+            installMocks({
+                centerX = 2495,
+                centerY = -1688,
+                ringRadius = 115,
+                nodeCount = 16,
+                extraRings = {
+                    { cx = 3200, cy = -1688, radius = 190, count = 24 },
+                },
+            })
+            loadServerMain()
+
+            local p = mock.createPlayer("ScoutEvader", "SERP3SC", { pos = { 2495, -1688, 13.5 } })
+            local car = createVehicle(411, 2495, -1688, 13.5, 0, 0, 270) -- Facing East
+            warpPedIntoVehicle(p, car, 0)
+            setWantedLevel(p, 2, "test_cooldown_scout") -- 2* R = 260m
+            mock.advanceTime(500)
+
+            -- Enter SEARCH after 10s arrival grace
+            mock.advanceTime(10000)
+
+            -- Escape far East to (3200, -1688) moving East at 36 km/h (vx = 0.2) -> enters COOLDOWN,
+            -- old units >420m away despawn, leaving 0 units within 260m -> spawns 1 COOLDOWN_SCOUT ahead!
+            setElementPosition(car, 3200, -1688, 13.5)
+            setElementPosition(p, 3200, -1688, 13.5)
+            setElementVelocity(car, 0.2, 0, 0)
+            setElementRotation(car, 0, 0, 270)
+            mock.clearClientEvents()
+            mock.advanceTime(500)
+
+            assert_eq(
+                getActivePoliceCount(),
+                1,
+                "COOLDOWN with 0 units within 260m must spawn exactly 1 COOLDOWN_SCOUT"
+            )
+
+            -- Subsequent ticks must NEVER spawn a 2nd scout while 1 unit is within 260m
+            mock.advanceTime(500)
+            mock.advanceTime(500)
+            assert_eq(getActivePoliceCount(), 1, "COOLDOWN must not spawn a 2nd scout while 1 unit is within 260m")
+
+            local scoutVeh = nil
+            for _, v in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(v) then
+                    scoutVeh = v
+                    break
+                end
+            end
+            assert_not_nil(scoutVeh, "expected spawned COOLDOWN_SCOUT vehicle")
+            local sx, sy = getElementPosition(scoutVeh)
+            local distToPlayer = GtasaPoliceData.dist2D(sx, sy, 3200, -1688)
+            assert_true(
+                distToPlayer >= 140 and distToPlayer <= 250,
+                "COOLDOWN_SCOUT must spawn within 140..250m of player (got " .. tostring(distToPlayer) .. "m)"
+            )
+            local dotAhead = (sx - 3200) / distToPlayer -- Moving East (+1, 0)
+            assert_true(dotAhead > 0.35, "COOLDOWN_SCOUT must spawn in frontal half-plane ahead of player")
+
+            -- Inspect sync payload: role=SEARCHER, 4..6 patrol waypoints via getNextNode, never player's real position
+            local scoutPayload = nil
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicle == scoutVeh then
+                    scoutPayload = ev.args[1]
+                end
+            end
+            assert_not_nil(scoutPayload, "COOLDOWN_SCOUT must emit policeSyncState")
+            assert_eq(scoutPayload.role, "SEARCHER")
+            assert_eq(scoutPayload.pursuitPhase, "COOLDOWN")
+            assert_true(
+                type(scoutPayload.waypoints) == "table"
+                    and #scoutPayload.waypoints >= 4
+                    and #scoutPayload.waypoints <= 6,
+                "COOLDOWN_SCOUT must receive 4..6 street patrol waypoints"
+            )
+            assert_true(
+                GtasaPoliceData.dist2D(scoutPayload.lkpX, scoutPayload.lkpY, 3200, -1688) > 30.0,
+                "COOLDOWN_SCOUT must NOT know or route to the player's real position"
+            )
+            for i = 1, #scoutPayload.waypoints do
+                local wp = scoutPayload.waypoints[i]
+                assert_true(
+                    GtasaPoliceData.dist2D(wp.x, wp.y, 3200, -1688) > 30.0,
+                    "COOLDOWN_SCOUT patrol waypoints must stay on nearby streets, not player coords"
+                )
+            end
+
+            -- Move scout to < 22m (20m) from its searchTargetNode -> server immediately renews patrol waypoints!
+            local oldGoalX, oldGoalY = scoutPayload.lkpX, scoutPayload.lkpY
+            local scoutCop = getVehicleOccupant(scoutVeh, 0)
+            mock.setElementSyncer(scoutVeh, p)
+            if scoutCop then mock.setElementSyncer(scoutCop, p) end
+            setElementPosition(scoutVeh, oldGoalX + 19.0, oldGoalY, 13.5)
+            if scoutCop then setElementPosition(scoutCop, oldGoalX + 19.0, oldGoalY, 13.5) end
+            mock.clearClientEvents()
+            mock.advanceTime(500)
+
+            local renewedPayload = nil
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicle == scoutVeh then
+                    renewedPayload = ev.args[1]
+                end
+            end
+            assert_not_nil(renewedPayload, "approaching <22m of patrol end must immediately renew patrol route")
+            assert_true(
+                type(renewedPayload.waypoints) == "table" and #renewedPayload.waypoints >= 4,
+                "renewed COOLDOWN patrol must provide fresh waypoints"
+            )
+            assert_true(
+                GtasaPoliceData.dist2D(renewedPayload.lkpX, renewedPayload.lkpY, oldGoalX, oldGoalY) > 10.0,
+                "renewed COOLDOWN patrol target must advance beyond reached node"
             )
         end
     )
@@ -5996,6 +6187,150 @@ describe("gtasa_police :: client Syncer controller", function()
             end
             assert_false(sawA, "stealth player A at 55m must remain undetected")
             assert_true(sawB, "non-stealth coop player B at 55m must still be detected normally")
+        end
+    )
+
+    it("[P3] keeps 9m waypoint reach (no corner cutting), holds handbrake without reverse <=2.5 km/h, rolls at LKP",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+            local losClear = false
+
+            _G.localPlayer = mock.createPlayer("LocalP3", "SERP3CL", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+                return true
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+                return true
+            end
+            _G.isLineOfSightClear = function() return losClear end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) WAYPOINT_REACH_DIST = 9.0 + no premature waypointIndex overwrite before 9m:
+            -- Cruiser at (100, 100) facing North, wp1 at (100, 111) (11m >= 9m, < 14m), wp2 at (140, 111) (East).
+            -- Building blocks string-pull to wp2. Cruiser MUST keep wp1 and steer North (not cut corner East!).
+            local suspect = mock.createPlayer("P3Target", "SERP3T", { pos = { 300, 300, 13.5 } })
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            mock.setProcessLineOfSightHandler(function(_sx, _sy, _sz, ex)
+                if ex > 125 then
+                    return true, 115, 105, 13.95, nil, 0, -1, 0 -- blocks string-pull to wp2
+                end
+                return false
+            end)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                lkpX = 140,
+                lkpY = 111,
+                lkpZ = 13.5,
+                waypoints = {
+                    { id = 1, x = 100, y = 111, z = 13.5 },
+                    { id = 2, x = 140, y = 111, z = 13.5 },
+                },
+            })
+
+            setElementVelocity(cruiser, 0, 0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[cop]["vehicle_right"] or 0,
+                0,
+                1e-4,
+                "wp1 at 11m (>=9m) must NOT be skipped prematurely (no corner cutting)"
+            )
+            assert_near(analogControls[cop]["vehicle_left"] or 0, 0, 1e-4)
+
+            -- Advance to (100, 104) -> 7m from wp1 (< 9m): now skips wp1 and turns East (vehicle_right > 0.5)!
+            setElementPosition(cruiser, 100, 104, 13.5)
+            setElementPosition(cop, 100, 104, 13.5)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop]["vehicle_right"] or 0) > 0.5,
+                "wp1 at 7m (<9m) must advance to wp2 and turn East"
+            )
+
+            -- 2) Brake hold without accidental reverse when speedKmh <= 2.5 vs braking when speedKmh > 2.5:
+            -- All rays blocked -> cs.allBlocked == true -> driveMode == "brake", targetKmh == 0.0
+            mock.setProcessLineOfSightHandler(function()
+                return true, 100, 104.5, 13.85, nil, 0, -1, 0
+            end)
+            setElementVelocity(cruiser, 0, 0, 0) -- 0 km/h (<= 2.5)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(controls[cop]["handbrake"] == true, "stopped brake hold (<=2.5 km/h) must engage handbrake")
+            assert_near(
+                analogControls[cop]["brake_reverse"] or 0,
+                0,
+                1e-4,
+                "stopped brake hold (<=2.5 km/h) must NEVER press brake_reverse > 0"
+            )
+            assert_near(analogControls[cop]["accelerate"] or 0, 0, 1e-4)
+
+            -- Same brake condition while moving at 36 km/h (> 2.5 km/h) -> applies brake_reverse = 0.8 (no handbrake)
+            setElementVelocity(cruiser, 0, 0.2, 0) -- 36 km/h
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_false(controls[cop]["handbrake"] == true, "moving brake (>2.5 km/h) should not lock handbrake")
+            assert_near(
+                analogControls[cop]["brake_reverse"] or 0,
+                0.8,
+                1e-4,
+                "moving brake (>2.5 km/h) must apply brake_reverse = 0.8"
+            )
+
+            -- 3) Anti-stall at LKP: usingLkp, not hasWaypoints, distToNav < 12 -> roll slowly forward (<25 km/h)
+            mock.setProcessLineOfSightHandler(function() return false end)
+            local cruiser2 = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            local cop2 = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop2, cruiser2, 0)
+            syncerMap[cruiser] = false
+            syncerMap[cruiser2] = true
+            setElementVelocity(cruiser2, 0, 0.05, 0) -- 9 km/h (< 25 km/h)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop2,
+                vehicle = cruiser2,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                lkpX = 100,
+                lkpY = 95, -- 5m behind (< 12m distToNav)
+                lkpZ = 13.5,
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop2]["accelerate"] or 0) > 0.2,
+                "usingLkp without waypoints at <12m must keep rolling slowly forward while speed < 25 km/h"
+            )
+            assert_near(analogControls[cop2]["brake_reverse"] or 0, 0, 1e-4)
+            assert_false(controls[cop2]["handbrake"] == true)
+            assert_near(analogControls[cop2]["vehicle_left"] or 0, 0, 1e-4)
+            assert_near(analogControls[cop2]["vehicle_right"] or 0, 0, 1e-4)
+            mock.setProcessLineOfSightHandler(nil)
         end
     )
 end)

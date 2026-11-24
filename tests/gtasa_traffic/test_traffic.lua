@@ -681,6 +681,62 @@ describe("gtasa_traffic :: s_traffic_logic", function()
         assert_true(slice[2].oneWay)
         assert_eq(slice[2].tl, 2)
     end)
+
+    it("P2: excludes flags=1 nodes from civilian spawn and passes excludeEmergency in buildWaypointSlice", function()
+        local players = { { x = 0, y = 0 } }
+        local mixedCandidates = {
+            { id = 1, x = 100, y = 0, z = 10, flags = 1 },
+            { id = 2, x = 110, y = 0, z = 10, flags = 0 },
+            { id = 3, x = 120, y = 0, z = 10, flags = 1 },
+            { id = 4, x = 130, y = 0, z = 10 }, -- nil flags treated as 0
+        }
+        local filtered = Logic.filterSpawnCandidates(mixedCandidates, players, 80, 190)
+        assert_eq(#filtered, 2)
+        assert_eq(filtered[1].id, 2)
+        assert_eq(filtered[2].id, 4)
+
+        -- Fallback when all valid-distance candidates have flags ~= 0
+        local onlyEmerg = {
+            { id = 10, x = 100, y = 0, z = 10, flags = 1 },
+            { id = 11, x = 110, y = 0, z = 10, flags = 1 },
+        }
+        local fallbackFiltered = Logic.filterSpawnCandidates(onlyEmerg, players, 80, 190)
+        assert_eq(#fallbackFiltered, 2)
+
+        -- pickSpawnNode prefers flags==0 over flags==1 when both are unblocked
+        local picked = Logic.pickSpawnNode(mixedCandidates, {}, 14, 1)
+        assert_not_nil(picked)
+        assert_eq(picked.id, 2)
+
+        -- pickSpawnNode falls back to flags==1 if all normal candidates are blocked
+        local pickedFallback = Logic.pickSpawnNode(
+            {
+                { id = 21, x = 100, y = 0, z = 10, flags = 1 },
+                { id = 22, x = 120, y = 0, z = 10, flags = 0 },
+            },
+            { { x = 121, y = 0 } },
+            14,
+            1
+        )
+        assert_not_nil(pickedFallback)
+        assert_eq(pickedFallback.id, 21)
+
+        -- buildWaypointSlice passes { excludeEmergency = true } to navApi.getNextNode
+        local seenOpts = {}
+        local navApi = {
+            getNodeById = function(_t, id)
+                return { id = id, x = id * 50, y = 0, z = 10, lanes = 2, speed = 1, flags = 0 }
+            end,
+            getNextNode = function(_t, curId, _prevId, _heading, opts)
+                seenOpts[#seenOpts + 1] = opts
+                return { id = curId + 1, x = (curId + 1) * 50, y = 0, z = 10, lanes = 2, speed = 1, flags = 0 }
+            end,
+        }
+        local slice = Logic.buildWaypointSlice(navApi, 1, nil, 270, 3)
+        assert_eq(#slice, 3)
+        assert_eq(#seenOpts, 3)
+        assert_true(type(seenOpts[1]) == "table" and seenOpts[1].excludeEmergency == true)
+    end)
 end)
 
 -- ============================================================================
@@ -1452,6 +1508,55 @@ describe("gtasa_traffic :: server s_main", function()
             assert_eq(getElementHealth(peds[i]), 70)
         end
     end)
+
+    it("P2: spawns civilian traffic on flags==0 nodes when available and forwards excludeEmergency opts", function()
+        local nodesById = {
+            [1] = {
+                id = 1, type = "vehicle", x = 2595, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 1, neighbors = { 3 },
+            },
+            [2] = {
+                id = 2, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 3 },
+            },
+            [3] = {
+                id = 3, type = "vehicle", x = 2655, y = -1688, z = 13.5,
+                lanes = 2, speed = 1, flags = 0, neighbors = { 2 },
+            },
+        }
+        installCoreAndNavMocks({
+            traffic_density = 0.05,
+            nodesById = nodesById,
+            orderedNodes = { nodesById[1], nodesById[2] },
+        })
+        local seenGetNextOpts = {}
+        mock.registerExport("gtasa_nav", "getNextNode", function(_nodeType, curId, prevId, _heading, opts)
+            seenGetNextOpts[#seenGetNextOpts + 1] = opts
+            local cur = nodesById[curId]
+            if not cur or not cur.neighbors then
+                return nil
+            end
+            for i = 1, #cur.neighbors do
+                local nid = cur.neighbors[i]
+                if nid ~= prevId and nodesById[nid] then
+                    return nodesById[nid]
+                end
+            end
+            return nodesById[cur.neighbors[1]]
+        end)
+
+        mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
+        loadTrafficServer()
+        mock.advanceTime(1000)
+
+        assert_eq(getActiveTrafficCount(), 1)
+        local veh = getElementsByType("vehicle")[1]
+        local vx, _ = getElementPosition(veh)
+        -- Must spawn at node 2 (x = 2615, flags = 0), NOT node 1 (x = 2595, flags = 1)
+        assert_near(vx, 2615, 3.0)
+        assert_true(#seenGetNextOpts >= 1)
+        assert_true(type(seenGetNextOpts[1]) == "table" and seenGetNextOpts[1].excludeEmergency == true)
+    end)
 end)
 
 -- ============================================================================
@@ -1836,6 +1941,398 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         setElementPosition(target, 0, 1.0, 10)
         mock.advanceTime(300)
         assert_true(controls[ped].fire)
+    end)
+
+    it("P2: recovery skips red light/queue, triggers on >2s static block, caps at 2, and cleans up", function()
+        -- Helper to count processLineOfSight calls grouped by ignoredElement (vehicle) per tick
+        local raysByVeh = {}
+        local rayHandler = nil
+        _G.processLineOfSight = function(sx, sy, sz, ex, ey, ez, cb, cv, cp, co, cd, st, ic, sht, ignEl)
+            if ignEl ~= nil then
+                raysByVeh[ignEl] = (raysByVeh[ignEl] or 0) + 1
+            end
+            if rayHandler then
+                return rayHandler(sx, sy, sz, ex, ey, ez, ignEl, cb, cv, cp, co, cd, st, ic, sht)
+            end
+            return false
+        end
+
+        -- 1) Red light + red-light queue: Car A stopped at red light, Car B queued behind Car A
+        local vehA = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local pedA = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(pedA, vehA, 0)
+        syncerMap[pedA] = true
+
+        local vehB = createVehicle(405, 0, -10, 10, 0, 0, 0)
+        local pedB = createPed(14, 0, -10, 10, 0)
+        warpPedIntoVehicle(pedB, vehB, 0)
+        syncerMap[pedB] = true
+
+        setTrafficLightState(2) -- N-S red
+        setElementVelocity(vehA, 0, 0, 0)
+        setElementVelocity(vehB, 0, 0, 0)
+        rayHandler = function(_sx, _sy, _sz, ex, ey, ez, ignEl)
+            if ignEl == vehB then
+                -- Center ray of Car B hits Car A stopped at the light
+                return true, ex, ey, ez, vehA, 0, -1, 0
+            end
+            return false
+        end
+
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = pedA,
+            vehicle = vehA,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 12, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+                { id = 2, nodeId = 2, x = 0, y = 50, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+            },
+        })
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = pedB,
+            vehicle = vehB,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 12, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+                { id = 2, nodeId = 2, x = 0, y = 50, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+            },
+        })
+
+        -- Wait 6s (40 ticks) at red light -> NEITHER Car A nor queued Car B activates 5-ray recovery or reverses
+        for _ = 1, 40 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+            assert_true((raysByVeh[vehA] or 0) == 0, "car stopped at red light must not cast recovery rays")
+            assert_true(
+                (raysByVeh[vehB] or 0) <= 3,
+                "car queued behind red light must stay on <=3 rays, never 5-ray recovery"
+            )
+        end
+        assert_eq(analogControls[pedA].brake_reverse, 0)
+        assert_true(controls[pedA].handbrake)
+        assert_eq(analogControls[pedB].brake_reverse, 0, "queued car at red light must never reverse")
+        assert_true(controls[pedB].handbrake)
+
+        -- Destroy Car A & B cleanly before next scenario
+        destroyElement(pedA)
+        destroyElement(vehA)
+        destroyElement(pedB)
+        destroyElement(vehB)
+
+        -- 2) Static obstacle block > 2000ms + Hard Cap of 2 concurrent recovery vehicles + syncer loss cleanup
+        setTrafficLightState(0) -- green
+        local v1 = createVehicle(405, 100, 0, 10, 0, 0, 0)
+        local p1 = createPed(7, 100, 0, 10, 0)
+        warpPedIntoVehicle(p1, v1, 0)
+        syncerMap[p1] = true
+
+        local v2 = createVehicle(405, 200, 0, 10, 0, 0, 0)
+        local p2 = createPed(7, 200, 0, 10, 0)
+        warpPedIntoVehicle(p2, v2, 0)
+        syncerMap[p2] = true
+
+        local v3 = createVehicle(405, 300, 0, 10, 0, 0, 0)
+        local p3 = createPed(7, 300, 0, 10, 0)
+        warpPedIntoVehicle(p3, v3, 0)
+        syncerMap[p3] = true
+
+        setElementVelocity(v1, 0, 0, 0)
+        setElementVelocity(v2, 0, 0, 0)
+        setElementVelocity(v3, 0, 0, 0)
+
+        -- Static wall hit 4m ahead on frontal rays; rear ray (ey < sy) is clear
+        rayHandler = function(sx, sy, _sz, _ex, ey, ez)
+            if ey < sy then
+                return false -- rear clear
+            end
+            return true, sx, sy + 2.0, ez, nil, 0, -1, 0
+        end
+
+        local function sendCruise(ped, veh, x)
+            triggerEvent("gtasa:npcSyncState", resourceRoot, {
+                ped = ped,
+                vehicle = veh,
+                mode = "cruise",
+                waypoints = {
+                    { id = 1, nodeId = 1, x = x, y = 60, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                },
+            })
+        end
+        sendCruise(p1, v1, 100)
+        sendCruise(p2, v2, 200)
+        sendCruise(p3, v3, 300)
+
+        -- After 10 ticks (1500ms < 2000ms): NO vehicle should have 5-ray recovery active
+        for _ = 1, 10 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true((raysByVeh[v1] or 0) <= 3, "v1 must not enter 5-ray recovery before 2000ms")
+        assert_true((raysByVeh[v2] or 0) <= 3, "v2 must not enter 5-ray recovery before 2000ms")
+        assert_true((raysByVeh[v3] or 0) <= 3, "v3 must not enter 5-ray recovery before 2000ms")
+
+        -- Past 2000ms (6 ticks = 900ms, total 2400ms): EXACTLY 2 cars in 5-ray recovery, 3rd stays <= 3
+        for _ = 1, 6 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        local recoveringCount = 0
+        local recoveringPeds = {}
+        local nonRecoveringVeh = nil
+        local pairsList = { { p1, v1 }, { p2, v2 }, { p3, v3 } }
+        for i = 1, #pairsList do
+            local pr = pairsList[i]
+            local count = raysByVeh[pr[2]] or 0
+            if count >= 5 then
+                recoveringCount = recoveringCount + 1
+                recoveringPeds[#recoveringPeds + 1] = pr[1]
+            else
+                nonRecoveringVeh = pr[2]
+            end
+        end
+        assert_eq(recoveringCount, 2, "MAX_CONCURRENT_RECOVERY must cap simultaneous recovering vehicles at 2")
+        assert_not_nil(nonRecoveringVeh)
+        assert_true(
+            (raysByVeh[nonRecoveringVeh] or 0) <= 3,
+            "3rd vehicle must remain on <=3 ray mode while cap is full"
+        )
+
+        -- Lose syncer on one recovering ped -> frees its recovery slot so the 3rd vehicle can enter recovery!
+        syncerMap[recoveringPeds[1]] = false
+        raysByVeh = {}
+        mock.advanceTime(150)
+        assert_true(
+            (raysByVeh[nonRecoveringVeh] or 0) >= 5,
+            "3rd vehicle must acquire freed recovery slot after syncer loss cleanup"
+        )
+
+        -- Rear obstacle < 2.0m during reverse aborts reverse immediately into forward recovery
+        local nonRecoveringPed = nil
+        for i = 1, #pairsList do
+            if pairsList[i][2] == nonRecoveringVeh then
+                nonRecoveringPed = pairsList[i][1]
+                break
+            end
+        end
+        rayHandler = function(sx, sy, _sz, _ex, ey, ez)
+            if ey < sy then
+                return true, sx, sy - 1.0, ez, nil, 0, 1, 0 -- rear wall 1m behind bumper (< 2.0m)
+            end
+            return true, sx, sy + 2.0, ez, nil, 0, -1, 0
+        end
+        mock.advanceTime(150)
+        assert_true(
+            (analogControls[nonRecoveringPed].accelerate or 0) > 0,
+            "rear obstacle <2.0m must abort recovery reverse into forward phase"
+        )
+
+        -- Displacing a recovering vehicle >= 8.0m with clear front exits recovery back to <= 3 rays
+        rayHandler = function()
+            return false
+        end
+        local nrx, _, nrz = getElementPosition(nonRecoveringVeh)
+        setElementPosition(nonRecoveringVeh, nrx, 10.0, nrz) -- 10m displacement >= 8.0m
+        setElementVelocity(nonRecoveringVeh, 0, 0.1, 0)
+        raysByVeh = {}
+        mock.advanceTime(150)
+        -- First clear tick detects >= 8.0m displacement and exits recovery; next tick runs standard 3-ray cruise
+        raysByVeh = {}
+        mock.advanceTime(150)
+        assert_true(
+            (raysByVeh[nonRecoveringVeh] or 0) <= 3,
+            "vehicle displaced >= 8.0m clear must exit recovery back to 3-ray cruise"
+        )
+    end)
+
+    it("P2: triggers recovery for non-light vehicle after >4500ms and for flee vehicle after >1200ms", function()
+        local raysByVeh = {}
+        local blockerVeh = createVehicle(411, 0, 8, 10, 0, 0, 0)
+        local blockerDriver = createPed(14, 0, 8, 10, 0)
+        warpPedIntoVehicle(blockerDriver, blockerVeh, 0)
+        setElementVelocity(blockerVeh, 0, 0, 0)
+
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        syncerMap[ped] = true
+        setElementVelocity(veh, 0, 0, 0)
+
+        _G.processLineOfSight = function(sx, sy, _sz, _ex, ey, ez, _cb, _cv, _cp, _co, _cd, _st, _ic, _sht, ignEl)
+            if ignEl ~= nil then
+                raysByVeh[ignEl] = (raysByVeh[ignEl] or 0) + 1
+            end
+            if ey < sy then
+                return false
+            end
+            return true, sx, sy + 2.0, ez, blockerVeh, 0, -1, 0
+        end
+
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 80, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+            },
+        })
+
+        -- At 3600ms (24 ticks, < 4500ms): must NOT activate 5-ray recovery for stopped occupied vehicle ahead
+        for _ = 1, 24 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true((raysByVeh[veh] or 0) <= 3, "must NOT enter 5-ray recovery before 4500ms behind occupied vehicle")
+
+        -- After > 4500ms (10 more ticks = 1500ms, total 5100ms): MUST activate 5-ray recovery!
+        for _ = 1, 10 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true(
+            (raysByVeh[veh] or 0) >= 5,
+            "must enter 5-ray recovery after >4500ms behind non-light stopped vehicle"
+        )
+
+        -- Switch mode to flee (in vehicle): resets old slot and triggers recovery after >1200ms stuck
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "flee",
+            threatX = 0,
+            threatY = -10,
+            waypoints = {},
+        })
+        -- First 6 ticks (900ms < 1200ms): <= 3 rays
+        for _ = 1, 6 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true((raysByVeh[veh] or 0) <= 3, "flee vehicle must not enter recovery before 1200ms")
+
+        -- Next 5 ticks (+750ms -> 1650ms > 1200ms): >= 5 rays
+        for _ = 1, 5 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true((raysByVeh[veh] or 0) >= 5, "flee vehicle stuck >1200ms must enter 5-ray recovery")
+    end)
+
+    it("P2: treats stopped vehicle with remote/player driver ahead as red-light queue up to 90m", function()
+        local raysByVeh = {}
+        local remoteDriver = mock.createPlayer("RemoteDriver", "SER_REM", { pos = { 0, 8, 10 } })
+        local remoteVeh = createVehicle(411, 0, 8, 10, 0, 0, 0)
+        warpPedIntoVehicle(remoteDriver, remoteVeh, 0)
+        setElementVelocity(remoteVeh, 0, 0, 0)
+
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        syncerMap[ped] = true
+        setElementVelocity(veh, 0, 0, 0)
+
+        _G.processLineOfSight = function(sx, sy, _sz, _ex, ey, ez, _cb, _cv, _cp, _co, _cd, _st, _ic, _sht, ignEl)
+            if ignEl ~= nil then
+                raysByVeh[ignEl] = (raysByVeh[ignEl] or 0) + 1
+            end
+            if ey < sy then
+                return false
+            end
+            return true, sx, sy + 2.0, ez, remoteVeh, 0, -1, 0
+        end
+
+        setTrafficLightState(2) -- N-S red
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 25, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                { id = 2, nodeId = 2, x = 0, y = 45, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                { id = 3, nodeId = 3, x = 0, y = 65, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+            },
+        })
+
+        -- Wait 6.0s (> 4500ms) behind remote/player car with red light ~65m ahead: must NOT trigger 5-ray recovery
+        for _ = 1, 40 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+            assert_true(
+                (raysByVeh[veh] or 0) <= 3,
+                "car queued behind remote/player vehicle with red light at ~65m must never activate 5-ray recovery"
+            )
+        end
+        assert_eq(analogControls[ped].accelerate, 0)
+        assert_eq(analogControls[ped].brake_reverse, 0)
+        assert_true(controls[ped].handbrake)
+
+        -- Once light turns green (state 0), remaining blocked > 4500ms activates 5-ray recovery
+        setTrafficLightState(0)
+        for _ = 1, 34 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true(
+            (raysByVeh[veh] or 0) >= 5,
+            "after red light turns green, vehicle still blocked >4500ms must enter 5-ray recovery"
+        )
+    end)
+
+    it("P2: evaluates only the first signalized waypoint within 90m in isVehicleBlockedAtLight", function()
+        local raysByVeh = {}
+        local remoteDriver = mock.createPlayer("RemoteDriver2", "SER_REM2", { pos = { 0, 8, 10 } })
+        local remoteVeh = createVehicle(411, 0, 8, 10, 0, 0, 0)
+        warpPedIntoVehicle(remoteDriver, remoteVeh, 0)
+        setElementVelocity(remoteVeh, 0, 0, 0)
+
+        local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+        local ped = createPed(7, 0, 0, 10, 0)
+        warpPedIntoVehicle(ped, veh, 0)
+        syncerMap[ped] = true
+        setElementVelocity(veh, 0, 0, 0)
+
+        _G.processLineOfSight = function(sx, sy, _sz, _ex, ey, ez, _cb, _cv, _cp, _co, _cd, _st, _ic, _sht, ignEl)
+            if ignEl ~= nil then
+                raysByVeh[ignEl] = (raysByVeh[ignEl] or 0) + 1
+            end
+            if ey < sy then
+                return false
+            end
+            return true, sx, sy + 2.0, ez, remoteVeh, 0, -1, 0
+        end
+
+        -- State 0: N/S (tl=1) is GREEN, E/W (tl=2) is RED
+        setTrafficLightState(0)
+        triggerEvent("gtasa:npcSyncState", resourceRoot, {
+            ped = ped,
+            vehicle = veh,
+            mode = "cruise",
+            waypoints = {
+                { id = 1, nodeId = 1, x = 0, y = 40, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+                { id = 2, nodeId = 2, x = 0, y = 70, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 2 },
+            },
+        })
+
+        -- Wait 4.5s (30 * 150ms): <= 4500ms, still <= 3 rays
+        for _ = 1, 30 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true(
+            (raysByVeh[veh] or 0) <= 3,
+            "must NOT enter 5-ray recovery at <= 4500ms behind remote/player vehicle"
+        )
+
+        -- Wait past > 4500ms (+4 * 150ms = 5100ms): first signal (tl=1 at 40m) is green,
+        -- so must NOT block on second (tl=2 at 70m)
+        for _ = 1, 4 do
+            raysByVeh = {}
+            mock.advanceTime(150)
+        end
+        assert_true(
+            (raysByVeh[veh] or 0) >= 5,
+            "when first signalized waypoint (tl=1 at ~40m) is green, "
+                .. "must enter 5-ray recovery after >4500ms despite red tl=2 at ~70m"
+        )
     end)
 end)
 

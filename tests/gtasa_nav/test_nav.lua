@@ -544,17 +544,106 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_not_nil(badErr)
     end)
 
-    it("findPath respects one-way edges and allows 3x penalized wrong-way when allowWrongWay=true", function()
-        -- Highway 101(0,0) -> 102(0,100) -> 103(0,200) is strictly one-way North.
-        -- Node 102 also has a long legal return detour to 101 via 105(200,100) -> 106(200,0) -> 101(0,0)
-        -- (detour length = 200 + 100 + 200 = 500m > wrong-way 100m * 3.0 = 300m).
+    it("findNearestNode uses 3D vertical penalty (dz<=6m, score=d2+4*dz) and preserves 2D when z is nil", function()
+        local bridgeText = table.concat({
+            "GTASANAV 1",
+            -- Overpass bridge node directly above (100, 100) at z = 28.5 (15m above ground)
+            "V,10,100.00,100.00,28.50,2,2,0,13",
+            "V,13,150.00,100.00,28.50,2,2,0,10",
+            -- Ground road under the overpass at z = 13.5, 12m away in 2D
+            "V,11,112.00,100.00,13.50,2,1,0,12",
+            "V,12,140.00,100.00,13.50,2,1,0,11",
+            -- Far ground road at z = 14.0, 70m away in 2D vs overpass directly overhead at (0, 0, 30.0)
+            "V,20,0.00,0.00,30.00,2,2,0,",
+            "V,21,70.00,0.00,14.00,2,1,0,",
+            -- Deterministic tie-break nodes (same score, same dz -> lowest id wins)
+            "V,31,500.00,500.00,10.00,2,1,0,",
+            "V,30,520.00,500.00,10.00,2,1,0,",
+            "P,501,100.00,100.00,13.50,1,1,0,",
+        }, "\n")
+        local bGraph = assert(logic.parseGraph(bridgeText, "file"))
+
+        -- Under the overpass at z = 13.5: MUST pick ground road 11 instead of overpass 10 (15m above)
+        local underBridge = logic.findNearestNode(bGraph, "vehicle", 100.0, 100.0, 13.5, 60.0)
+        assert_not_nil(underBridge)
+        assert_eq(underBridge.id, 11)
+
+        -- On top of the overpass at z = 28.5: MUST pick overpass node 10
+        local onBridge = logic.findNearestNode(bGraph, "vehicle", 100.0, 100.0, 28.5, 60.0)
+        assert_not_nil(onBridge)
+        assert_eq(onBridge.id, 10)
+
+        -- Pure 2D query (z == nil): preserves exact 2D distance behavior -> picks node 10 (d2 = 0)
+        local query2D = logic.findNearestNode(bGraph, "vehicle", 100.0, 100.0, nil, 60.0)
+        assert_not_nil(query2D)
+        assert_eq(query2D.id, 10)
+
+        -- Any node within dz <= 6.0m inside radius is preferred over dz > 6.0m even if d2 is larger
+        local preferSameLevel = logic.findNearestNode(bGraph, "vehicle", 0.0, 0.0, 14.0, 100.0)
+        assert_not_nil(preferSameLevel)
+        assert_eq(preferSameLevel.id, 21)
+
+        -- Fallback when NO node within dz <= 6.0m exists in radius: lowest score = d2 + dz * 4.0 wins
+        local highQuery = logic.findNearestNode(bGraph, "vehicle", 100.0, 100.0, 45.0, 60.0)
+        assert_not_nil(highQuery)
+        assert_eq(highQuery.id, 10)
+
+        -- Tie-break at midpoint (510, 500, 10): both 30 and 31 have d2=10, dz=0 -> lower id 30 wins
+        local tieNode = logic.findNearestNode(bGraph, "vehicle", 510.0, 500.0, 10.0, 50.0)
+        assert_not_nil(tieNode)
+        assert_eq(tieNode.id, 30)
+    end)
+
+    it("getNextNode supports opts.excludeEmergency and avoids >115 deg turns when aligned neighbor exists", function()
+        local flagsText = table.concat({
+            "GTASANAV 1",
+            -- Node 1 at (0,0) has emergency straight-North neighbor 2 (flags=1) and normal West neighbor 3 (flags=0)
+            "V,1,0.00,0.00,10.00,2,1,0,2;3",
+            "V,2,0.00,50.00,10.00,2,1,1,1",
+            "V,3,-50.00,0.00,10.00,2,1,0,1",
+            -- Node 4 only connects to emergency node 5 (fallback when all neighbors are flags ~= 0)
+            "V,4,200.00,0.00,10.00,2,1,0,5",
+            "V,5,250.00,0.00,10.00,2,1,1,4",
+            -- Node 10 at (0,200) has extreme U-turn 11 (~169 deg from North) and aligned 12 (~104 deg)
+            "V,10,0.00,200.00,10.00,2,1,0,11;12",
+            "V,11,10.00,150.00,10.00,2,1,0,10",
+            "V,12,-40.00,190.00,10.00,2,1,0,10",
+            "P,501,0.00,0.00,10.00,1,1,0,",
+        }, "\n")
+        local fGraph = assert(logic.parseGraph(flagsText, "file"))
+
+        -- Without opts: North (0 deg) picks node 2 (straight ahead)
+        local defaultNext = logic.getNextNode(fGraph, "vehicle", 1, nil, 0)
+        assert_not_nil(defaultNext)
+        assert_eq(defaultNext.id, 2)
+
+        -- With opts.excludeEmergency = true: avoids flags=1 node 2 and picks normal node 3
+        local civNext = logic.getNextNode(fGraph, "vehicle", 1, nil, 0, { excludeEmergency = true })
+        assert_not_nil(civNext)
+        assert_eq(civNext.id, 3)
+
+        -- Fallback when all neighbors have flags ~= 0: still returns node 5 instead of nil
+        local fallbackNext = logic.getNextNode(fGraph, "vehicle", 4, nil, 270, { excludeEmergency = true })
+        assert_not_nil(fallbackNext)
+        assert_eq(fallbackNext.id, 5)
+
+        -- Extreme turn avoidance: heading North (0 deg), prefers 12 (~104 deg <= 115 deg) over 11 (~169 deg)
+        local alignedNext = logic.getNextNode(fGraph, "vehicle", 10, nil, 0)
+        assert_not_nil(alignedNext)
+        assert_eq(alignedNext.id, 12)
+    end)
+
+    it("findPath applies 5x wrong-way penalty and penalizes abrupt vertical jumps (dz > 6m)", function()
+        -- Highway 101(0,0) -> 102(0,100) -> 103(0,200) is strictly one-way North (100m per segment).
+        -- Node 102 has a 600m legal detour to 101 via 105(250,100) -> 106(250,0) -> 101(0,0)
+        -- (detour length = 250 + 100 + 250 = 600m > wrong-way 100m * 5.0 = 500m).
         local hwText = table.concat({
             "GTASANAV 1",
             "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
             "V,102,0.00,100.00,10.00,2,3,0,103:2:1:0;105:1:0:0",
             "V,103,0.00,200.00,10.00,2,3,0,",
-            "V,105,200.00,100.00,10.00,1,1,0,106:1:0:0",
-            "V,106,200.00,0.00,10.00,1,1,0,101:1:0:0",
+            "V,105,250.00,100.00,10.00,1,1,0,106:1:0:0",
+            "V,106,250.00,0.00,10.00,1,1,0,101:1:0:0",
             "P,501,0.00,0.00,10.00,1,1,0,502",
             "P,502,0.00,50.00,10.00,1,1,0,501",
         }, "\n")
@@ -571,7 +660,7 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(policeFrom103[2], 102)
         assert_eq(policeFrom103[3], 101)
 
-        -- 3) From 102 to 101: normal findPath MUST take the 500m legal detour (102 -> 105 -> 106 -> 101)
+        -- 3) From 102 to 101: normal findPath MUST take the 600m legal detour (102 -> 105 -> 106 -> 101)
         local normalFrom102 = logic.findPath(hwGraph, "vehicle", 102, 101, 50)
         assert_eq(#normalFrom102, 4)
         assert_eq(normalFrom102[1], 102)
@@ -579,27 +668,47 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(normalFrom102[3], 106)
         assert_eq(normalFrom102[4], 101)
 
-        -- 4) From 102 to 101 with allowWrongWay=true: wrong-way costs 100 * 3 = 300 < 500 -> takes 102 -> 101
+        -- 4) From 102 to 101 with allowWrongWay=true: wrong-way costs 100 * 5 = 500 < 600 -> takes 102 -> 101
         local policeFrom102 = logic.findPath(hwGraph, "vehicle", 102, 101, 50, true)
         assert_eq(#policeFrom102, 2)
         assert_eq(policeFrom102[1], 102)
         assert_eq(policeFrom102[2], 101)
 
-        -- 5) When a short legal route exists (< 3x wrong-way distance), allowWrongWay=true still prefers legal!
-        local shortLegalText = table.concat({
+        -- 5) With a 400m legal detour (between 3x=300m and 5x=500m), allowWrongWay=true MUST prefer legal!
+        local midDetourText = table.concat({
             "GTASANAV 1",
             "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
-            "V,102,0.00,100.00,10.00,2,3,0,104:1:0:0",
-            "V,104,40.00,50.00,10.00,1,1,0,101:1:0:0",
+            "V,102,0.00,100.00,10.00,2,3,0,105:1:0:0",
+            "V,105,150.00,100.00,10.00,1,1,0,106:1:0:0",
+            "V,106,150.00,0.00,10.00,1,1,0,101:1:0:0",
             "P,501,0.00,0.00,10.00,1,1,0,",
         }, "\n")
-        local shortLegalGraph = assert(logic.parseGraph(shortLegalText, "file"))
-        -- Legal path 102 -> 104 -> 101 has length ~128m < 300m wrong-way cost
-        local policeShortLegal = logic.findPath(shortLegalGraph, "vehicle", 102, 101, 50, true)
-        assert_eq(#policeShortLegal, 3)
-        assert_eq(policeShortLegal[1], 102)
-        assert_eq(policeShortLegal[2], 104)
-        assert_eq(policeShortLegal[3], 101)
+        local midDetourGraph = assert(logic.parseGraph(midDetourText, "file"))
+        -- Legal path 102 -> 105 -> 106 -> 101 has length 400m < 500m (5x wrong-way cost)
+        local policeMidLegal = logic.findPath(midDetourGraph, "vehicle", 102, 101, 50, true)
+        assert_eq(#policeMidLegal, 4)
+        assert_eq(policeMidLegal[1], 102)
+        assert_eq(policeMidLegal[2], 105)
+        assert_eq(policeMidLegal[3], 106)
+        assert_eq(policeMidLegal[4], 101)
+
+        -- 6) Abrupt vertical jump penalty (dz > 6.0 adds dz * 3.0 to g):
+        --    Route via 2 has 2D length 100m but two 15m vertical jumps (+90m penalty = 190m)
+        --    Route via 3 is flat (dz = 0) with 2D length ~122m < 190m -> MUST pick 1 -> 3 -> 4
+        local zJumpText = table.concat({
+            "GTASANAV 1",
+            "V,1,0.00,0.00,10.00,2,1,0,2;3",
+            "V,2,50.00,0.00,25.00,2,1,0,1;4",
+            "V,3,50.00,35.00,10.00,2,1,0,1;4",
+            "V,4,100.00,0.00,10.00,2,1,0,2;3",
+            "P,501,0.00,0.00,10.00,1,1,0,",
+        }, "\n")
+        local zJumpGraph = assert(logic.parseGraph(zJumpText, "file"))
+        local smoothPath = logic.findPath(zJumpGraph, "vehicle", 1, 4, 50)
+        assert_eq(#smoothPath, 3)
+        assert_eq(smoothPath[1], 1)
+        assert_eq(smoothPath[2], 3)
+        assert_eq(smoothPath[3], 4)
     end)
 end)
 
@@ -634,6 +743,12 @@ describe("gtasa_nav :: s_main.lua lifecycle and MTA exports", function()
         local nextNode = exports.gtasa_nav:getNextNode("ped", 502, 501, nil)
         assert_not_nil(nextNode)
         assert_eq(nextNode.id, 503)
+
+        -- Verify exports.gtasa_nav:getNextNode forwards 5th arg opts (excludeEmergency)
+        -- Node 105 has neighbors 102 (flags=0, South), 104 (flags=0, West), 106 (flags=1, East=270 deg)
+        local nextNoEmerg = exports.gtasa_nav:getNextNode("vehicle", 105, 104, 270, { excludeEmergency = true })
+        assert_not_nil(nextNoEmerg)
+        assert_eq(nextNoEmerg.id, 102)
 
         local path = exports.gtasa_nav:findPath("vehicle", 101, 106, 50)
         assert_eq(#path, 4)

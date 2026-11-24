@@ -4,7 +4,7 @@
 -- luacheck: globals getPedOccupiedVehicle getCameraMatrix
 -- luacheck: globals createBlipAttachedTo setBlipColor
 -- luacheck: globals getTickCount setTimer killTimer isTimer
--- luacheck: globals guiGetScreenSize getPlayerHudComponentProperty dxDrawLine tocolor
+-- luacheck: globals guiGetScreenSize dxDrawLine dxSetAspectRatioAdjustmentEnabled tocolor
 -- luacheck: globals getPoliceMapOverlay
 -- Tactical minimap overlay (flashing police blips, circular Search Zone, toggleable FOV cones)
 -- Strict Lua 5.1.5, cache="false", <oop>false</oop>. Zero raycasts and zero table allocations in onClientRender.
@@ -108,34 +108,19 @@ local function getRadarDiscGeometry(nowMs)
         return radarLayoutCache.cx, radarLayoutCache.cy, radarLayoutCache.rx, radarLayoutCache.ry
     end
 
-    local cx, cy, rx, ry = nil, nil, nil, nil
-    if type(getPlayerHudComponentProperty) == "function" then
-        local px, py = getPlayerHudComponentProperty("radar", "position")
-        local rw, rh = getPlayerHudComponentProperty("radar", "size")
-        if isFinite(px) and isFinite(py) and isFinite(rw) and isFinite(rh)
-            and rw > 10 and rh > 10
-            and px >= 0 and py >= 0 and px < sw and py < sh
-        then
-            cx = px + (rw * 0.5)
-            cy = py + (rh * 0.5)
-            rx = rw * 0.5
-            ry = rh * 0.5
-        end
-    end
-
-    if not cx or not cy or not rx or not ry then
-        -- Proportional fallback in GTA:SA native 640x448 virtual HUD space (94x76 radar aspect)
-        local scaleX = sw / ((GtasaPoliceData and GtasaPoliceData.HUD_VIRTUAL_W) or 640.0)
-        local scaleY = sh / ((GtasaPoliceData and GtasaPoliceData.HUD_VIRTUAL_H) or 448.0)
-        local rw = 94.0 * scaleX
-        local rh = 76.0 * scaleY
-        local px = 40.0 * scaleX
-        local py = sh - (104.0 * scaleY)
-        cx = px + (rw * 0.5)
-        cy = py + (rh * 0.5)
-        rx = rw * 0.5
-        ry = rh * 0.5
-    end
+    -- "radar" is not supported by getPlayerHudComponentProperty in MTA 1.6 (returns false or 0,0).
+    -- Always use GTA:SA's exact 640x448 virtual HUD geometry from CRadar::TransformRadarPointToScreenSpace
+    -- paired with dxSetAspectRatioAdjustmentEnabled(true, 4/3) at draw time.
+    local scaleX = sw / 640.0
+    local scaleY = sh / 448.0
+    local rw = 94.0 * scaleX
+    local rh = 76.0 * scaleY
+    local px = 40.0 * scaleX
+    local py = sh - (104.0 * scaleY)
+    local cx = px + (rw * 0.5)
+    local cy = py + (rh * 0.5)
+    local rx = rw * 0.5
+    local ry = rh * 0.5
 
     radarLayoutCache.screenW = sw
     radarLayoutCache.screenH = sh
@@ -388,7 +373,15 @@ local function renderPoliceRadarOverlay()
         return
     end
 
-    local px, py = getElementPosition(localPlayer)
+    -- CRadar::vec2DRadarOrigin uses the occupied vehicle center when the player is in a vehicle
+    local originElem = localPlayer
+    if type(getPedOccupiedVehicle) == "function" then
+        local veh = getPedOccupiedVehicle(localPlayer)
+        if isElement(veh) then
+            originElem = veh
+        end
+    end
+    local px, py = getElementPosition(originElem)
     if not isFinite(px) or not isFinite(py) then
         return
     end
@@ -404,6 +397,11 @@ local function renderPoliceRadarOverlay()
     local pxPerMeterY = radarRy / radarRange
     local fwdX, fwdY, rightX, rightY = getCameraBasis2D()
 
+    local useAspectAdjust = (type(dxSetAspectRatioAdjustmentEnabled) == "function")
+    if useAspectAdjust then
+        dxSetAspectRatioAdjustmentEnabled(true, 4.0 / 3.0)
+    end
+
     if isSearchPhase(radarState.phase) then
         drawSearchZoneOnRadar(
             nowMs, px, py, fwdX, fwdY, rightX, rightY, rcx, rcy, radarRx, radarRy, pxPerMeterX, pxPerMeterY, radarRange
@@ -413,6 +411,10 @@ local function renderPoliceRadarOverlay()
         drawVisionConesOnRadar(
             px, py, fwdX, fwdY, rightX, rightY, rcx, rcy, radarRx, radarRy, pxPerMeterX, pxPerMeterY, radarRange
         )
+    end
+
+    if useAspectAdjust then
+        dxSetAspectRatioAdjustmentEnabled(false)
     end
 end
 

@@ -267,8 +267,9 @@ local function buildSyntheticGridGraph(centers)
         end
         for i = 1, 16 do
             local angle = (i - 1) * (2 * math.pi / 16)
-            local vx = c.x + math.cos(angle) * 120
-            local vy = c.y + math.sin(angle) * 120
+            local r = c.radius or 120
+            local vx = c.x + math.cos(angle) * r
+            local vy = c.y + math.sin(angle) * r
             local prevV = vIds[((i - 2) % 16) + 1]
             local nextV = vIds[(i % 16) + 1]
             lines[#lines + 1] = string.format(
@@ -868,11 +869,11 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
         end
     )
 
-    it("8) GTA IV 3-phase pursuit: LKP Search Zone, Cooldown zero spawns, full clearance & coop isolation",
+    it("8) GTA IV 3-phase pursuit: LKP Search Zone (320m), COOLDOWN_SCOUT evasion patrol, full clearance & coop",
         function()
             local graphText = buildSyntheticGridGraph({
-                { x = 2495, y = -1688, z = 13.5 },
-                { x = 3100, y = -1688, z = 13.5 },
+                { x = 2495, y = -1688, z = 13.5, radius = 120 },
+                { x = 3100, y = -1688, z = 13.5, radius = 190 },
             })
             mock.setVirtualFile("assets/nav_graph.dat", graphText)
             loadWorldStack()
@@ -900,21 +901,34 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
             setElementPosition(copA, 2515, -1688, 13.5)
             mock.setElementSyncer(copA, pA)
 
-            -- Player B leaves the 210m Search Zone while Player A remains actively pursued
+            -- Player B leaves the 320m Search Zone while Player A remains actively pursued
             setElementPosition(pB, 3100, -1688, 13.5)
             for _ = 1, 12 do
                 mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)
                 mock.advanceTime(1000)
             end
 
-            -- Verify Player B received COOLDOWN and then completes full 3* -> 0* clearance independently
+            -- Verify Player B received COOLDOWN and spawned exactly 1 COOLDOWN_SCOUT unit near B (140..250m)
             local sawBCooldown = false
             for _, ev in ipairs(findClientEventsByName("gtasa:police:evadeStatus")) do
                 if ev.target == pB and ev.args[1].phase == "COOLDOWN" then
                     sawBCooldown = true
                 end
             end
-            assert_true(sawBCooldown, "Player B exiting Search Zone must enter COOLDOWN")
+            assert_true(sawBCooldown, "Player B exiting 320m Search Zone must enter COOLDOWN")
+
+            local scoutsNearB = 0
+            for _, veh in ipairs(getElementsByType("vehicle")) do
+                if exports.gtasa_police:isPoliceVehicle(veh) then
+                    local vx, vy = getElementPosition(veh)
+                    local dB = dist2D(vx, vy, 3100, -1688)
+                    if dB <= 260 then
+                        scoutsNearB = scoutsNearB + 1
+                        assert_true(dB >= 140 and dB <= 250, "COOLDOWN_SCOUT must spawn in 140..250m of Player B")
+                    end
+                end
+            end
+            assert_eq(scoutsNearB, 1, "Player B in COOLDOWN must get max 1 COOLDOWN_SCOUT patrol unit")
 
             for _ = 1, 42 do
                 mock.triggerServerEvent(pA, "gtasa:police:reportLOS", resourceRoot, copA, pA, true)

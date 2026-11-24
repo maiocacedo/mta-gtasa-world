@@ -27,9 +27,31 @@ local ROUND_ROBIN_THRESHOLD = 6
 local MELEE_RANGE = 2.2
 local MELEE_STOP_WALK_RANGE = 1.3
 local SPRINT_CHASE_DIST = 5.0
+local MAX_CONCURRENT_RECOVERY = 2
+local RECOVERY_STATIC_TRIGGER_MS = 2000
+local RECOVERY_VEHICLE_TRIGGER_MS = 4500
+local RECOVERY_FLEE_TRIGGER_MS = 1200
+local RECOVERY_FAN_LEN = 12.0
+local RECOVERY_REAR_RAY_LEN = 5.0
+local RECOVERY_REAR_BUMPER_OFFSET = 2.6
+local RECOVERY_REAR_ABORT_DIST = 2.0
+local RECOVERY_REVERSE_CLEARANCE_DIST = 4.5
+local RECOVERY_REVERSE_TIMEOUT_MS = 2400
+local RECOVERY_EXIT_DISPLACEMENT = 8.0
+local RECOVERY_MAX_DURATION_MS = 6000
+local RECOVERY_LIGHT_QUEUE_MAX_DIST = 90.0
+local RECOVERY_FAN_ANGLES = { -65, -28, 0, 28, 65 }
+local RECOVERY_FAN_COS = {}
+local RECOVERY_FAN_SIN = {}
+for i = 1, #RECOVERY_FAN_ANGLES do
+    local rad = math.rad(RECOVERY_FAN_ANGLES[i])
+    RECOVERY_FAN_COS[i] = math.cos(rad)
+    RECOVERY_FAN_SIN[i] = math.sin(rad)
+end
 
 local syncedPeds = {}         -- [ped] = state
 local stationaryVehicles = {} -- [veh] = sinceMs
+local activeRecoveryPeds = {} -- [ped] = true
 local syncTimer = nil
 local raycastTickPhase = 0
 
@@ -67,6 +89,113 @@ local function dist2D(x1, y1, x2, y2)
     local dx = x2 - x1
     local dy = y2 - y1
     return math.sqrt((dx * dx) + (dy * dy))
+end
+
+local function releaseRecoverySlot(ped, state)
+    if ped ~= nil then
+        activeRecoveryPeds[ped] = nil
+    end
+    if type(state) == "table" then
+        state.recovery = nil
+    end
+end
+
+local function countActiveRecovery()
+    local count = 0
+    local toPrune = nil
+    for ped, _ in pairs(activeRecoveryPeds) do
+        local st = syncedPeds[ped]
+        if st and st.recovery ~= nil and isElement(ped) and not isPedDead(ped) and isElementSyncer(ped) then
+            count = count + 1
+        else
+            toPrune = toPrune or {}
+            toPrune[#toPrune + 1] = ped
+        end
+    end
+    if toPrune then
+        for i = 1, #toPrune do
+            local p = toPrune[i]
+            releaseRecoverySlot(p, syncedPeds[p])
+        end
+    end
+    return count
+end
+
+local function tryAcquireRecoverySlot(ped, state, vx, vy, nowMs)
+    if activeRecoveryPeds[ped] == true and state.recovery ~= nil then
+        return true
+    end
+    if countActiveRecovery() >= MAX_CONCURRENT_RECOVERY then
+        return false
+    end
+    activeRecoveryPeds[ped] = true
+    state.recovery = {
+        phase = "reverse",
+        startedAt = nowMs,
+        startX = vx,
+        startY = vy,
+        phaseStartedAt = nowMs,
+        phaseStartX = vx,
+        phaseStartY = vy,
+        reverseSteer = nil,
+    }
+    state.reverseUntilMs = nil
+    state.stuckSinceMs = nil
+    return true
+end
+
+local function getVehicleDriverPed(vehElem)
+    if not isElement(vehElem) then
+        return nil
+    end
+    local driver = nil
+    if type(getVehicleController) == "function" then
+        driver = getVehicleController(vehElem)
+    end
+    if not isElement(driver) and type(getVehicleOccupant) == "function" then
+        driver = getVehicleOccupant(vehElem, 0)
+    end
+    return driver
+end
+
+local function isOccupiedVehicleElement(elem)
+    if not isElement(elem) then
+        return false
+    end
+    local et = (type(getElementType) == "function") and getElementType(elem) or nil
+    if et ~= "vehicle" then
+        return false
+    end
+    return isElement(getVehicleDriverPed(elem))
+end
+
+local function isVehicleBlockedAtLight(hitElem, lightState, waypoints, startIdx, vx, vy)
+    if not isOccupiedVehicleElement(hitElem) then
+        return false
+    end
+    local driver = getVehicleDriverPed(hitElem)
+    local driverState = driver and syncedPeds[driver] or nil
+    if driverState and (driverState.stoppedForLight == true or driverState.queuedForLight == true) then
+        return true
+    end
+    if type(waypoints) == "table" and vx ~= nil and vy ~= nil then
+        local fromIdx = startIdx or 1
+        if fromIdx < 1 then
+            fromIdx = 1
+        end
+        for i = fromIdx, #waypoints do
+            local wp = waypoints[i]
+            if type(wp) == "table" and type(wp.x) == "number" and type(wp.y) == "number" then
+                if dist2D(vx, vy, wp.x, wp.y) <= RECOVERY_LIGHT_QUEUE_MAX_DIST then
+                    local tlPhase = tonumber(wp.tl) or 0
+                    if tlPhase == 1 or tlPhase == 2 then
+                        return GtasaTrafficData.shouldStopForTrafficLight(lightState, tlPhase, 12.0, 0) == true
+                    end
+                end
+            end
+        end
+    end
+    return false
 end
 
 local function getVehicleVectors(veh, x, y, z, rotZ, targetWp)
@@ -118,21 +247,18 @@ local function getVehicleVectors(veh, x, y, z, rotZ, targetWp)
     return -math.sin(rad), math.cos(rad), 0, upX, upY, upZ
 end
 
-local function classifyHitElement(hitElem, nowMs)
+local function classifyHitElement(hitElem, nowMs, suppressAbandoned)
     if not isElement(hitElem) then
         return "building"
     end
     local et = (type(getElementType) == "function") and getElementType(hitElem) or nil
     if et == "vehicle" then
-        local driver = nil
-        if type(getVehicleController) == "function" then
-            driver = getVehicleController(hitElem)
-        end
-        if not isElement(driver) and type(getVehicleOccupant) == "function" then
-            driver = getVehicleOccupant(hitElem, 0)
-        end
+        local driver = getVehicleDriverPed(hitElem)
         if not isElement(driver) then
             return "object"
+        end
+        if suppressAbandoned == true then
+            return "traffic"
         end
 
         local hvx, hvy, hvz = 0, 0, 0
@@ -160,7 +286,7 @@ local function classifyHitElement(hitElem, nowMs)
     return "object"
 end
 
-local function castObstacleRay(veh, baseX, baseY, baseZ, dirX, dirY, dirZ, lookahead, nowMs)
+local function castObstacleRay(veh, baseX, baseY, baseZ, dirX, dirY, dirZ, lookahead, nowMs, suppressAbandoned)
     local startX = baseX + (dirX * OBSTACLE_START_DIST)
     local startY = baseY + (dirY * OBSTACLE_START_DIST)
     local startZ = baseZ + (dirZ * OBSTACLE_START_DIST)
@@ -168,7 +294,7 @@ local function castObstacleRay(veh, baseX, baseY, baseZ, dirX, dirY, dirZ, looka
     local endY = baseY + (dirY * lookahead)
     local endZ = baseZ + (dirZ * lookahead)
 
-    local hit, _, _, _, hitElem, _, _, nz = processLineOfSight(
+    local hit, hx, hy, hz, hitElem, _, _, nz = processLineOfSight(
         startX, startY, startZ,
         endX, endY, endZ,
         true, true, true, true,
@@ -176,28 +302,36 @@ local function castObstacleRay(veh, baseX, baseY, baseZ, dirX, dirY, dirZ, looka
         veh
     )
     if not hit then
-        return false, nil
+        return false, nil, lookahead, nil
     end
     if hitElem == nil and type(nz) == "number" and nz >= GtasaTrafficData.GROUND_NORMAL_Z_THRESHOLD then
-        return false, nil
+        return false, nil, lookahead, nil
     end
-    return true, classifyHitElement(hitElem, nowMs)
+    local hitDist = OBSTACLE_START_DIST
+    if type(hx) == "number" and type(hy) == "number" and type(hz) == "number" then
+        local dx = hx - baseX
+        local dy = hy - baseY
+        local dz = hz - baseZ
+        hitDist = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+    end
+    return true, classifyHitElement(hitElem, nowMs, suppressAbandoned), hitDist, hitElem
 end
 
 local function detectObstacles3Ray(veh, x, y, z, rotZ, targetWp, speedKmh, nowMs)
     if type(processLineOfSight) ~= "function" then
-        return false, false, false, nil
+        return false, false, false, nil, nil
     end
     local fwdX, fwdY, fwdZ, upX, upY, upZ = getVehicleVectors(veh, x, y, z, rotZ, targetWp)
     local baseX = x + (upX * OBSTACLE_UP_OFFSET)
     local baseY = y + (upY * OBSTACLE_UP_OFFSET)
     local baseZ = z + (upZ * OBSTACLE_UP_OFFSET)
 
-    local centerHit, centerKind = castObstacleRay(
+    local centerHit, centerKind, _, centerElem = castObstacleRay(
         veh, baseX, baseY, baseZ,
         fwdX, fwdY, fwdZ,
         OBSTACLE_LOOKAHEAD_DIST,
-        nowMs
+        nowMs,
+        false
     )
 
     local sideLookahead = GtasaTrafficData.clamp(
@@ -212,10 +346,94 @@ local function detectObstacles3Ray(veh, x, y, z, rotZ, targetWp, speedKmh, nowMs
     local rightX = (fwdX * OBSTACLE_FEELER_COS) + (fwdY * OBSTACLE_FEELER_SIN)
     local rightY = -(fwdX * OBSTACLE_FEELER_SIN) + (fwdY * OBSTACLE_FEELER_COS)
 
-    local leftHit = castObstacleRay(veh, baseX, baseY, baseZ, leftX, leftY, fwdZ, sideLookahead, nowMs)
-    local rightHit = castObstacleRay(veh, baseX, baseY, baseZ, rightX, rightY, fwdZ, sideLookahead, nowMs)
+    local leftHit = castObstacleRay(veh, baseX, baseY, baseZ, leftX, leftY, fwdZ, sideLookahead, nowMs, false)
+    local rightHit = castObstacleRay(veh, baseX, baseY, baseZ, rightX, rightY, fwdZ, sideLookahead, nowMs, false)
 
-    return centerHit, leftHit, rightHit, centerKind
+    return centerHit, leftHit, rightHit, centerKind, centerElem
+end
+
+local function scanRecovery5Ray(veh, x, y, z, rotZ, targetWp)
+    local fwdX, fwdY, fwdZ, upX, upY, upZ = getVehicleVectors(veh, x, y, z, rotZ, targetWp)
+    local baseX = x + (upX * OBSTACLE_UP_OFFSET)
+    local baseY = y + (upY * OBSTACLE_UP_OFFSET)
+    local baseZ = z + (upZ * OBSTACLE_UP_OFFSET)
+    local dists = {}
+
+    if type(processLineOfSight) ~= "function" then
+        for i = 1, #RECOVERY_FAN_ANGLES do
+            dists[i] = RECOVERY_FAN_LEN
+        end
+        return dists, RECOVERY_FAN_LEN, RECOVERY_FAN_LEN * 2, RECOVERY_FAN_LEN * 2,
+            baseX, baseY, baseZ, fwdX, fwdY, fwdZ
+    end
+
+    for i = 1, #RECOVERY_FAN_ANGLES do
+        local c = RECOVERY_FAN_COS[i]
+        local s = RECOVERY_FAN_SIN[i]
+        local dirX = (fwdX * c) - (fwdY * s)
+        local dirY = (fwdX * s) + (fwdY * c)
+        local startX = baseX + (dirX * OBSTACLE_START_DIST)
+        local startY = baseY + (dirY * OBSTACLE_START_DIST)
+        local startZ = baseZ + (fwdZ * OBSTACLE_START_DIST)
+        local endX = baseX + (dirX * RECOVERY_FAN_LEN)
+        local endY = baseY + (dirY * RECOVERY_FAN_LEN)
+        local endZ = baseZ + (fwdZ * RECOVERY_FAN_LEN)
+
+        local hit, hx, hy, hz, hitElem, _, _, nz = processLineOfSight(
+            startX, startY, startZ,
+            endX, endY, endZ,
+            true, true, true, true,
+            false, false, false, false,
+            veh
+        )
+        local isGround = (hitElem == nil and type(nz) == "number"
+            and nz >= GtasaTrafficData.GROUND_NORMAL_Z_THRESHOLD)
+        if not hit or isGround then
+            dists[i] = RECOVERY_FAN_LEN
+        elseif type(hx) == "number" and type(hy) == "number" and type(hz) == "number" then
+            local dx = hx - baseX
+            local dy = hy - baseY
+            local dz = hz - baseZ
+            dists[i] = math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+        else
+            dists[i] = OBSTACLE_START_DIST
+        end
+    end
+
+    local rightScore = dists[1] + dists[2]
+    local centerClearDist = dists[3]
+    local leftScore = dists[4] + dists[5]
+    return dists, centerClearDist, leftScore, rightScore, baseX, baseY, baseZ, fwdX, fwdY, fwdZ
+end
+
+local function castRecoveryRearRay(veh, baseX, baseY, baseZ, fwdX, fwdY, fwdZ)
+    if type(processLineOfSight) ~= "function" then
+        return RECOVERY_REAR_RAY_LEN
+    end
+    local sx = baseX - (fwdX * RECOVERY_REAR_BUMPER_OFFSET)
+    local sy = baseY - (fwdY * RECOVERY_REAR_BUMPER_OFFSET)
+    local sz = baseZ - (fwdZ * RECOVERY_REAR_BUMPER_OFFSET)
+    local ex = sx - (fwdX * RECOVERY_REAR_RAY_LEN)
+    local ey = sy - (fwdY * RECOVERY_REAR_RAY_LEN)
+    local ez = sz - (fwdZ * RECOVERY_REAR_RAY_LEN)
+
+    local hit, hx, hy, hz, hitElem, _, _, nz = processLineOfSight(
+        sx, sy, sz,
+        ex, ey, ez,
+        true, true, true, true,
+        false, false, false, false,
+        veh
+    )
+    if not hit or (hitElem == nil and type(nz) == "number" and nz >= GtasaTrafficData.GROUND_NORMAL_Z_THRESHOLD) then
+        return RECOVERY_REAR_RAY_LEN
+    end
+    if type(hx) == "number" and type(hy) == "number" and type(hz) == "number" then
+        local dx = hx - sx
+        local dy = hy - sy
+        local dz = hz - sz
+        return math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+    end
+    return 0.0
 end
 
 local function applySteerControls(ped, steer)
@@ -304,9 +522,106 @@ local function updateHardStuckAnchor(ped, veh, state, vx, vy, vz, stoppedForLigh
     end
 end
 
+local function stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, targetWp, baseSteer, nowMs)
+    local rec = state.recovery
+    if type(rec) ~= "table" then
+        return false
+    end
+
+    local dists, centerClearDist, leftScore, rightScore, baseX, baseY, baseZ, fwdX, fwdY, fwdZ =
+        scanRecovery5Ray(veh, vx, vy, vz, rz, targetWp)
+
+    local elapsed = math.max(0, nowMs - rec.startedAt)
+    local totalDisp = dist2D(vx, vy, rec.startX, rec.startY)
+    if elapsed >= RECOVERY_MAX_DURATION_MS
+        or (totalDisp >= RECOVERY_EXIT_DISPLACEMENT and centerClearDist >= (RECOVERY_FAN_LEN - 0.5)) then
+        releaseRecoverySlot(ped, state)
+        state.recoveryBlockSinceMs = nil
+        state.recoveryBlockKind = nil
+        return false
+    end
+
+    if rec.phase == "reverse" then
+        local rearClearDist = castRecoveryRearRay(veh, baseX, baseY, baseZ, fwdX, fwdY, fwdZ)
+        local backedDist = dist2D(vx, vy, rec.phaseStartX, rec.phaseStartY)
+        local phaseElapsed = math.max(0, nowMs - rec.phaseStartedAt)
+
+        if rec.reverseSteer == nil then
+            rec.reverseSteer = (leftScore >= rightScore) and -0.85 or 0.85
+        end
+
+        if backedDist >= RECOVERY_REVERSE_CLEARANCE_DIST
+            or phaseElapsed >= RECOVERY_REVERSE_TIMEOUT_MS
+            or rearClearDist < RECOVERY_REAR_ABORT_DIST
+            or (centerClearDist >= 8.5 and backedDist >= 2.0) then
+            rec.phase = "forward"
+            rec.phaseStartedAt = nowMs
+            rec.phaseStartX = vx
+            rec.phaseStartY = vy
+        else
+            applySteerControls(ped, rec.reverseSteer)
+            if type(setPedControlState) == "function" then
+                setPedControlState(ped, "handbrake", false)
+            end
+            setAnalogOrBool(ped, "accelerate", 0)
+            setAnalogOrBool(ped, "brake_reverse", 0.75)
+            return true
+        end
+    end
+
+    local phaseElapsed = math.max(0, nowMs - rec.phaseStartedAt)
+    if centerClearDist < 4.0 and speedKmh < 3.0 and phaseElapsed >= 900
+        and (elapsed + 1200) < RECOVERY_MAX_DURATION_MS then
+        rec.phase = "reverse"
+        rec.phaseStartedAt = nowMs
+        rec.phaseStartX = vx
+        rec.phaseStartY = vy
+        rec.reverseSteer = -(rec.reverseSteer or -0.85)
+        applySteerControls(ped, rec.reverseSteer)
+        if type(setPedControlState) == "function" then
+            setPedControlState(ped, "handbrake", false)
+        end
+        setAnalogOrBool(ped, "accelerate", 0)
+        setAnalogOrBool(ped, "brake_reverse", 0.75)
+        return true
+    end
+
+    local desiredAngle = GtasaTrafficData.clamp((baseSteer or 0) * 45.0, -65.0, 65.0)
+    local bestAngle = 0.0
+    local bestWeight = -1.0
+    local weightedAngleSum = 0.0
+    local totalWeight = 0.0
+    local span = math.max(1.0, RECOVERY_FAN_LEN - OBSTACLE_START_DIST)
+    for i = 1, #RECOVERY_FAN_ANGLES do
+        local ang = RECOVERY_FAN_ANGLES[i]
+        local clearRatio = GtasaTrafficData.clamp((dists[i] - OBSTACLE_START_DIST) / span, 0.0, 1.0)
+        local alignFactor = 1.0 - (math.abs(ang - desiredAngle) / 130.0) * 0.35
+        local w = clearRatio * alignFactor
+        if w > bestWeight then
+            bestWeight = w
+            bestAngle = ang
+        end
+        if clearRatio > 0.25 then
+            weightedAngleSum = weightedAngleSum + (ang * w)
+            totalWeight = totalWeight + w
+        end
+    end
+    local chosenAngle = (totalWeight > 1e-4) and (weightedAngleSum / totalWeight) or bestAngle
+    local steer = GtasaTrafficData.clamp(chosenAngle / 45.0, -1.0, 1.0)
+
+    applySteerControls(ped, steer)
+    if type(setPedControlState) == "function" then
+        setPedControlState(ped, "handbrake", false)
+    end
+    setAnalogOrBool(ped, "accelerate", (speedKmh < 26.0) and 0.65 or 0.2)
+    setAnalogOrBool(ped, "brake_reverse", 0)
+    return true
+end
+
 local function updateCruise(ped, state, nowMs, refreshRays)
     local veh = getPedOccupiedVehicle(ped)
     if not isElement(veh) then
+        releaseRecoverySlot(ped, state)
         clearVehicleControls(ped)
         return
     end
@@ -318,6 +633,7 @@ local function updateCruise(ped, state, nowMs, refreshRays)
 
     local wps = state.waypoints
     if type(wps) ~= "table" or #wps == 0 then
+        releaseRecoverySlot(ped, state)
         setAnalogOrBool(ped, "accelerate", 0)
         setAnalogOrBool(ped, "brake_reverse", (speedKmh > 2) and 0.5 or 0)
         return
@@ -348,6 +664,7 @@ local function updateCruise(ped, state, nowMs, refreshRays)
 
     local targetWp = wps[idx] or wps[#wps]
     if not targetWp then
+        releaseRecoverySlot(ped, state)
         clearVehicleControls(ped)
         return
     end
@@ -369,11 +686,16 @@ local function updateCruise(ped, state, nowMs, refreshRays)
     local tlPhase = tonumber(targetWp.tl) or 0
     local lightWaitMs = (state.lightWaitSinceMs ~= nil) and math.max(0, nowMs - state.lightWaitSinceMs) or 0
     local stoppedForLight = GtasaTrafficData.shouldStopForTrafficLight(lightState, tlPhase, distToWp, lightWaitMs)
+    state.stoppedForLight = stoppedForLight
     if stoppedForLight then
+        state.queuedForLight = false
         if state.lightWaitSinceMs == nil then
             state.lightWaitSinceMs = nowMs
         end
         state.stuckSinceMs = nil
+        state.recoveryBlockSinceMs = nil
+        state.recoveryBlockKind = nil
+        releaseRecoverySlot(ped, state)
         updateHardStuckAnchor(ped, veh, state, vx, vy, vz, true, nowMs)
         applySteerControls(ped, baseSteer)
         applyBrakeHoldControls(ped, speedKmh)
@@ -384,21 +706,70 @@ local function updateCruise(ped, state, nowMs, refreshRays)
 
     updateHardStuckAnchor(ped, veh, state, vx, vy, vz, false, nowMs)
 
-    local centerHit, leftHit, rightHit, centerKind
+    if state.recovery ~= nil then
+        state.queuedForLight = false
+        if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, targetWp, baseSteer, nowMs) then
+            return
+        end
+    end
+
+    local centerHit, leftHit, rightHit, centerKind, centerElem
     if refreshRays ~= false or not state.hasRayCache then
-        centerHit, leftHit, rightHit, centerKind = detectObstacles3Ray(
+        centerHit, leftHit, rightHit, centerKind, centerElem = detectObstacles3Ray(
             veh, vx, vy, vz, rz, targetWp, speedKmh, nowMs
         )
         state.cachedCenterHit = centerHit
         state.cachedLeftHit = leftHit
         state.cachedRightHit = rightHit
         state.cachedCenterKind = centerKind
+        state.cachedCenterElem = centerElem
         state.hasRayCache = true
     else
         centerHit = state.cachedCenterHit == true
         leftHit = state.cachedLeftHit == true
         rightHit = state.cachedRightHit == true
         centerKind = state.cachedCenterKind
+        centerElem = state.cachedCenterElem
+    end
+
+    local queuedForLight = centerHit and isVehicleBlockedAtLight(centerElem, lightState, wps, idx, vx, vy)
+    state.queuedForLight = queuedForLight
+    if queuedForLight then
+        state.stuckSinceMs = nil
+        state.recoveryBlockSinceMs = nil
+        state.recoveryBlockKind = nil
+        releaseRecoverySlot(ped, state)
+        updateHardStuckAnchor(ped, veh, state, vx, vy, vz, true, nowMs)
+        applySteerControls(ped, baseSteer)
+        applyBrakeHoldControls(ped, speedKmh)
+        return
+    end
+
+    -- Track on-demand recovery trigger timers (strictly outside red light & red-light queue)
+    if centerHit and speedKmh < 3.0 then
+        local blockKind = isOccupiedVehicleElement(centerElem) and "vehicle" or "static"
+        if state.recoveryBlockSinceMs == nil or state.recoveryBlockKind ~= blockKind then
+            state.recoveryBlockSinceMs = nowMs
+            state.recoveryBlockKind = blockKind
+            state.recoveryBlockX = vx
+            state.recoveryBlockY = vy
+        elseif dist2D(vx, vy, state.recoveryBlockX or vx, state.recoveryBlockY or vy) >= 4.0 then
+            state.recoveryBlockSinceMs = nowMs
+            state.recoveryBlockX = vx
+            state.recoveryBlockY = vy
+        end
+
+        local triggerMs = (blockKind == "vehicle") and RECOVERY_VEHICLE_TRIGGER_MS or RECOVERY_STATIC_TRIGGER_MS
+        if (nowMs - state.recoveryBlockSinceMs) > triggerMs then
+            if tryAcquireRecoverySlot(ped, state, vx, vy, nowMs) then
+                if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, targetWp, baseSteer, nowMs) then
+                    return
+                end
+            end
+        end
+    elseif speedKmh >= 5.0 or not centerHit then
+        state.recoveryBlockSinceMs = nil
+        state.recoveryBlockKind = nil
     end
 
     local isReversing = (state.reverseUntilMs ~= nil) and (nowMs < state.reverseUntilMs)
@@ -444,7 +815,8 @@ local function updateCruise(ped, state, nowMs, refreshRays)
         decision.steer = rSteer
         state.stuckSinceMs = nil
 
-        if state.waypointIndex < #wps then
+        if state.waypointIndex < #wps and distToWp <= (WAYPOINT_REACH_DIST * 1.5)
+            and tlPhase ~= 1 and tlPhase ~= 2 then
             state.waypointIndex = state.waypointIndex + 1
         end
         if (nowMs - (state.lastRequestTick or -WAYPOINT_REQUEST_COOLDOWN_MS)) >= WAYPOINT_REQUEST_COOLDOWN_MS then
@@ -532,7 +904,73 @@ local function updateFightMelee(ped, state, nowMs)
     end
 end
 
-local function updateFlee(ped, state)
+local function updateFlee(ped, state, nowMs)
+    local veh = getPedOccupiedVehicle(ped)
+    if isElement(veh) then
+        local vx, vy, vz = getElementPosition(veh)
+        local _, _, rz = getElementRotation(veh)
+        local velX, velY, velZ = getElementVelocity(veh)
+        local speedKmh = math.sqrt((velX * velX) + (velY * velY) + (velZ * velZ)) * 180.0
+        local threatX = tonumber(state.threatX) or vx
+        local threatY = tonumber(state.threatY) or (vy + 1.0)
+        local dx = vx - threatX
+        local dy = vy - threatY
+        if math.abs(dx) < 0.05 and math.abs(dy) < 0.05 then
+            dx = 0
+            dy = -1
+        end
+        local escapeTargetX = vx + (dx * 50.0)
+        local escapeTargetY = vy + (dy * 50.0)
+        local baseSteer = GtasaTrafficData.computeSteerAndSpeed(vx, vy, rz, escapeTargetX, escapeTargetY, 75.0)
+
+        if state.recovery ~= nil then
+            if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, nil, baseSteer, nowMs) then
+                return
+            end
+        end
+
+        local centerHit, leftHit, rightHit = detectObstacles3Ray(veh, vx, vy, vz, rz, nil, speedKmh, nowMs)
+        if speedKmh < 3.0 then
+            if state.recoveryBlockSinceMs == nil or state.recoveryBlockKind ~= "flee" then
+                state.recoveryBlockSinceMs = nowMs
+                state.recoveryBlockKind = "flee"
+                state.recoveryBlockX = vx
+                state.recoveryBlockY = vy
+            elseif dist2D(vx, vy, state.recoveryBlockX or vx, state.recoveryBlockY or vy) >= 4.0 then
+                state.recoveryBlockSinceMs = nowMs
+                state.recoveryBlockX = vx
+                state.recoveryBlockY = vy
+            end
+            if (nowMs - state.recoveryBlockSinceMs) > RECOVERY_FLEE_TRIGGER_MS then
+                if tryAcquireRecoverySlot(ped, state, vx, vy, nowMs) then
+                    if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, nil, baseSteer, nowMs) then
+                        return
+                    end
+                end
+            end
+        elseif speedKmh >= 5.0 then
+            state.recoveryBlockSinceMs = nil
+            state.recoveryBlockKind = nil
+        end
+
+        local steer = baseSteer
+        if centerHit then
+            if not leftHit and rightHit then
+                steer = 0.75
+            elseif leftHit and not rightHit then
+                steer = -0.75
+            end
+        end
+        applySteerControls(ped, steer)
+        if type(setPedControlState) == "function" then
+            setPedControlState(ped, "handbrake", false)
+        end
+        setAnalogOrBool(ped, "accelerate", 1.0)
+        setAnalogOrBool(ped, "brake_reverse", 0)
+        return
+    end
+
+    releaseRecoverySlot(ped, state)
     clearVehicleControls(ped)
     local px, py = getElementPosition(ped)
     local threatX = tonumber(state.threatX) or px
@@ -554,9 +992,19 @@ local function syncTick()
     local stale = {}
     local cruiseCount = 0
 
+    -- Pass 1: release recovery slots on dead/invalid/lost-syncer peds before evaluating new recovery acquisitions
     for ped, state in pairs(syncedPeds) do
-        if isElement(ped) and not isPedDead(ped) and isElementSyncer(ped) and state.mode == "cruise" then
-            cruiseCount = cruiseCount + 1
+        if not isElement(ped) or isPedDead(ped) then
+            releaseRecoverySlot(ped, state)
+        elseif isElementSyncer(ped) then
+            if state.mode == "cruise" then
+                cruiseCount = cruiseCount + 1
+            end
+        elseif state.wasLocalSync then
+            state.wasLocalSync = false
+            releaseRecoverySlot(ped, state)
+            clearVehicleControls(ped)
+            clearFootControls(ped)
         end
     end
 
@@ -568,6 +1016,7 @@ local function syncTick()
         if not isElement(ped) or isPedDead(ped) then
             stale[#stale + 1] = ped
         elseif isElementSyncer(ped) then
+            state.wasLocalSync = true
             local curHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
             if type(curHp) == "number" then
                 if state.mode == "fight_melee" and type(state.lastHealth) == "number" and curHp < state.lastHealth then
@@ -578,13 +1027,17 @@ local function syncTick()
             end
             if state.mode == "cruise" then
                 cruiseIdx = cruiseIdx + 1
-                local refreshRays = (not useRoundRobin) or (((cruiseIdx - 1) % 3) == raycastTickPhase)
+                local refreshRays = (not useRoundRobin)
+                    or (state.recovery ~= nil)
+                    or (((cruiseIdx - 1) % 3) == raycastTickPhase)
                 updateCruise(ped, state, nowMs, refreshRays)
             elseif state.mode == "fight_melee" then
+                releaseRecoverySlot(ped, state)
                 updateFightMelee(ped, state, nowMs)
             elseif state.mode == "flee" then
-                updateFlee(ped, state)
+                updateFlee(ped, state, nowMs)
             else
+                releaseRecoverySlot(ped, state)
                 clearVehicleControls(ped)
                 clearFootControls(ped)
                 stale[#stale + 1] = ped
@@ -594,6 +1047,7 @@ local function syncTick()
 
     for i = 1, #stale do
         local deadPed = stale[i]
+        releaseRecoverySlot(deadPed, syncedPeds[deadPed])
         if isElement(deadPed) then
             clearVehicleControls(deadPed)
             clearFootControls(deadPed)
@@ -608,6 +1062,7 @@ local function handleNpcSyncState(payload)
     end
     local ped = payload.ped
     if payload.mode == "dead" or payload.mode == "despawn" then
+        releaseRecoverySlot(ped, syncedPeds[ped])
         clearVehicleControls(ped)
         clearFootControls(ped)
         syncedPeds[ped] = nil
@@ -617,7 +1072,12 @@ local function handleNpcSyncState(payload)
     local prev = syncedPeds[ped]
     local nextMode = payload.mode or "cruise"
     local keepCruise = (prev ~= nil) and (prev.mode == "cruise") and (nextMode == "cruise")
+    local keepFlee = (prev ~= nil) and (prev.mode == "flee") and (nextMode == "flee")
+    local keepRecovery = keepCruise or keepFlee
     local keepMelee = (prev ~= nil) and (prev.mode == "fight_melee") and (nextMode == "fight_melee")
+    if prev ~= nil and not keepRecovery then
+        releaseRecoverySlot(ped, prev)
+    end
     local initialHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
     syncedPeds[ped] = {
         ped = ped,
@@ -645,11 +1105,20 @@ local function handleNpcSyncState(payload)
         stuckSinceMs = keepCruise and prev.stuckSinceMs or nil,
         lightWaitWpId = keepCruise and prev.lightWaitWpId or nil,
         lightWaitSinceMs = keepCruise and prev.lightWaitSinceMs or nil,
+        stoppedForLight = keepCruise and (prev.stoppedForLight == true) or false,
+        queuedForLight = keepCruise and (prev.queuedForLight == true) or false,
         cachedCenterHit = keepCruise and prev.cachedCenterHit or false,
         cachedLeftHit = keepCruise and prev.cachedLeftHit or false,
         cachedRightHit = keepCruise and prev.cachedRightHit or false,
         cachedCenterKind = keepCruise and prev.cachedCenterKind or nil,
+        cachedCenterElem = keepCruise and prev.cachedCenterElem or nil,
         hasRayCache = keepCruise and prev.hasRayCache or false,
+        wasLocalSync = prev and (prev.wasLocalSync == true) or false,
+        recovery = keepRecovery and prev.recovery or nil,
+        recoveryBlockSinceMs = keepRecovery and prev.recoveryBlockSinceMs or nil,
+        recoveryBlockKind = keepRecovery and prev.recoveryBlockKind or nil,
+        recoveryBlockX = keepRecovery and prev.recoveryBlockX or nil,
+        recoveryBlockY = keepRecovery and prev.recoveryBlockY or nil,
     }
 end
 
@@ -679,7 +1148,14 @@ end
 
 local function handleClientElementDestroy()
     if syncedPeds[source] ~= nil then
+        releaseRecoverySlot(source, syncedPeds[source])
         syncedPeds[source] = nil
+    else
+        for ped, state in pairs(syncedPeds) do
+            if state.vehicle == source then
+                releaseRecoverySlot(ped, state)
+            end
+        end
     end
     if stationaryVehicles[source] ~= nil then
         stationaryVehicles[source] = nil
@@ -705,6 +1181,7 @@ local function stopClientSync()
     end
     syncedPeds = {}
     stationaryVehicles = {}
+    activeRecoveryPeds = {}
 end
 
 addEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)

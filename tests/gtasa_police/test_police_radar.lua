@@ -31,7 +31,10 @@ local function installRadarTestEnv(opts)
     local drawnLines = {}
     local drawnRects = {}
     local drawnTexts = {}
+    local aspectEvents = {}
+    local aspectEnabled = false
     local renderBoundCount = 0
+    local hudRenderBoundCount = 0
     local hudPropQueries = 0
     local screenW = opts.screenW or 1280
     local screenH = opts.screenH or 720
@@ -51,9 +54,20 @@ local function installRadarTestEnv(opts)
         return { r = r, g = g, b = b, a = a or 255 }
     end
 
+    _G.dxSetAspectRatioAdjustmentEnabled = function(enabled, aspectRatio)
+        aspectEnabled = (enabled == true)
+        aspectEvents[#aspectEvents + 1] = {
+            enabled = aspectEnabled,
+            aspectRatio = aspectRatio,
+            lineCountAtCall = #drawnLines,
+        }
+        return true
+    end
+
     _G.dxDrawLine = function(x1, y1, x2, y2, col, width)
         drawnLines[#drawnLines + 1] = {
             x1 = x1, y1 = y1, x2 = x2, y2 = y2, color = col, width = width or 1,
+            aspectEnabled = aspectEnabled,
         }
         return true
     end
@@ -121,13 +135,19 @@ local function installRadarTestEnv(opts)
     _G.addEventHandler = function(evt, elem, fn, prop)
         if evt == "onClientRender" then
             renderBoundCount = renderBoundCount + 1
+        elseif evt == "onClientHUDRender" then
+            hudRenderBoundCount = hudRenderBoundCount + 1
         end
         return origAdd(evt, elem, fn, prop)
     end
     _G.removeEventHandler = function(evt, elem, fn)
         local ok = origRemove(evt, elem, fn)
-        if ok and evt == "onClientRender" then
-            renderBoundCount = math.max(0, renderBoundCount - 1)
+        if ok then
+            if evt == "onClientRender" then
+                renderBoundCount = math.max(0, renderBoundCount - 1)
+            elseif evt == "onClientHUDRender" then
+                hudRenderBoundCount = math.max(0, hudRenderBoundCount - 1)
+            end
         end
         return ok
     end
@@ -144,7 +164,10 @@ local function installRadarTestEnv(opts)
         drawnLines = drawnLines,
         drawnRects = drawnRects,
         drawnTexts = drawnTexts,
+        aspectEvents = aspectEvents,
+        isAspectEnabled = function() return aspectEnabled end,
         getRenderBoundCount = function() return renderBoundCount end,
+        getHudRenderBoundCount = function() return hudRenderBoundCount end,
         getHudPropQueries = function() return hudPropQueries end,
         setCamMatrix = function(m) camMatrix = m end,
         setScreenSize = function(w, h) screenW, screenH = w, h end,
@@ -153,6 +176,7 @@ local function installRadarTestEnv(opts)
             for i = #drawnLines, 1, -1 do drawnLines[i] = nil end
             for i = #drawnRects, 1, -1 do drawnRects[i] = nil end
             for i = #drawnTexts, 1, -1 do drawnTexts[i] = nil end
+            for i = #aspectEvents, 1, -1 do aspectEvents[i] = nil end
         end,
         countAliveBlips = function()
             local c = 0
@@ -168,6 +192,7 @@ local function installRadarTestEnv(opts)
             _G.removeEventHandler = origRemove
             _G.guiGetScreenSize = nil
             _G.tocolor = nil
+            _G.dxSetAspectRatioAdjustmentEnabled = nil
             _G.dxDrawLine = nil
             _G.dxDrawRectangle = nil
             _G.dxDrawText = nil
@@ -315,10 +340,13 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
         end
     )
 
-    it("clips Search Zone circle and toggleable FOV cones strictly inside native radar disc and respects camera yaw",
+    it("clips Search Zone and FOV cones in 640x448 virtual radar, toggles aspect adjust, binds onClientRender",
         function()
-            -- Anchor radar at (80, 540), size (140, 140) -> center (150, 610), radius 70
+            -- Even if getPlayerHudComponentProperty("radar", ...) is present and returns bogus data,
+            -- c_police_radar.lua MUST NOT call it (unsupported for "radar" in MTA 1.6) and MUST use 640x448.
             env = installRadarTestEnv({
+                screenW = 1280,
+                screenH = 720,
                 playerPos = { 100, 100, 13.5 },
                 radarApiPos = { 80, 540 },
                 radarApiSize = { 140, 140 },
@@ -330,7 +358,12 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
             dofile(SYNC_PATH)
             dofile(RADAR_PATH)
 
-            local radarCx, radarCy, radarR = 150.0, 610.0, 70.0
+            local scaleX = 1280.0 / 640.0
+            local scaleY = 720.0 / 448.0
+            local radarCx = (40.0 * scaleX) + (94.0 * scaleX * 0.5)
+            local radarCy = (720.0 - (104.0 * scaleY)) + (76.0 * scaleY * 0.5)
+            local radarRx = 94.0 * scaleX * 0.5
+            local radarRy = 76.0 * scaleY * 0.5
             local cruiser = createVehicle(596, 170, 100, 13.5, 0, 0, 270) -- 70m East of player, facing East
 
             -- 1) SEARCH with conesEnabled = true: Search Zone extends beyond radar disc; EVERY line must be clipped!
@@ -344,26 +377,50 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
                 units = { { veh = cruiser, model = 596 } },
             })
             assert_true(env.getRenderBoundCount() >= 1, "active SEARCH overlay must bind onClientRender")
+            assert_eq(env.getHudRenderBoundCount(), 0, "active SEARCH overlay must not bind onClientHUDRender")
 
             env.clearDrawLogs()
             triggerEvent("onClientRender", root)
+            assert_eq(env.getHudPropQueries(), 0, "must never query unsupported getPlayerHudComponentProperty('radar')")
+
             local linesWithCones = #env.drawnLines
             assert_true(linesWithCones > 20, "SEARCH + conesEnabled=true must draw Search Zone and FOV cone lines")
 
+            -- Verify dxSetAspectRatioAdjustmentEnabled(true, 4/3) before dxDrawLine and (false) after
+            assert_eq(#env.aspectEvents, 2, "must toggle dxSetAspectRatioAdjustmentEnabled exactly twice per draw")
+            assert_true(env.aspectEvents[1].enabled, "must enable aspect ratio adjustment before drawing")
+            assert_near(env.aspectEvents[1].aspectRatio, 4.0 / 3.0, 1e-6, "aspect ratio must be 4/3")
+            assert_eq(
+                env.aspectEvents[1].lineCountAtCall,
+                0,
+                "aspect ratio adjustment must enable before any dxDrawLine"
+            )
+            assert_false(env.aspectEvents[2].enabled, "must disable aspect ratio adjustment after drawing")
+            assert_eq(
+                env.aspectEvents[2].lineCountAtCall,
+                linesWithCones,
+                "aspect ratio adjustment must stay enabled for all dxDrawLine calls"
+            )
+            assert_false(env.isAspectEnabled(), "aspect ratio adjustment must never remain enabled after render")
+
             for i = 1, #env.drawnLines do
                 local ln = env.drawnLines[i]
-                local d1 = math.sqrt((ln.x1 - radarCx) ^ 2 + (ln.y1 - radarCy) ^ 2)
-                local d2 = math.sqrt((ln.x2 - radarCx) ^ 2 + (ln.y2 - radarCy) ^ 2)
+                assert_true(ln.aspectEnabled, "every dxDrawLine must run with aspect ratio adjustment enabled")
+                local n1 = (((ln.x1 - radarCx) / radarRx) ^ 2) + (((ln.y1 - radarCy) / radarRy) ^ 2)
+                local n2 = (((ln.x2 - radarCx) / radarRx) ^ 2) + (((ln.y2 - radarCy) / radarRy) ^ 2)
                 assert_true(
-                    d1 <= (radarR + 0.5) and d2 <= (radarR + 0.5),
-                    string.format("line %d leaked outside radar circle (d1=%.2f, d2=%.2f, r=%.2f)", i, d1, d2, radarR)
+                    n1 <= 1.02 and n2 <= 1.02,
+                    string.format("line %d leaked outside radar ellipse (n1=%.3f, n2=%.3f)", i, n1, n2)
                 )
             end
 
-            -- Cache check: second frame within 1s must not re-query getPlayerHudComponentProperty
-            local queriesAfterFirst = env.getHudPropQueries()
+            -- Early return when localPlayer has invalid position must never leave aspect ratio adjustment enabled
+            setElementPosition(localPlayer, 0 / 0, 100, 13.5)
+            env.clearDrawLogs()
             triggerEvent("onClientRender", root)
-            assert_eq(env.getHudPropQueries(), queriesAfterFirst, "radar layout must be cached for 1s")
+            assert_eq(#env.drawnLines, 0)
+            assert_false(env.isAspectEnabled(), "early return must never leave aspect ratio adjustment enabled")
+            setElementPosition(localPlayer, 100, 100, 13.5)
 
             -- 2) ACTIVE_PURSUIT with conesEnabled = true vs false: cones toggle must add/remove cone lines
             triggerEvent("gtasa:police:radarState", resourceRoot, {
@@ -397,34 +454,17 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
             env.clearDrawLogs()
             triggerEvent("onClientRender", root)
             assert_eq(#env.drawnLines, 0, "conesEnabled=false in ACTIVE_PURSUIT must draw zero vision cone lines")
-
-            -- 3) Fallback when getPlayerHudComponentProperty returns (0, 0) (before native radar draw)
-            env.setRadarApi({ 0, 0 }, { 0, 0 })
-            mock.advanceTime(1100)
-            triggerEvent("gtasa:police:radarState", resourceRoot, {
-                stars = 2,
-                phase = "SEARCH",
-                searchCenterX = 100,
-                searchCenterY = 100,
-                searchRadius = 170,
-                showCones = true,
-                units = { { veh = cruiser, model = 596 } },
-            })
-            env.clearDrawLogs()
-            triggerEvent("onClientRender", root)
-            assert_true(#env.drawnLines > 10, "fallback 640x448 radar geometry must still render Search Zone and cones")
+            assert_false(env.isAspectEnabled())
         end
     )
 
-    it("[W2-3 R1] projects and clips onto native 94x76 elliptical radar (282x183) with GTA:SA CRadar zoom curve",
+    it("[W2-3 R1] projects and clips onto native 94x76 radar (1920x1080) with GTA:SA CRadar zoom curve",
         function()
-            -- Native 1920x1080 elliptical radar: pos (120, 825), size (282, 183) -> cx=261, cy=916.5, rx=141, ry=91.5
+            -- Native 1920x1080 640x448 radar: scaleX=3.0, scaleY=1080/448 -> cx=261, cy=920.89, rx=141, ry=91.61
             env = installRadarTestEnv({
                 screenW = 1920,
                 screenH = 1080,
                 playerPos = { 100, 100, 13.5 },
-                radarApiPos = { 120, 825 },
-                radarApiSize = { 282, 183 },
                 camMatrix = { 100, 100, 15, 100, 110, 15 }, -- North-up
             })
             GtasaPoliceData = nil
@@ -433,12 +473,16 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
             dofile(SYNC_PATH)
             dofile(RADAR_PATH)
 
-            local rcx, rcy = 261.0, 916.5
-            local rx, ry = 141.0, 91.5
+            local scaleX = 1920.0 / 640.0
+            local scaleY = 1080.0 / 448.0
+            local rcx = (40.0 * scaleX) + (94.0 * scaleX * 0.5)
+            local rcy = (1080.0 - (104.0 * scaleY)) + (76.0 * scaleY * 0.5)
+            local rx = 94.0 * scaleX * 0.5
+            local ry = 76.0 * scaleY * 0.5
             local cruiser = createVehicle(596, 170, 100, 13.5, 0, 0, 0)
 
             -- 1) Elliptical projection & unit-ellipse clipping ((dx/rx)^2 + (dy/ry)^2 <= 1)
-            --    Search Zone R=170m on player (range=180m): horiz semi-axis = 170/180 * 141 = 133.17px (> 91.5)
+            --    Search Zone R=170m on player (range=180m): horiz semi-axis = 170/180 * 141 = 133.17px (> 91.61)
             triggerEvent("gtasa:police:radarState", resourceRoot, {
                 stars = 3,
                 phase = "SEARCH",
@@ -471,7 +515,7 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
             )
             assert_true(
                 maxAbsDy <= (ry + 1.0),
-                "elliptical radar must clip vertically to ry=91.5 (got maxAbsDy=" .. tostring(maxAbsDy) .. ")"
+                "elliptical radar must clip vertically to ry=91.61 (got maxAbsDy=" .. tostring(maxAbsDy) .. ")"
             )
 
             -- 2) GTA:SA CRadar zoom curve: 180m up to 54 km/h, linear 180..350m from 54..162 km/h, clamped 350m above
@@ -496,6 +540,157 @@ describe("gtasa_police :: tactical radar overlay, blips & M-map mirror (W2-3)", 
             -- 220 km/h: clamped at 350m!
             setElementVelocity(playerCar, 0, 220.0 / 180.0, 0)
             assert_near(GtasaPoliceClient.getEffectiveRadarRange(), 350.0, 1e-3, "range above 162 km/h must clamp 350m")
+        end
+    )
+
+    it("locks Search Zone and unit FOV cone to world position across camera rotations (0/90/180/270/45 deg)",
+        function()
+            env = installRadarTestEnv({
+                screenW = 1920,
+                screenH = 1080,
+                playerPos = { 100, 100, 13.5 },
+            })
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(SYNC_PATH)
+            dofile(RADAR_PATH)
+
+            local scaleX = 1920.0 / 640.0
+            local scaleY = 1080.0 / 448.0
+            local rcx = (40.0 * scaleX) + (94.0 * scaleX * 0.5)
+            local rcy = (1080.0 - (104.0 * scaleY)) + (76.0 * scaleY * 0.5)
+            local rx = 94.0 * scaleX * 0.5
+            local ry = 76.0 * scaleY * 0.5
+
+            -- Place occupied vehicle at (100, 100) and deliberately offset raw ped pos to verify vehicle origin
+            local playerCar = createVehicle(411, 100, 100, 13.5, 0, 0, 0)
+            warpPedIntoVehicle(localPlayer, playerCar, 0)
+            setElementPosition(localPlayer, 118, 82, 13.5)
+
+            -- Unit 90m North of vehicle (100, 190), facing East (rotZ = 270 -> world +X)
+            local cruiser = createVehicle(596, 100, 190, 13.5, 0, 0, 270)
+            local coneRange = GtasaPoliceData.VISION_RANGE_NORMAL -- 75m
+            local expectedConeLenNorm = coneRange / 180.0
+
+            local camCases = {
+                {
+                    label = "0 deg (North)",
+                    lookX = 100, lookY = 110,
+                    expUx = 0.0, expUy = -0.5, expDirX = 1.0, expDirY = 0.0,
+                },
+                {
+                    label = "90 deg (East)",
+                    lookX = 110, lookY = 100,
+                    expUx = -0.5, expUy = 0.0, expDirX = 0.0, expDirY = -1.0,
+                },
+                {
+                    label = "180 deg (South)",
+                    lookX = 100, lookY = 90,
+                    expUx = 0.0, expUy = 0.5, expDirX = -1.0, expDirY = 0.0,
+                },
+                {
+                    label = "270 deg (West)",
+                    lookX = 90, lookY = 100,
+                    expUx = 0.5, expUy = 0.0, expDirX = 0.0, expDirY = 1.0,
+                },
+                {
+                    label = "45 deg (NE)",
+                    lookX = 110,
+                    lookY = 110,
+                    expUx = -0.5 / math.sqrt(2),
+                    expUy = -0.5 / math.sqrt(2),
+                    expDirX = 1.0 / math.sqrt(2),
+                    expDirY = -1.0 / math.sqrt(2),
+                },
+            }
+
+            -- 1) Search Zone centered 90m North (R=36m so whole circle stays inside radar disc)
+            triggerEvent("gtasa:police:radarState", resourceRoot, {
+                stars = 2,
+                phase = "SEARCH",
+                searchCenterX = 100,
+                searchCenterY = 190,
+                searchRadius = 36,
+                showCones = false,
+                units = { { veh = cruiser, model = 596 } },
+            })
+
+            for c = 1, #camCases do
+                local cc = camCases[c]
+                env.setCamMatrix({ 100, 100, 15, cc.lookX, cc.lookY, 15 })
+                env.clearDrawLogs()
+                triggerEvent("onClientRender", root)
+
+                -- Perimeter ring is the last 32 lines (width == 2.0)
+                local minX, maxX = math.huge, -math.huge
+                local minY, maxY = math.huge, -math.huge
+                for i = 1, #env.drawnLines do
+                    local ln = env.drawnLines[i]
+                    if ln.width == 2.0 then
+                        minX = math.min(minX, ln.x1, ln.x2)
+                        maxX = math.max(maxX, ln.x1, ln.x2)
+                        minY = math.min(minY, ln.y1, ln.y2)
+                        maxY = math.max(maxY, ln.y1, ln.y2)
+                    end
+                end
+                local zoneCx = (minX + maxX) * 0.5
+                local zoneCy = (minY + maxY) * 0.5
+                local normX = (zoneCx - rcx) / rx
+                local normY = (zoneCy - rcy) / ry
+                local normDist = math.sqrt((normX * normX) + (normY * normY))
+                assert_near(normX, cc.expUx, 1e-3, cc.label .. ": search zone normX mismatch")
+                assert_near(normY, cc.expUy, 1e-3, cc.label .. ": search zone normY mismatch")
+                assert_near(normDist, 0.5, 1e-3, cc.label .. ": search zone normalized distance must stay 0.5")
+            end
+
+            -- 2) Vision cone for cruiser at 90m North facing East (rotZ = 270)
+            triggerEvent("gtasa:police:radarState", resourceRoot, {
+                stars = 2,
+                phase = "ACTIVE_PURSUIT",
+                showCones = true,
+                units = { { veh = cruiser, model = 596 } },
+            })
+
+            for c = 1, #camCases do
+                local cc = camCases[c]
+                env.setCamMatrix({ 100, 100, 15, cc.lookX, cc.lookY, 15 })
+                env.clearDrawLogs()
+                triggerEvent("onClientRender", root)
+
+                -- Collect radial cone rays (x1, y1 is always the unit apex; middle ray s=3 is index 6 in drawnLines)
+                -- Draw order for CONE_ARC_SEGMENTS=6:
+                -- s=0: ray0 (1)
+                -- s=1: ray1 (2), arc0-1 (3)
+                -- s=2: ray2 (4), arc1-2 (5)
+                -- s=3: ray3 (6, center ray!), arc2-3 (7)
+                local centerRay = env.drawnLines[6]
+                assert_not_nil(centerRay, cc.label .. ": expected center cone ray at index 6")
+
+                local apexNormX = (centerRay.x1 - rcx) / rx
+                local apexNormY = (centerRay.y1 - rcy) / ry
+                local apexDist = math.sqrt((apexNormX * apexNormX) + (apexNormY * apexNormY))
+                assert_near(apexNormX, cc.expUx, 1e-3, cc.label .. ": cone apex normX mismatch")
+                assert_near(apexNormY, cc.expUy, 1e-3, cc.label .. ": cone apex normY mismatch")
+                assert_near(apexDist, 0.5, 1e-3, cc.label .. ": cone apex normalized distance must stay 0.5")
+
+                local tipDxNorm = (centerRay.x2 - centerRay.x1) / rx
+                local tipDyNorm = (centerRay.y2 - centerRay.y1) / ry
+                local tipLenNorm = math.sqrt((tipDxNorm * tipDxNorm) + (tipDyNorm * tipDyNorm))
+                assert_near(tipLenNorm, expectedConeLenNorm, 1e-3, cc.label .. ": cone ray norm length mismatch")
+                assert_near(
+                    tipDxNorm / tipLenNorm,
+                    cc.expDirX,
+                    1e-3,
+                    cc.label .. ": cone middle ray X direction mismatch"
+                )
+                assert_near(
+                    tipDyNorm / tipLenNorm,
+                    cc.expDirY,
+                    1e-3,
+                    cc.label .. ": cone middle ray Y direction mismatch"
+                )
+            end
         end
     )
 

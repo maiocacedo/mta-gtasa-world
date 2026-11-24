@@ -102,8 +102,8 @@ local function makeNavApi()
         getNodeById = function(nodeType, nodeId)
             return exports.gtasa_nav:getNodeById(nodeType, nodeId)
         end,
-        getNextNode = function(nodeType, curId, prevId, heading)
-            return exports.gtasa_nav:getNextNode(nodeType, curId, prevId, heading)
+        getNextNode = function(nodeType, curId, prevId, heading, opts)
+            return exports.gtasa_nav:getNextNode(nodeType, curId, prevId, heading, opts)
         end,
         findNearestNode = function(nodeType, x, y, z, maxRadius)
             return exports.gtasa_nav:findNearestNode(nodeType, x, y, z, maxRadius)
