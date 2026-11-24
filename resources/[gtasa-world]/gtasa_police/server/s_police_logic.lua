@@ -34,6 +34,9 @@ local function applyLkpToRecord(rec, lkp)
     elseif lkp.vy ~= nil then
         rec.lastKnownVy = 0
     end
+    if lkp.vehicle ~= nil then
+        rec.lastSeenVehicle = lkp.vehicle
+    end
 end
 
 local function enterActivePursuit(rec, now, resetGrace, lkp)
@@ -50,10 +53,23 @@ local function enterActivePursuit(rec, now, resetGrace, lkp)
     rec.searchRadius = nil
     rec.cooldownStartedAt = nil
     rec.cooldownElapsedMs = 0
+    rec.hiddenSinceMs = nil
+    rec.cooldownBoosted = false
+    rec.vehicleSwapStealth = false
+    rec.vehicleSwapNotified = false
     applyLkpToRecord(rec, lkp)
 end
 
-local function buildStatus(stars, phase, remainingSec, searchCenterX, searchCenterY, searchRadius, cooldownBoosted)
+local function buildStatus(
+    stars,
+    phase,
+    remainingSec,
+    searchCenterX,
+    searchCenterY,
+    searchRadius,
+    cooldownBoosted,
+    vehicleSwapStealth
+)
     return {
         stars = stars or 0,
         phase = phase or "clear",
@@ -62,6 +78,7 @@ local function buildStatus(stars, phase, remainingSec, searchCenterX, searchCent
         searchCenterY = searchCenterY,
         searchRadius = searchRadius,
         cooldownBoosted = (cooldownBoosted == true),
+        vehicleSwapStealth = (vehicleSwapStealth == true),
     }
 end
 
@@ -85,6 +102,11 @@ local function ensurePlayerRecord(state, playerId, nowMs)
             searchRadius = nil,
             cooldownStartedAt = nil,
             cooldownElapsedMs = 0,
+            hiddenSinceMs = nil,
+            cooldownBoosted = false,
+            lastSeenVehicle = nil,
+            vehicleSwapStealth = false,
+            vehicleSwapNotified = false,
             lastKnownX = nil,
             lastKnownY = nil,
             lastKnownZ = nil,
@@ -380,14 +402,15 @@ end
 function M.getPursuitStatusSnapshot(state, playerId, nowMs)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return buildStatus(0, "clear", 0, nil, nil, nil, false)
+        return buildStatus(0, "clear", 0, nil, nil, nil, false, false)
     end
     local rec = state.players[playerId]
     if not rec or (rec.stars or 0) < 1 then
-        return buildStatus(0, "clear", 0, nil, nil, nil, false)
+        return buildStatus(0, "clear", 0, nil, nil, nil, false, false)
     end
     local stars = rec.stars
     local phase = rec.phase or "ACTIVE_PURSUIT"
+    local stealth = (rec.vehicleSwapStealth == true)
     local now = isFinite(nowMs) and nowMs or (rec.lastPhaseTickMs or 0)
     if phase == "SEARCH" then
         local timeoutMs = (Data.SEARCH_TIMEOUT_MS and Data.SEARCH_TIMEOUT_MS[stars]) or 45000
@@ -400,24 +423,27 @@ function M.getPursuitStatusSnapshot(state, playerId, nowMs)
             rec.searchCenterX,
             rec.searchCenterY,
             rec.searchRadius or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[stars]) or 260),
-            false
+            false,
+            stealth
         )
     elseif phase == "COOLDOWN" then
         local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
-        local remSec = math.ceil(math.max(0, cooldownMs - (rec.cooldownElapsedMs or 0)) / 1000)
-        return buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, false)
+        local boosted = (rec.cooldownBoosted == true)
+        local effRate = boosted and (Data.HIDDEN_COOLDOWN_RATE or 1.75) or 1.0
+        local remSec = math.ceil(math.max(0, cooldownMs - (rec.cooldownElapsedMs or 0)) / (1000 * effRate))
+        return buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted, stealth)
     end
-    return buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+    return buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false, stealth)
 end
 
 function M.updatePursuitPhase(state, playerId, hasAnyLOS, playerX, playerY, nowMs, lastSightMs, opts)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false)
+        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false, false)
     end
     local rec = state.players[playerId]
     if not rec or (rec.stars or 0) < 1 then
-        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false)
+        return false, 0, buildStatus(0, "clear", 0, nil, nil, nil, false, false)
     end
 
     local now = tonumber(nowMs) or 0
@@ -462,14 +488,24 @@ function M.updatePursuitPhase(state, playerId, hasAnyLOS, playerX, playerY, nowM
         rec.searchRadius = nil
         rec.cooldownStartedAt = nil
         rec.cooldownElapsedMs = 0
-        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+        rec.hiddenSinceMs = nil
+        rec.cooldownBoosted = false
+        rec.vehicleSwapStealth = false
+        rec.vehicleSwapNotified = false
+        if type(opts) == "table" and opts.seenVehicle ~= nil then
+            rec.lastSeenVehicle = opts.seenVehicle
+        end
+        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false, false)
     end
 
     local phase = rec.phase or "ACTIVE_PURSUIT"
+    local stealth = (rec.vehicleSwapStealth == true)
 
     if phase == "ACTIVE_PURSUIT" then
+        rec.hiddenSinceMs = nil
+        rec.cooldownBoosted = false
         if rec.arrivalGraceUntilMs ~= nil and now < rec.arrivalGraceUntilMs then
-            return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+            return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false, stealth)
         end
         local activeToSearchMs = Data.ACTIVE_TO_SEARCH_MS or 3000
         local unseenMs = math.max(0, now - (rec.lastSeenMs or 0))
@@ -486,10 +522,12 @@ function M.updatePursuitPhase(state, playerId, hasAnyLOS, playerX, playerY, nowM
             rec.cooldownElapsedMs = 0
             local timeoutMs = (Data.SEARCH_TIMEOUT_MS and Data.SEARCH_TIMEOUT_MS[stars]) or 45000
             local remSec = math.ceil(timeoutMs / 1000)
-            return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false)
+            return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false, stealth)
         end
-        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+        return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false, stealth)
     elseif phase == "SEARCH" then
+        rec.hiddenSinceMs = nil
+        rec.cooldownBoosted = false
         local searchRadius = rec.searchRadius or ((Data.SEARCH_ZONE_RADIUS and Data.SEARCH_ZONE_RADIUS[stars]) or 260)
         local centerX = isFinite(rec.searchCenterX) and rec.searchCenterX or rec.lastKnownX
         local centerY = isFinite(rec.searchCenterY) and rec.searchCenterY or rec.lastKnownY
@@ -505,26 +543,31 @@ function M.updatePursuitPhase(state, playerId, hasAnyLOS, playerX, playerY, nowM
             rec.phase = "COOLDOWN"
             rec.cooldownStartedAt = now
             rec.cooldownElapsedMs = 0
+            rec.hiddenSinceMs = nil
+            rec.cooldownBoosted = boosted
             local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
             local remSec = math.ceil(cooldownMs / (1000 * rate))
-            return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted)
+            return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted, stealth)
         end
 
         local remSec = math.ceil(math.max(0, timeoutMs - searchElapsed) / 1000)
-        return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false)
+        return false, stars, buildStatus(stars, "SEARCH", remSec, centerX, centerY, searchRadius, false, stealth)
     elseif phase == "COOLDOWN" then
+        rec.cooldownBoosted = boosted
         rec.cooldownElapsedMs = (rec.cooldownElapsedMs or 0) + (dtMs * rate)
         local cooldownMs = (Data.COOLDOWN_MS and Data.COOLDOWN_MS[stars]) or 70000
         if rec.cooldownElapsedMs >= cooldownMs then
             state.players[playerId] = nil
-            return true, 0, buildStatus(0, "ESCAPED", 0, nil, nil, nil, false)
+            return true, 0, buildStatus(0, "ESCAPED", 0, nil, nil, nil, false, false)
         end
         local remSec = math.ceil(math.max(0, cooldownMs - rec.cooldownElapsedMs) / (1000 * rate))
-        return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted)
+        return false, stars, buildStatus(stars, "COOLDOWN", remSec, nil, nil, nil, boosted, stealth)
     end
 
     rec.phase = "ACTIVE_PURSUIT"
-    return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false)
+    rec.hiddenSinceMs = nil
+    rec.cooldownBoosted = false
+    return false, stars, buildStatus(stars, "ACTIVE_PURSUIT", 0, nil, nil, nil, false, stealth)
 end
 
 -- Legacy compatibility wrapper delegating to the 3-phase GTA IV pursuit FSM
@@ -861,6 +904,250 @@ function M.findNearestWanted(ux, uy, wantedPosList)
         end
     end
     return best
+end
+
+-- ============================================================================
+-- Wave 3: Squad Roles, Interceptor Projection, Vehicle Swap Stealth & Hidden Cooldown
+-- ============================================================================
+
+function M.assignPoliceSquadRoles(units, targetPhase)
+    local roles = {}
+    if type(units) ~= "table" or #units == 0 then
+        return roles
+    end
+
+    if targetPhase == "SEARCH" or targetPhase == "COOLDOWN" then
+        for i = 1, #units do
+            local u = units[i]
+            if type(u) == "table" then
+                local key = (u.id ~= nil) and u.id or i
+                roles[key] = "SEARCHER"
+            end
+        end
+        return roles
+    end
+
+    local totalUnits = 0
+    local rhinoCount = 0
+    local nonRhinos = {}
+    for i = 1, #units do
+        local u = units[i]
+        if type(u) == "table" then
+            totalUnits = totalUnits + 1
+            local key = (u.id ~= nil) and u.id or i
+            local model = tonumber(u.model or u.vehModel) or 0
+            if model == 432 then
+                roles[key] = "PURSUER"
+                rhinoCount = rhinoCount + 1
+            else
+                local rawDist = tonumber(u.dist or u.distToTarget)
+                local dist = isFinite(rawDist) and rawDist or math.huge
+                nonRhinos[#nonRhinos + 1] = {
+                    key = key,
+                    idNum = tonumber(u.id) or i,
+                    order = i,
+                    dist = dist,
+                }
+            end
+        end
+    end
+
+    table.sort(nonRhinos, function(a, b)
+        if math.abs(a.dist - b.dist) > 1e-4 then
+            return a.dist < b.dist
+        end
+        if a.idNum ~= b.idNum then
+            return a.idNum < b.idNum
+        end
+        return a.order < b.order
+    end)
+
+    local initialPursuersTotal = (totalUnits >= 3) and 2 or 1
+    local nonRhinoPursuerSlots = math.max(0, initialPursuersTotal - rhinoCount)
+    local nonRhinoInterceptorSlots = 2
+    local pursuerCount = rhinoCount
+    local interceptorCount = 0
+
+    for k = 1, #nonRhinos do
+        local entry = nonRhinos[k]
+        local role
+        if k <= nonRhinoPursuerSlots then
+            role = "PURSUER"
+            pursuerCount = pursuerCount + 1
+        elseif k <= (nonRhinoPursuerSlots + nonRhinoInterceptorSlots) then
+            role = "INTERCEPTOR"
+            interceptorCount = interceptorCount + 1
+        else
+            if pursuerCount <= interceptorCount then
+                role = "PURSUER"
+                pursuerCount = pursuerCount + 1
+            else
+                role = "INTERCEPTOR"
+                interceptorCount = interceptorCount + 1
+            end
+        end
+        roles[entry.key] = role
+    end
+
+    return roles
+end
+
+function M.computeInterceptorPoint(targetX, targetY, velX, velY)
+    local Data = getData()
+    local x = isFinite(targetX) and targetX or 0.0
+    local y = isFinite(targetY) and targetY or 0.0
+    local vx = isFinite(velX) and velX or 0.0
+    local vy = isFinite(velY) and velY or 0.0
+    local leadSec = Data.INTERCEPTOR_LEAD_SEC or 5.0
+    local maxDist = Data.INTERCEPTOR_MAX_LEAD_DIST or 140.0
+
+    local dx = vx * leadSec
+    local dy = vy * leadSec
+    local dist = math.sqrt((dx * dx) + (dy * dy))
+    if dist > maxDist and dist > 1e-6 then
+        local scale = maxDist / dist
+        dx = dx * scale
+        dy = dy * scale
+    end
+    return x + dx, y + dy
+end
+
+function M.recordSeenVehicle(state, playerId, vehicle)
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil or vehicle == nil then
+        return false
+    end
+    local rec = state.players[playerId]
+    if not rec or (rec.stars or 0) < 1 then
+        return false
+    end
+    rec.lastSeenVehicle = vehicle
+    return true
+end
+
+function M.tryActivateVehicleSwapStealth(state, playerId, newVehicle, hasAnyLOS)
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil or newVehicle == nil then
+        return false, false
+    end
+    local rec = state.players[playerId]
+    if not rec or (rec.stars or 0) < 1 then
+        return false, false
+    end
+    if hasAnyLOS == true then
+        rec.lastSeenVehicle = newVehicle
+        return false, false
+    end
+    if newVehicle == rec.lastSeenVehicle then
+        return false, false
+    end
+    local wasActive = (rec.vehicleSwapStealth == true)
+    rec.vehicleSwapStealth = true
+    local shouldNotify = (not wasActive) and (rec.vehicleSwapNotified ~= true)
+    if shouldNotify then
+        rec.vehicleSwapNotified = true
+    end
+    return true, shouldNotify
+end
+
+function M.clearVehicleSwapStealth(state, playerId, seenVehicle)
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
+        return false
+    end
+    local rec = state.players[playerId]
+    if not rec then
+        return false
+    end
+    local wasActive = (rec.vehicleSwapStealth == true)
+    rec.vehicleSwapStealth = false
+    rec.vehicleSwapNotified = false
+    if seenVehicle ~= nil then
+        rec.lastSeenVehicle = seenVehicle
+    end
+    return wasActive
+end
+
+function M.isVehicleSwapStealthActive(state, playerId)
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
+        return false
+    end
+    local rec = state.players[playerId]
+    return rec ~= nil and (rec.stars or 0) >= 1 and rec.vehicleSwapStealth == true
+end
+
+function M.isPlayerInsideAnyPoliceCone(playerX, playerY, policeUnits, visionRange)
+    local Data = getData()
+    if not isFinite(playerX) or not isFinite(playerY) or type(policeUnits) ~= "table" or #policeUnits == 0 then
+        return false
+    end
+    local defaultRange = (isFinite(visionRange) and visionRange > 0)
+        and visionRange
+        or (Data.VISION_RANGE_NORMAL or 75.0)
+    local minDot = math.cos(math.rad(Data.VISION_CONE_HALF_ANGLE_DEG or 60.0))
+
+    for i = 1, #policeUnits do
+        local u = policeUnits[i]
+        if type(u) == "table" and isFinite(u.x) and isFinite(u.y) then
+            local uRange = (isFinite(u.range) and u.range > 0) and u.range or defaultRange
+            local dx = playerX - u.x
+            local dy = playerY - u.y
+            local dist = math.sqrt((dx * dx) + (dy * dy))
+            if dist < 1e-4 then
+                return true
+            end
+            if dist <= uRange then
+                local rotZ = isFinite(u.rotZ) and u.rotZ or 0.0
+                local rad = math.rad(rotZ)
+                local fwdX = -math.sin(rad)
+                local fwdY = math.cos(rad)
+                local dot = ((dx / dist) * fwdX) + ((dy / dist) * fwdY)
+                if dot >= (minDot - 1e-6) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function M.updateHiddenCooldownState(state, playerId, hasAnyLOS, inAnyCone, speedKmh, nowMs)
+    local Data = getData()
+    if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
+        return 1.0, false
+    end
+    local rec = state.players[playerId]
+    if not rec or (rec.stars or 0) < 1 or rec.phase ~= "COOLDOWN" then
+        if rec then
+            rec.hiddenSinceMs = nil
+            rec.cooldownBoosted = false
+        end
+        return 1.0, false
+    end
+
+    local now = tonumber(nowMs) or 0
+    local spd = tonumber(speedKmh)
+    local maxKmh = Data.HIDDEN_COOLDOWN_MAX_KMH or 10.0
+    local delayMs = Data.HIDDEN_COOLDOWN_DELAY_MS or 4000
+    local boostRate = Data.HIDDEN_COOLDOWN_RATE or 1.75
+
+    local canHide = (hasAnyLOS ~= true) and (inAnyCone ~= true) and isFinite(spd) and (spd < maxKmh)
+    if not canHide then
+        rec.hiddenSinceMs = nil
+        rec.cooldownBoosted = false
+        return 1.0, false
+    end
+
+    if rec.hiddenSinceMs == nil then
+        rec.hiddenSinceMs = now
+        rec.cooldownBoosted = false
+        return 1.0, false
+    end
+
+    if (now - rec.hiddenSinceMs) > delayMs then
+        rec.cooldownBoosted = true
+        return boostRate, true
+    end
+
+    rec.cooldownBoosted = false
+    return 1.0, false
 end
 
 return M

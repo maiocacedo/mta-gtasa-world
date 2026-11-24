@@ -35,7 +35,7 @@ O servidor possui uma **interface dedicada para controle** (sem precisar de mous
    - `4. Stats` — 4 presets instantâneos (`CJ Bombado 200 HP`, `CJ Gordo`, `CJ Magro`, `Hitman / Max`).
    - `5. Teleporte` — Cidades, pontos clássicos e as **3 Arenas Stunt / Megarampas** (além de abrir o Mapa).
    - `6. Mundo & Policia` — Estrelas `0★–6★`, clima, horário, parâmetros ao vivo.
-   - `7. Caos / Extras` — **Superman** (Decolar/Parar + toggle Duplo Pulo), **Câmera 1ª Pessoa (`F3`)**, **Física Knockback**, Godmode, Gravidade e Velocidade do Jogo.
+   - `7. Caos / Extras` — **Superman** (Decolar/Parar + toggle Duplo Pulo), **Câmera 1ª Pessoa (`F3`)**, **Física Knockback**, **Cones Policiais no Radar** (`police_radar_cones`), Godmode, Gravidade e Velocidade do Jogo.
 3. **Navegar nos Itens:** use o **D-Pad (`Cima` / `Baixo`)** ou o **Analógico Esquerdo** (a pé, o CJ fica travado no lugar; no carro, o volante fica travado enquanto o menu está aberto para não bater no poste).
 4. **Confirmar / Ativar:** pressione **`A`** (`joy1`).
 5. **Fechar:** pressione **`B`** (`joy2`) ou **`LB + RB`** novamente.
@@ -66,6 +66,7 @@ O servidor possui uma **interface dedicada para controle** (sem precisar de mous
 | Marcar Destino GPS (Bandeira) | **Clique Esquerdo** ou `Enter` | `A` (`joy1`) | Não teleporta; remove automaticamente ao chegar a `< 20m` |
 | Limpar Waypoint GPS | **Clique Direito**, botão `Limpar GPS` ou `Delete` (a pé) | `X` (`joy3`) | — |
 | Filtrar Categorias de POI | Clique nas 8 categorias da legenda | — | 53 POIs (Pay 'n' Spray, Ammu, Roupas, Fast-Food, Safehouses, Hospitais, Delegacias, Arenas Stunt) |
+| Overlay Tático da Polícia | Automático (quando procurado `>= 1★`) | Automático (quando procurado `>= 1★`) | Espelha **blips policiais piscando** (até `250m` no radar nativo), círculo pulsante da **Zona de Busca** (`SEARCH`) e **cones de visão `120°`** (toggle `Cones Policiais no Radar` em `Caos / Extras`) |
 | Fechar Mapa | `M` ou `Backspace` | `B` (`joy2`) ou `LB + Back` | — |
 
 ### Câmera em Primeira Pessoa

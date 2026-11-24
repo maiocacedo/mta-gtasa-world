@@ -79,6 +79,7 @@ local evadeStatusRequestThrottle = {} -- [player] = last request ms
 local playerRadarActive = {}     -- [player] = true while wanted radar state active
 local searchNodeHistory = {}     -- [player] = { [nodeId] = lastVisitedMs }
 local searchExtrapolationUsed = {} -- [player] = true once initial extrapolated LKP assigned
+local lastObservedPlayerVehicle = {} -- [player] = vehElem
 local tickTimer = nil
 
 local function isResourceAvailable(resName)
@@ -340,6 +341,7 @@ local function normalizeEvadeStatus(status)
         searchCenterY = src.searchCenterY,
         searchRadius = src.searchRadius,
         cooldownBoosted = (src.cooldownBoosted == true),
+        vehicleSwapStealth = (src.vehicleSwapStealth == true),
     }
 end
 
@@ -355,7 +357,8 @@ local function sendEvadeStatus(player, status, force)
         and previous.searchCenterX == payload.searchCenterX
         and previous.searchCenterY == payload.searchCenterY
         and previous.searchRadius == payload.searchRadius
-        and previous.cooldownBoosted == payload.cooldownBoosted then
+        and previous.cooldownBoosted == payload.cooldownBoosted
+        and previous.vehicleSwapStealth == payload.vehicleSwapStealth then
         return
     end
     if payload.stars <= 0 or payload.phase == "clear" or payload.phase == "ESCAPED" then
@@ -369,6 +372,7 @@ local function sendEvadeStatus(player, status, force)
             searchCenterY = payload.searchCenterY,
             searchRadius = payload.searchRadius,
             cooldownBoosted = payload.cooldownBoosted,
+            vehicleSwapStealth = payload.vehicleSwapStealth,
         }
     end
     triggerClientEvent(player, "gtasa:police:evadeStatus", resourceRoot, payload)
@@ -512,6 +516,19 @@ local function buildPedSyncPayload(unit, ped)
     if unit.mode ~= "idle" and type(unit.pedCanShoot) == "table" then
         canShoot = (unit.pedCanShoot[ped] == true)
     end
+    local targetStealthByPlayer = nil
+    local primarySwapStealth = false
+    if unit.mode ~= "idle" then
+        targetStealthByPlayer = {}
+        for i = 1, #targets do
+            local t = targets[i]
+            targetStealthByPlayer[t] = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, t)
+        end
+        if isElement(unit.target) then
+            primarySwapStealth = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, unit.target)
+            targetStealthByPlayer[unit.target] = primarySwapStealth
+        end
+    end
     return {
         ped = ped,
         vehicle = isElement(unit.vehicle) and unit.vehicle or nil,
@@ -519,7 +536,10 @@ local function buildPedSyncPayload(unit, ped)
         targets = (unit.mode ~= "idle") and targets or {},
         stars = (unit.mode ~= "idle") and unit.stars or 0,
         mode = unit.mode or "chase",
+        role = (unit.mode ~= "idle") and (unit.role or "PURSUER") or nil,
         pursuitPhase = (unit.mode ~= "idle") and (unit.searchPhase or "ACTIVE_PURSUIT") or "clear",
+        vehicleSwapStealth = primarySwapStealth,
+        targetStealthByPlayer = targetStealthByPlayer,
         canShoot = canShoot,
         waypoints = (unit.mode ~= "idle") and copyWaypoints(unit.waypoints) or {},
         lkpX = lkpX,
@@ -1013,6 +1033,7 @@ local function setUnitIdle(unit, allPlayerPos)
     unit.waypointGoalZ = nil
     unit.searchPhase = nil
     unit.searchTargetNode = nil
+    unit.role = nil
     unit.forceReplan = false
     unit.pendingRecycle = false
     local clearedShoot = {}
@@ -1404,8 +1425,9 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         return nil
     end
 
+    local deferWaypoints = (type(searchOpts) == "table" and searchOpts.deferWaypoints == true)
     local waypoints, isPartialPath = {}, false
-    if type(tx) == "number" and type(ty) == "number" then
+    if not deferWaypoints and type(tx) == "number" and type(ty) == "number" then
         waypoints, isPartialPath = computeInterceptWaypoints(spawnNode.id, tx, ty, tonumber(tz) or 0)
     end
 
@@ -1427,14 +1449,16 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
         stars = profile.stars,
         intercept = profile.intercept,
         mode = "chase",
+        role = (searchPhase == "SEARCH" or searchPhase == "COOLDOWN") and "SEARCHER" or nil,
         searchPhase = searchPhase,
         searchTargetNode = searchNode,
+        spawnNodeId = spawnNode.id,
         pedCanShoot = {},
         waypoints = waypoints,
         isPartialPath = (isPartialPath == true),
-        waypointGoalX = type(tx) == "number" and tx or nil,
-        waypointGoalY = type(ty) == "number" and ty or nil,
-        waypointGoalZ = type(tx) == "number" and (tonumber(tz) or 0) or nil,
+        waypointGoalX = (not deferWaypoints and type(tx) == "number") and tx or nil,
+        waypointGoalY = (not deferWaypoints and type(ty) == "number") and ty or nil,
+        waypointGoalZ = (not deferWaypoints and type(tx) == "number") and (tonumber(tz) or 0) or nil,
         forceReplan = false,
         pendingRecycle = false,
         lastInterceptAt = getTickCount(),
@@ -1497,6 +1521,7 @@ local function getPlayerExteriorLkp(player)
         z = tonumber(z) or 0,
         vx = (tonumber(vx) or 0) * mps,
         vy = (tonumber(vy) or 0) * mps,
+        vehicle = isElement(veh) and veh or nil,
     }
 end
 
@@ -1723,13 +1748,220 @@ local function getPhaseDespawnRadius(phase)
     return GtasaPoliceData.DESPAWN_RADIUS or 300
 end
 
+local function syncUnitsForTargetStealthChange(targetPlayer)
+    if not isElement(targetPlayer) then
+        return
+    end
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning and unit.mode ~= "idle" and isTargetEligibleForUnit(unit, targetPlayer) then
+            sendUnitSyncState(unit, unit.target or targetPlayer)
+        end
+    end
+end
+
+local function markUnitsDirtyForTarget(targetPlayer, dirtyUnits)
+    if not isElement(targetPlayer) or type(dirtyUnits) ~= "table" then
+        return
+    end
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning and unit.mode ~= "idle" and isTargetEligibleForUnit(unit, targetPlayer) then
+            dirtyUnits[unit] = true
+        end
+    end
+end
+
+local function collectActivePoliceConesForPlayer(player)
+    local cones = {}
+    if not isElement(player) then
+        return cones
+    end
+    local pInt = getElementInterior(player)
+    local pDim = getElementDimension(player)
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning and unit.mode ~= "idle" then
+            local veh = isElement(unit.vehicle) and unit.vehicle or nil
+            local hasVehCop = false
+            if type(unit.peds) == "table" then
+                for i = 1, #unit.peds do
+                    local ped = unit.peds[i]
+                    if isElement(ped) and not isPedDead(ped) then
+                        if veh ~= nil and getPedOccupiedVehicle(ped) == veh then
+                            hasVehCop = true
+                        elseif getElementInterior(ped) == pInt and getElementDimension(ped) == pDim then
+                            local cx, cy = getElementPosition(ped)
+                            local _, _, rz = getElementRotation(ped)
+                            if type(cx) == "number" and type(cy) == "number" then
+                                cones[#cones + 1] = {
+                                    x = cx,
+                                    y = cy,
+                                    rotZ = tonumber(rz) or 0,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+            if hasVehCop and veh ~= nil
+                and getElementInterior(veh) == pInt
+                and getElementDimension(veh) == pDim
+            then
+                local vx, vy = getElementPosition(veh)
+                local _, _, rz = getElementRotation(veh)
+                if type(vx) == "number" and type(vy) == "number" then
+                    cones[#cones + 1] = {
+                        x = vx,
+                        y = vy,
+                        rotZ = tonumber(rz) or 0,
+                    }
+                end
+            end
+        end
+    end
+    return cones
+end
+
+local function resolveUnitWaypointTarget(unit, nowMs)
+    if not unit or not isElement(unit.target) then
+        return nil, nil, nil
+    end
+    if (unit.searchPhase == "SEARCH" or unit.searchPhase == "COOLDOWN")
+        and type(unit.searchTargetNode) == "table"
+        and type(unit.searchTargetNode.x) == "number"
+        and type(unit.searchTargetNode.y) == "number"
+    then
+        return unit.searchTargetNode.x, unit.searchTargetNode.y, tonumber(unit.searchTargetNode.z) or 0
+    end
+
+    local tx, ty, tz
+    local velXMps, velYMps = 0.0, 0.0
+    local targetSpeedKmh = 0.0
+    local usingLkp = false
+
+    if not hasFreshLOS(unit.target, nowMs) then
+        local lx, ly, lz, lvx, lvy = GtasaPoliceLogic.getLastKnownPosition(policeState, unit.target)
+        if type(lx) == "number" and type(ly) == "number" then
+            tx, ty, tz = lx, ly, tonumber(lz) or 0
+            velXMps = tonumber(lvx) or 0.0
+            velYMps = tonumber(lvy) or 0.0
+            targetSpeedKmh = math.sqrt((velXMps * velXMps) + (velYMps * velYMps)) * 3.6
+            usingLkp = true
+        end
+    end
+
+    if not usingLkp then
+        tx, ty, tz = getElementPosition(unit.target)
+        local targetVeh = getPedOccupiedVehicle(unit.target)
+        local velRef = isElement(targetVeh) and targetVeh or unit.target
+        local tvx, tvy, tvz = getElementVelocity(velRef)
+        local mps = GtasaPoliceData.MTA_VEL_TO_MPS or 50.0
+        velXMps = (tonumber(tvx) or 0.0) * mps
+        velYMps = (tonumber(tvy) or 0.0) * mps
+        targetSpeedKmh = GtasaPoliceLogic.computeVehicleSpeedKmh(tvx, tvy, tvz)
+    end
+
+    if type(tx) ~= "number" or type(ty) ~= "number" then
+        return nil, nil, nil
+    end
+
+    if unit.role == "INTERCEPTOR"
+        and unit.searchPhase ~= "SEARCH"
+        and unit.searchPhase ~= "COOLDOWN"
+        and targetSpeedKmh > (GtasaPoliceData.INTERCEPTOR_MIN_TARGET_KMH or 15.0)
+    then
+        local anchor = isElement(unit.vehicle) and unit.vehicle or unit.peds[1]
+        local distToTarget = math.huge
+        if isElement(anchor) then
+            local vx, vy = getElementPosition(anchor)
+            if type(vx) == "number" and type(vy) == "number" then
+                distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
+            end
+        end
+        if distToTarget >= (GtasaPoliceData.INTERCEPTOR_DIRECT_FALLBACK_DIST or 35.0) then
+            tx, ty = GtasaPoliceLogic.computeInterceptorPoint(tx, ty, velXMps, velYMps)
+        end
+    end
+
+    return tx, ty, tonumber(tz) or 0
+end
+
+local function assignSquadRolesForTargets(unitsList, pursuitPhaseByTarget, dirtyUnits, markReplanOnChange)
+    local unitsByTarget = {}
+    for i = 1, #unitsList do
+        local unit = unitsList[i]
+        if activeUnits[unit.id]
+            and not unit.despawning
+            and unit.mode ~= "idle"
+            and isElement(unit.target)
+        then
+            local list = unitsByTarget[unit.target]
+            if not list then
+                list = {}
+                unitsByTarget[unit.target] = list
+            end
+            list[#list + 1] = unit
+        end
+    end
+
+    local minMoveKmh = GtasaPoliceData.INTERCEPTOR_MIN_TARGET_KMH or 15.0
+
+    for target, list in pairs(unitsByTarget) do
+        local phase = pursuitPhaseByTarget[target] or "ACTIVE_PURSUIT"
+        local tx, ty = getElementPosition(target)
+        local targetSpeedKmh = computePlayerSpeedKmh(target)
+        local descriptors = {}
+        for i = 1, #list do
+            local u = list[i]
+            local anchor = isElement(u.vehicle) and u.vehicle or u.peds[1]
+            local dist = math.huge
+            if isElement(anchor) and type(tx) == "number" and type(ty) == "number" then
+                local ux, uy = getElementPosition(anchor)
+                if type(ux) == "number" and type(uy) == "number" then
+                    dist = GtasaPoliceData.dist2D(ux, uy, tx, ty)
+                end
+            end
+            local model = isElement(u.vehicle)
+                and ((type(getElementModel) == "function" and getElementModel(u.vehicle)) or 596)
+                or 0
+            descriptors[#descriptors + 1] = {
+                id = u.id,
+                model = model,
+                dist = dist,
+            }
+        end
+
+        local roles = GtasaPoliceLogic.assignPoliceSquadRoles(descriptors, phase)
+        for i = 1, #list do
+            local u = list[i]
+            local prevRole = u.role
+            local nextRole = roles[u.id] or ((phase == "SEARCH" or phase == "COOLDOWN") and "SEARCHER" or "PURSUER")
+            if prevRole ~= nextRole then
+                u.role = nextRole
+                if type(dirtyUnits) == "table" then
+                    dirtyUnits[u] = true
+                end
+                if markReplanOnChange and prevRole ~= nil then
+                    if prevRole == "INTERCEPTOR"
+                        or prevRole == "SEARCHER"
+                        or nextRole == "SEARCHER"
+                        or targetSpeedKmh > minMoveKmh
+                    then
+                        u.forceReplan = true
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function policeTick()
     local nowMs = getTickCount()
     local wantedPlayers, _ = collectLiveWantedPlayers(false)
     local pursuitPhaseByTarget = {}
     local pursuitStatusByTarget = {}
+    local stealthDirtyTargets = {}
 
-    -- 1. Update per-player 3-phase GTA IV pursuit FSM using fresh Syncer LOS reports.
+    -- 1. Update per-player 3-phase GTA IV pursuit FSM using fresh Syncer LOS reports,
+    --    Vehicle Swap Stealth transitions, and Hidden Cooldown 1.75x boost.
     for i = 1, #wantedPlayers do
         local p = wantedPlayers[i]
         if isElement(p) and GtasaPoliceLogic.getWantedLevel(policeState, p) >= 1 then
@@ -1743,25 +1975,103 @@ local function policeTick()
                     extX, extY = px, py
                 end
             end
+
             local freshLOS, lastSightAt = hasFreshLOS(p, nowMs)
+            local curVeh = getPedOccupiedVehicle(p)
+            local validCurVeh = isElement(curVeh) and curVeh or nil
+            local prevVeh = lastObservedPlayerVehicle[p]
+            lastObservedPlayerVehicle[p] = validCurVeh
+
+            local wasStealth = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, p)
+            if freshLOS then
+                if validCurVeh then
+                    GtasaPoliceLogic.recordSeenVehicle(policeState, p, validCurVeh)
+                end
+            else
+                if validCurVeh ~= nil and validCurVeh ~= prevVeh and not policeVehicles[validCurVeh] then
+                    local activated, shouldNotify = GtasaPoliceLogic.tryActivateVehicleSwapStealth(
+                        policeState, p, validCurVeh, false
+                    )
+                    if activated and shouldNotify then
+                        outputChatBox(
+                            "[Policia] Veiculo trocado fora de visao — deteccao reduzida.",
+                            p, 120, 210, 240
+                        )
+                    end
+                end
+            end
+
+            local preSnap = GtasaPoliceLogic.getPursuitStatusSnapshot(policeState, p, nowMs)
+            local prevPhase = preSnap.phase
+            local cdRate, cdBoosted = 1.0, false
+            local playerSpeedKmh = nil
+            local inAnyCone = false
+
+            if prevPhase == "COOLDOWN" then
+                playerSpeedKmh = computePlayerSpeedKmh(p)
+                if not freshLOS then
+                    local px, py = getElementPosition(p)
+                    if type(px) == "number" and type(py) == "number" then
+                        local cones = collectActivePoliceConesForPlayer(p)
+                        local coneRange = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, p)
+                            and GtasaPoliceData.VISION_RANGE_STEALTH
+                            or GtasaPoliceData.VISION_RANGE_NORMAL
+                        inAnyCone = GtasaPoliceLogic.isPlayerInsideAnyPoliceCone(px, py, cones, coneRange)
+                    end
+                end
+                cdRate, cdBoosted = GtasaPoliceLogic.updateHiddenCooldownState(
+                    policeState, p, freshLOS, inAnyCone, playerSpeedKmh, nowMs
+                )
+            end
+
             local cleared, newStars, status = GtasaPoliceLogic.updatePursuitPhase(
-                policeState, p, freshLOS, extX, extY, nowMs, lastSightAt
+                policeState,
+                p,
+                freshLOS,
+                extX,
+                extY,
+                nowMs,
+                lastSightAt,
+                {
+                    cooldownRate = cdRate,
+                    cooldownBoosted = cdBoosted,
+                    seenVehicle = validCurVeh,
+                }
             )
             if cleared then
                 setPlayerWantedLevel(p, 0)
                 losReports[p] = nil
                 searchNodeHistory[p] = nil
                 searchExtrapolationUsed[p] = nil
+                lastObservedPlayerVehicle[p] = nil
                 sendEvadeStatus(p, status, true)
                 sendRadarStateToPlayer(p, status, true)
                 outputChatBox("[Policia] Voce despistou a policia!", p, 100, 220, 120)
             else
                 if newStars > 0 then
+                    if prevPhase ~= "COOLDOWN" and status.phase == "COOLDOWN" then
+                        -- Prime hiddenSinceMs immediately on COOLDOWN entry if already hidden & slow
+                        playerSpeedKmh = playerSpeedKmh or computePlayerSpeedKmh(p)
+                        local px, py = getElementPosition(p)
+                        local cones = collectActivePoliceConesForPlayer(p)
+                        local coneRange = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, p)
+                            and GtasaPoliceData.VISION_RANGE_STEALTH
+                            or GtasaPoliceData.VISION_RANGE_NORMAL
+                        inAnyCone = (type(px) == "number" and type(py) == "number")
+                            and GtasaPoliceLogic.isPlayerInsideAnyPoliceCone(px, py, cones, coneRange)
+                            or false
+                        GtasaPoliceLogic.updateHiddenCooldownState(
+                            policeState, p, freshLOS, inAnyCone, playerSpeedKmh, nowMs
+                        )
+                    end
                     pursuitPhaseByTarget[p] = status.phase
                     pursuitStatusByTarget[p] = status
                     if status.phase == "ACTIVE_PURSUIT" then
                         searchNodeHistory[p] = nil
                         searchExtrapolationUsed[p] = nil
+                    end
+                    if GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, p) ~= wasStealth then
+                        stealthDirtyTargets[p] = true
                     end
                 end
                 sendEvadeStatus(p, status)
@@ -1949,8 +2259,12 @@ local function policeTick()
         end
     end
 
-    -- 3a. Distributed Search Zone sweeping & initial extrapolated LKP assignment
+    -- 3a. Distributed Search Zone sweeping, initial extrapolated LKP & tactical squad roles
     assignSearchNodesForTargets(unitSnapshot, pursuitStatusByTarget, nowMs, dirtyUnits)
+    assignSquadRolesForTargets(unitSnapshot, pursuitPhaseByTarget, dirtyUnits, true)
+    for targetP, _ in pairs(stealthDirtyTargets) do
+        markUnitsDirtyForTarget(targetP, dirtyUnits)
+    end
 
     -- 3b. Amortized vehicle pursuit A* waypoint refresh (max 3 units per 500ms tick via round-robin cursor)
     if isResourceAvailable("gtasa_nav") and #unitSnapshot > 0 then
@@ -1975,48 +2289,36 @@ local function policeTick()
                 local wantReplan = (unit.forceReplan == true)
                 local periodicDue = (nowMs - (unit.lastInterceptAt or 0)) >= GtasaPoliceData.INTERCEPT_REFRESH_MS
                 if wantReplan or periodicDue then
-                    local tx, ty, tz
-                    if (unit.searchPhase == "SEARCH" or unit.searchPhase == "COOLDOWN")
-                        and type(unit.searchTargetNode) == "table"
-                        and type(unit.searchTargetNode.x) == "number"
-                        and type(unit.searchTargetNode.y) == "number"
-                    then
-                        tx = unit.searchTargetNode.x
-                        ty = unit.searchTargetNode.y
-                        tz = tonumber(unit.searchTargetNode.z) or 0
-                    elseif not hasFreshLOS(unit.target, nowMs) then
-                        tx, ty, tz = GtasaPoliceLogic.getLastKnownPosition(policeState, unit.target)
-                    end
-                    if type(tx) ~= "number" or type(ty) ~= "number" then
-                        tx, ty, tz = getElementPosition(unit.target)
-                    end
-                    local hasWaypoints = (type(unit.waypoints) == "table" and #unit.waypoints > 0)
-                    local goalMoved = (type(unit.waypointGoalX) ~= "number"
-                        or type(unit.waypointGoalY) ~= "number")
-                        or (
-                            GtasaPoliceData.dist2D(unit.waypointGoalX, unit.waypointGoalY, tx, ty)
-                            > WAYPOINT_GOAL_MOVE_THRESHOLD
-                        )
-
-                    if wantReplan or (not hasWaypoints) or goalMoved or (unit.isPartialPath == true) then
-                        local vx, vy, vz = getElementPosition(unit.vehicle)
-                        local startNode = exports.gtasa_nav:findNearestNode("vehicle", vx, vy, vz, 150)
-                        unit.lastInterceptAt = nowMs
-                        unit.forceReplan = false
-                        refreshesDone = refreshesDone + 1
-                        lastCheckedOffset = offset
-
-                        if startNode then
-                            local newWps, newIsPartial = computeInterceptWaypoints(
-                                startNode.id, tx, ty, tonumber(tz) or 0
+                    local tx, ty, tz = resolveUnitWaypointTarget(unit, nowMs)
+                    if type(tx) == "number" and type(ty) == "number" then
+                        local hasWaypoints = (type(unit.waypoints) == "table" and #unit.waypoints > 0)
+                        local goalMoved = (type(unit.waypointGoalX) ~= "number"
+                            or type(unit.waypointGoalY) ~= "number")
+                            or (
+                                GtasaPoliceData.dist2D(unit.waypointGoalX, unit.waypointGoalY, tx, ty)
+                                > WAYPOINT_GOAL_MOVE_THRESHOLD
                             )
-                            unit.isPartialPath = (newIsPartial == true)
-                            unit.waypointGoalX = tx
-                            unit.waypointGoalY = ty
-                            unit.waypointGoalZ = tonumber(tz) or 0
-                            if wantReplan or not sameWaypoints(unit.waypoints, newWps) then
-                                unit.waypoints = newWps
-                                dirtyUnits[unit] = true
+
+                        if wantReplan or (not hasWaypoints) or goalMoved or (unit.isPartialPath == true) then
+                            local vx, vy, vz = getElementPosition(unit.vehicle)
+                            local startNode = exports.gtasa_nav:findNearestNode("vehicle", vx, vy, vz, 150)
+                            unit.lastInterceptAt = nowMs
+                            unit.forceReplan = false
+                            refreshesDone = refreshesDone + 1
+                            lastCheckedOffset = offset
+
+                            if startNode then
+                                local newWps, newIsPartial = computeInterceptWaypoints(
+                                    startNode.id, tx, ty, tonumber(tz) or 0
+                                )
+                                unit.isPartialPath = (newIsPartial == true)
+                                unit.waypointGoalX = tx
+                                unit.waypointGoalY = ty
+                                unit.waypointGoalZ = tonumber(tz) or 0
+                                if wantReplan or not sameWaypoints(unit.waypoints, newWps) then
+                                    unit.waypoints = newWps
+                                    dirtyUnits[unit] = true
+                                end
                             end
                         end
                     end
@@ -2033,6 +2335,7 @@ local function policeTick()
     --    ACTIVE_PURSUIT: 90-170m around cluster (prefer outside <140m frontal cone)
     --    SEARCH: rim of LKP Search Zone (0.75R..1.15R, >=110m from every player)
     --    COOLDOWN: ZERO new spawns
+    local newlySpawnedUnits = {}
     if #extWantedPlayers > 0 and isResourceAvailable("gtasa_nav") and #clusters > 0 then
         local allVehPos = collectAllVehiclePositions()
 
@@ -2154,15 +2457,14 @@ local function policeTick()
                                         break
                                     end
                                     local chosenTarget = pickBalancedTargetForCluster(cluster, spawnTargets)
-                                    local searchOpts = nil
+                                    local searchOpts = {
+                                        phase = clusterPhase,
+                                        deferWaypoints = true,
+                                    }
                                     if clusterPhase == "SEARCH" then
-                                        local assignedSearchNode = pickSearchNodeForNewUnit(
+                                        searchOpts.searchNode = pickSearchNodeForNewUnit(
                                             chosenTarget, pursuitStatusByTarget[chosenTarget], nowMs
                                         )
-                                        searchOpts = {
-                                            phase = "SEARCH",
-                                            searchNode = assignedSearchNode,
-                                        }
                                     end
                                     local spawned = spawnPoliceUnit(
                                         cluster,
@@ -2177,10 +2479,43 @@ local function policeTick()
                                         break
                                     end
                                     dirtyUnits[spawned] = true
+                                    newlySpawnedUnits[#newlySpawnedUnits + 1] = spawned
                                     allVehPos[#allVehPos + 1] = { x = node.x, y = node.y }
                                 end
                             end
                         end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4b. Assign squad roles including newly spawned units and compute their initial role-aware waypoints once
+    if #newlySpawnedUnits > 0 then
+        local allActiveSnapshot = {}
+        for _, u in pairs(activeUnits) do
+            if not u.despawning then
+                allActiveSnapshot[#allActiveSnapshot + 1] = u
+            end
+        end
+        table.sort(allActiveSnapshot, function(a, b)
+            return (a.id or 0) < (b.id or 0)
+        end)
+        assignSquadRolesForTargets(allActiveSnapshot, pursuitPhaseByTarget, dirtyUnits, false)
+
+        if isResourceAvailable("gtasa_nav") then
+            for i = 1, #newlySpawnedUnits do
+                local u = newlySpawnedUnits[i]
+                if activeUnits[u.id] and not u.despawning and u.spawnNodeId ~= nil then
+                    local tx, ty, tz = resolveUnitWaypointTarget(u, nowMs)
+                    if type(tx) == "number" and type(ty) == "number" then
+                        local wps, isPartial = computeInterceptWaypoints(u.spawnNodeId, tx, ty, tonumber(tz) or 0)
+                        u.waypoints = wps
+                        u.isPartialPath = (isPartial == true)
+                        u.waypointGoalX = tx
+                        u.waypointGoalY = ty
+                        u.waypointGoalZ = tonumber(tz) or 0
+                        u.lastInterceptAt = nowMs
                     end
                 end
             end
@@ -2214,6 +2549,7 @@ function setWantedLevel(player, stars, _reason)
         return false, 0
     end
     local previousStars = GtasaPoliceLogic.getWantedLevel(policeState, player)
+    local wasStealth = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, player)
     local nowMs = getTickCount()
     local lkp = (type(stars) == "number" and stars > 0) and getPlayerExteriorLkp(player) or nil
     local ok, curStars = GtasaPoliceLogic.setWantedLevel(policeState, player, stars, nowMs, lkp)
@@ -2225,12 +2561,19 @@ function setWantedLevel(player, stars, _reason)
     searchExtrapolationUsed[player] = nil
     if curStars == 0 then
         losReports[player] = nil
+        lastObservedPlayerVehicle[player] = nil
         local clearStatus = { stars = 0, phase = "clear", remainingSec = 0, cooldownBoosted = false }
         if previousStars > 0 then
             sendEvadeStatus(player, clearStatus, true)
         end
         sendRadarStateToPlayer(player, clearStatus, false)
         cleanupOrphanUnits(player, false)
+    else
+        local curVeh = getPedOccupiedVehicle(player)
+        lastObservedPlayerVehicle[player] = isElement(curVeh) and curVeh or nil
+        if wasStealth then
+            syncUnitsForTargetStealthChange(player)
+        end
     end
     return true, curStars
 end
@@ -2239,20 +2582,37 @@ function addCrime(player, crimeType, _metadata)
     if not isElement(player) or getElementType(player) ~= "player" then
         return 0, false
     end
+    local wasStealth = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, player)
     local nowMs = getTickCount()
     local lkp = getPlayerExteriorLkp(player)
     local newStars, changed, err = GtasaPoliceLogic.addCrime(policeState, player, crimeType, nowMs, lkp)
-    if err == "unknown_crime" or err == "cooldown" then
+    if err == "unknown_crime" then
+        return newStars, false
+    end
+    if err == "cooldown" then
+        if wasStealth then
+            local curVeh = getPedOccupiedVehicle(player)
+            local validVeh = isElement(curVeh) and curVeh or nil
+            GtasaPoliceLogic.clearVehicleSwapStealth(policeState, player, validVeh)
+            lastObservedPlayerVehicle[player] = validVeh
+            syncUnitsForTargetStealthChange(player)
+            sendEvadeStatus(player, GtasaPoliceLogic.getPursuitStatusSnapshot(policeState, player, nowMs), true)
+        end
         return newStars, false
     end
 
     setPlayerWantedLevel(player, newStars)
     searchNodeHistory[player] = nil
     searchExtrapolationUsed[player] = nil
+    local curVeh = getPedOccupiedVehicle(player)
+    lastObservedPlayerVehicle[player] = isElement(curVeh) and curVeh or nil
+    if wasStealth then
+        syncUnitsForTargetStealthChange(player)
+    end
 
     -- Accomplice propagation for vehicle occupants on crime
     if newStars > 0 then
-        local veh = getPedOccupiedVehicle(player)
+        local veh = curVeh
         if isElement(veh) then
             local occupants = collectVehiclePlayerOccupants(veh)
             local affected = GtasaPoliceLogic.propagateCrimeToVehicleOccupants(
@@ -2292,6 +2652,7 @@ function clearWantedLevel(player, _reason)
     losReports[player] = nil
     searchNodeHistory[player] = nil
     searchExtrapolationUsed[player] = nil
+    lastObservedPlayerVehicle[player] = nil
     setPlayerWantedLevel(player, 0)
     local clearStatus = { stars = 0, phase = "clear", remainingSec = 0, cooldownBoosted = false }
     if hadStars then
@@ -2439,8 +2800,31 @@ local function handlePlayerVehicleEnter(vehicle, seat, jacked)
         )
     end
 
-    if seat == 0 and isElement(jacked) and getElementType(jacked) == "ped" then
+    local isCarjacking = (seat == 0 and isElement(jacked) and getElementType(jacked) == "ped")
+    if isCarjacking then
         addCrime(player, "carjacking")
+    end
+
+    lastObservedPlayerVehicle[player] = vehicle
+
+    -- Wave 3: Vehicle Swap Stealth when entering a different non-police vehicle out of LOS
+    if not elevated and not polUnit and not isCarjacking
+        and GtasaPoliceLogic.getWantedLevel(policeState, player) >= 1
+    then
+        local hasLOS = hasFreshLOS(player, nowMs)
+        local activated, shouldNotify = GtasaPoliceLogic.tryActivateVehicleSwapStealth(
+            policeState, player, vehicle, hasLOS
+        )
+        if activated then
+            if shouldNotify then
+                outputChatBox(
+                    "[Policia] Veiculo trocado fora de visao — deteccao reduzida.",
+                    player, 120, 210, 240
+                )
+            end
+            syncUnitsForTargetStealthChange(player)
+            sendEvadeStatus(player, GtasaPoliceLogic.getPursuitStatusSnapshot(policeState, player, nowMs), true)
+        end
     end
 end
 
@@ -2701,6 +3085,7 @@ local function handlePlayerQuit()
     playerRadarActive[player] = nil
     searchNodeHistory[player] = nil
     searchExtrapolationUsed[player] = nil
+    lastObservedPlayerVehicle[player] = nil
     losReports[player] = nil
     losThrottle[player] = nil
     clearTargetFromLosThrottle(player)
@@ -2775,6 +3160,18 @@ local function handleElementDestroy()
     local elem = source
     stolenPoliceVehicles[elem] = nil
     vehicleLastAttacker[elem] = nil
+    for p, veh in pairs(lastObservedPlayerVehicle) do
+        if veh == elem then
+            lastObservedPlayerVehicle[p] = nil
+        end
+    end
+    if type(policeState) == "table" and type(policeState.players) == "table" then
+        for _, rec in pairs(policeState.players) do
+            if rec.lastSeenVehicle == elem then
+                rec.lastSeenVehicle = nil
+            end
+        end
+    end
     vehicleDamageThrottle[elem] = nil
     for _, byVeh in pairs(vehicleDamageThrottle) do
         byVeh[elem] = nil
@@ -2879,6 +3276,7 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     end
     byTarget[targetPlayer] = nowMs
 
+    local isSwapStealth = GtasaPoliceLogic.isVehicleSwapStealthActive(policeState, targetPlayer)
     local visible = (hasLOS == true)
     if visible then
         local sameSpace = (getElementInterior(copPed) == getElementInterior(targetPlayer))
@@ -2888,7 +3286,10 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
         else
             local cx, cy, cz = getElementPosition(copPed)
             local tx, ty, tz = getElementPosition(targetPlayer)
-            if GtasaPoliceData.dist3D(cx, cy, cz, tx, ty, tz) > GtasaPoliceData.POLICE_DETECTION_RADIUS then
+            local maxDist = isSwapStealth
+                and (GtasaPoliceData.VISION_RANGE_STEALTH or 40.0)
+                or GtasaPoliceData.POLICE_DETECTION_RADIUS
+            if GtasaPoliceData.dist3D(cx, cy, cz, tx, ty, tz) > maxDist then
                 visible = false
             end
         end
@@ -2906,7 +3307,8 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
     if visible and policeState.players[targetPlayer] then
         local tx, ty, tz = getElementPosition(targetPlayer)
         local targetVeh = getPedOccupiedVehicle(targetPlayer)
-        local velRef = isElement(targetVeh) and targetVeh or targetPlayer
+        local validVeh = isElement(targetVeh) and targetVeh or nil
+        local velRef = validVeh or targetPlayer
         local tvx, tvy = getElementVelocity(velRef)
         local mps = GtasaPoliceData.MTA_VEL_TO_MPS or 50.0
         GtasaPoliceLogic.updateLastKnownPosition(
@@ -2914,6 +3316,17 @@ local function handleReportLOS(copPed, targetPlayer, hasLOS)
             (tonumber(tvx) or 0) * mps,
             (tonumber(tvy) or 0) * mps
         )
+        if isSwapStealth then
+            GtasaPoliceLogic.clearVehicleSwapStealth(policeState, targetPlayer, validVeh)
+            syncUnitsForTargetStealthChange(targetPlayer)
+            sendEvadeStatus(
+                targetPlayer,
+                GtasaPoliceLogic.getPursuitStatusSnapshot(policeState, targetPlayer, nowMs),
+                true
+            )
+        elseif validVeh ~= nil then
+            GtasaPoliceLogic.recordSeenVehicle(policeState, targetPlayer, validVeh)
+        end
     end
 end
 
@@ -3158,6 +3571,7 @@ handleResourceStop = function()
     playerRadarActive = {}
     searchNodeHistory = {}
     searchExtrapolationUsed = {}
+    lastObservedPlayerVehicle = {}
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:onStoreRobberyStarted", root, handleStoreRobberyStarted)

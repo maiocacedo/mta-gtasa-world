@@ -1028,6 +1028,142 @@ describe("gtasa_police :: shared data & pure logic", function()
             assert_eq(cooldownPol.despawnRadius, 340)
         end
     )
+
+    it("[W3-1] exposes Wave 3 constants, squad roles, interceptor projection, stealth & hidden cooldown helpers",
+        function()
+            local Data, Logic = loadLogicModule()
+
+            -- 1) Wave 3 constants
+            assert_near(Data.INTERCEPTOR_LEAD_SEC, 5.0, 1e-6)
+            assert_near(Data.INTERCEPTOR_MAX_LEAD_DIST, 140.0, 1e-6)
+            assert_near(Data.VEHICLE_SWAP_RECOGNITION_DIST, 25.0, 1e-6)
+            assert_near(Data.HIDDEN_COOLDOWN_MAX_KMH, 10.0, 1e-6)
+            assert_eq(Data.HIDDEN_COOLDOWN_DELAY_MS, 4000)
+            assert_near(Data.HIDDEN_COOLDOWN_RATE, 1.75, 1e-6)
+
+            -- 2) assignPoliceSquadRoles: ACTIVE_PURSUIT with 1 Rhino + 3 cruisers
+            local squad4 = {
+                { id = 10, model = 596, dist = 90.0 },
+                { id = 11, model = 432, dist = 120.0 }, -- Rhino: always PURSUER
+                { id = 12, model = 596, dist = 35.0 },  -- closest cruiser: PURSUER
+                { id = 13, model = 596, dist = 60.0 },  -- next cruiser: INTERCEPTOR
+            }
+            local rolesActive = Logic.assignPoliceSquadRoles(squad4, "ACTIVE_PURSUIT")
+            assert_eq(rolesActive[11], "PURSUER", "Rhino (432) must always be PURSUER in ACTIVE_PURSUIT")
+            assert_eq(rolesActive[12], "PURSUER", "closest cruiser alongside Rhino must be PURSUER")
+            assert_eq(rolesActive[13], "INTERCEPTOR", "2nd cruiser must be INTERCEPTOR")
+            assert_eq(rolesActive[10], "INTERCEPTOR", "3rd cruiser must be INTERCEPTOR")
+
+            -- 2 cruisers -> 1 PURSUER + 1 INTERCEPTOR
+            local squad2 = {
+                { id = 1, model = 596, dist = 50.0 },
+                { id = 2, model = 596, dist = 25.0 },
+            }
+            local roles2 = Logic.assignPoliceSquadRoles(squad2, "ACTIVE_PURSUIT")
+            assert_eq(roles2[2], "PURSUER")
+            assert_eq(roles2[1], "INTERCEPTOR")
+
+            -- 6 cruisers -> 2 PURSUER, 2 INTERCEPTOR, then alternating PURSUER / INTERCEPTOR
+            local squad6 = {
+                { id = 1, model = 596, dist = 10 },
+                { id = 2, model = 596, dist = 20 },
+                { id = 3, model = 596, dist = 30 },
+                { id = 4, model = 596, dist = 40 },
+                { id = 5, model = 596, dist = 50 },
+                { id = 6, model = 596, dist = 60 },
+            }
+            local roles6 = Logic.assignPoliceSquadRoles(squad6, "ACTIVE_PURSUIT")
+            assert_eq(roles6[1], "PURSUER")
+            assert_eq(roles6[2], "PURSUER")
+            assert_eq(roles6[3], "INTERCEPTOR")
+            assert_eq(roles6[4], "INTERCEPTOR")
+            assert_eq(roles6[5], "PURSUER")
+            assert_eq(roles6[6], "INTERCEPTOR")
+
+            -- SEARCH & COOLDOWN -> every unit (including Rhino) becomes SEARCHER
+            local rolesSearch = Logic.assignPoliceSquadRoles(squad4, "SEARCH")
+            local rolesCooldown = Logic.assignPoliceSquadRoles(squad4, "COOLDOWN")
+            for _, u in ipairs(squad4) do
+                assert_eq(rolesSearch[u.id], "SEARCHER", "SEARCH must assign SEARCHER to all units")
+                assert_eq(rolesCooldown[u.id], "SEARCHER", "COOLDOWN must assign SEARCHER to all units")
+            end
+
+            -- 3) computeInterceptorPoint: targetPos + clamp(vel * 5s, max 140m)
+            local ix1, iy1 = Logic.computeInterceptorPoint(100, 200, 20, 0) -- 20 m/s * 5s = 100m East
+            assert_near(ix1, 200.0, 1e-4)
+            assert_near(iy1, 200.0, 1e-4)
+            local ix2, iy2 = Logic.computeInterceptorPoint(100, 200, 30, 40) -- 50 m/s * 5s = 250m -> clamped 140m
+            assert_near(ix2, 100 + (140 * 0.6), 1e-4)
+            assert_near(iy2, 200 + (140 * 0.8), 1e-4)
+            local ix0, iy0 = Logic.computeInterceptorPoint(100, 200, 0, 0)
+            assert_near(ix0, 100.0, 1e-4)
+            assert_near(iy0, 200.0, 1e-4)
+
+            -- 4) isPlayerInsideAnyPoliceCone (+-60 deg frontal cone, default 75m)
+            local cops = { { x = 100, y = 100, rotZ = 0 } } -- facing North (0, +1)
+            assert_true(Logic.isPlayerInsideAnyPoliceCone(100, 150, cops), "50m ahead must be inside cone")
+            assert_false(Logic.isPlayerInsideAnyPoliceCone(100, 185, cops), "85m ahead (>75m) must be outside cone")
+            assert_false(Logic.isPlayerInsideAnyPoliceCone(100, 70, cops), "30m behind must be outside cone")
+            assert_false(Logic.isPlayerInsideAnyPoliceCone(140, 100, cops), "40m East (90 deg) must be outside cone")
+            local copsWest = { { x = 100, y = 100, rotZ = 90 } } -- facing West (-1, 0) via MTA fwd = (-sin rz, cos rz)
+            assert_true(
+                Logic.isPlayerInsideAnyPoliceCone(50, 100, copsWest),
+                "50m West ahead of rotZ=90 must be inside cone"
+            )
+            assert_false(
+                Logic.isPlayerInsideAnyPoliceCone(150, 100, copsWest),
+                "50m East behind rotZ=90 must be outside cone"
+            )
+
+            -- 5) Pure Vehicle Swap Stealth & Hidden Cooldown state transitions
+            local st = Logic.createState()
+            Logic.setWantedLevel(st, "p1", 2, 1000, { x = 0, y = 0, z = 10, vehicle = "carA" })
+            assert_false(Logic.isVehicleSwapStealthActive(st, "p1"))
+
+            -- Same vehicle out of LOS -> does NOT activate
+            local sameAct, sameNote = Logic.tryActivateVehicleSwapStealth(st, "p1", "carA", false)
+            assert_false(sameAct)
+            assert_false(sameNote)
+
+            -- Different vehicle while IN LOS -> does NOT activate and updates lastSeenVehicle
+            local losAct, losNote = Logic.tryActivateVehicleSwapStealth(st, "p1", "carB", true)
+            assert_false(losAct)
+            assert_false(losNote)
+
+            -- Swap to carC out of LOS -> activates + notifies once
+            local act1, note1 = Logic.tryActivateVehicleSwapStealth(st, "p1", "carC", false)
+            assert_true(act1)
+            assert_true(note1)
+            assert_true(Logic.isVehicleSwapStealthActive(st, "p1"))
+
+            -- Second swap while already hidden -> stays active, NO duplicate notification
+            local act2, note2 = Logic.tryActivateVehicleSwapStealth(st, "p1", "carD", false)
+            assert_true(act2)
+            assert_false(note2)
+
+            -- New crime clears vehicleSwapStealth
+            Logic.addCrime(st, "p1", "public_shooting", 5000, { x = 10, y = 10, z = 10, vehicle = "carD" })
+            assert_false(Logic.isVehicleSwapStealthActive(st, "p1"))
+
+            -- Hidden Cooldown 1.75x in COOLDOWN after > 4000ms at < 10 km/h outside cones
+            Logic.setWantedLevel(st, "p2", 1, 1000, { x = 0, y = 0, z = 10 })
+            Logic.updatePursuitPhase(st, "p2", false, 0, 0, 11000)   -- SEARCH
+            Logic.updatePursuitPhase(st, "p2", false, 200, 0, 12000) -- COOLDOWN
+            local r0, b0 = Logic.updateHiddenCooldownState(st, "p2", false, false, 0.0, 12000)
+            assert_near(r0, 1.0, 1e-6)
+            assert_false(b0)
+            local r4, b4 = Logic.updateHiddenCooldownState(st, "p2", false, false, 5.0, 16000)
+            assert_near(r4, 1.0, 1e-6)
+            assert_false(b4, "exact 4000ms boundary must not boost yet (> 4000ms)")
+            local r5, b5 = Logic.updateHiddenCooldownState(st, "p2", false, false, 5.0, 16500)
+            assert_near(r5, 1.75, 1e-6)
+            assert_true(b5, "> 4000ms stopped outside cones must activate 1.75x hidden cooldown")
+            -- Accelerating >= 10 km/h resets hidden timer & boost
+            local rFast, bFast = Logic.updateHiddenCooldownState(st, "p2", false, false, 15.0, 17000)
+            assert_near(rFast, 1.0, 1e-6)
+            assert_false(bFast, "accelerating >= 10 km/h must disable cooldownBoosted")
+        end
+    )
 end)
 
 -- ============================================================================
@@ -1367,8 +1503,10 @@ describe("gtasa_police :: server adapter integration", function()
             assert_eq(cdPayload.phase, "COOLDOWN")
             assert_eq(getWantedLevel(p), 3)
 
-            -- Re-entering old Search Zone in COOLDOWN without LOS keeps COOLDOWN and clears ALL 3* -> 0* after 40s!
+            -- Re-entering old Search Zone in COOLDOWN without LOS keeps COOLDOWN and clears ALL 3* -> 0* after 40s
+            -- (moving at 18 km/h >= 10 km/h so normal 1.0x cooldown rate applies without Wave 3 hidden boost)
             setElementPosition(p, 2500, -1688, 13.5)
+            setElementVelocity(p, 0.1, 0, 0)
             mock.advanceTime(39500)
             assert_eq(getWantedLevel(p), 3)
             mock.clearClientEvents()
@@ -3174,6 +3312,413 @@ describe("gtasa_police :: server adapter integration", function()
         assert_eq(getWantedLevel(pA), 3, "Player A under continuous LOS must stay at 3*")
         assert_eq(getWantedLevel(pB), 0, "Player B outside Search Zone must complete COOLDOWN and escape 3* -> 0*")
     end)
+
+    it("[W3-1] assigns PURSUER/INTERCEPTOR/SEARCHER roles and routes INTERCEPTOR to projected road node ahead",
+        function()
+            installMocks({
+                centerX = 2495,
+                centerY = -1688,
+                ringRadius = 115,
+                nodeCount = 16,
+                extraRings = {
+                    { cx = 2595, cy = -1688, count = 8, radius = 25 }, -- Road nodes ~100m East ahead of moving target
+                },
+            })
+            loadServerMain()
+
+            local p = mock.createPlayer("Speeder", "SERW31I", { pos = { 2495, -1688, 13.5 } })
+            local car = createVehicle(411, 2495, -1688, 13.5, 0, 0, 270) -- Facing East
+            setElementVelocity(car, 0.4, 0, 0) -- 72 km/h (20 m/s) East -> 5s lead = +100m East (2595, -1688)
+            warpPedIntoVehicle(p, car, 0)
+
+            mock.clearClientEvents()
+            setWantedLevel(p, 3, "test_w3_roles") -- 4 units
+            mock.advanceTime(500)
+            assert_eq(getActivePoliceCount(), 4)
+
+            -- Collect latest sync payloads by vehicle
+            local byVeh = {}
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicle then
+                    byVeh[ev.args[1].vehicle] = ev.args[1]
+                end
+            end
+
+            local pursuerCount = 0
+            local interceptorCount = 0
+            local interceptorProjected = false
+            for _, pl in pairs(byVeh) do
+                if pl.role == "PURSUER" then
+                    pursuerCount = pursuerCount + 1
+                elseif pl.role == "INTERCEPTOR" then
+                    interceptorCount = interceptorCount + 1
+                    local wps = pl.waypoints
+                    if type(wps) == "table" and #wps > 0 then
+                        local lastWp = wps[#wps]
+                        -- Projected node ~100m East (x > 2560) instead of current player x = 2495!
+                        if lastWp.x > 2560 then
+                            interceptorProjected = true
+                        end
+                    end
+                end
+            end
+            assert_eq(pursuerCount, 2, "4 cruisers in ACTIVE_PURSUIT must assign 2 PURSUERs")
+            assert_eq(interceptorCount, 2, "4 cruisers in ACTIVE_PURSUIT must assign 2 INTERCEPTORs")
+            assert_true(
+                interceptorProjected,
+                "INTERCEPTOR must receive A* waypoints routed to road node projected ahead of velocity vector"
+            )
+
+            -- Enter SEARCH after 10s arrival grace -> all units switch to SEARCHER
+            mock.clearClientEvents()
+            mock.advanceTime(10000)
+            local searchRoles = {}
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicle then
+                    searchRoles[ev.args[1].vehicle] = ev.args[1].role
+                end
+            end
+            local searcherCount = 0
+            for _, role in pairs(searchRoles) do
+                assert_eq(role, "SEARCHER", "SEARCH phase must assign SEARCHER to all active units")
+                searcherCount = searcherCount + 1
+            end
+            assert_true(searcherCount >= 2, "SEARCH must sync SEARCHER role to active units")
+        end
+    )
+
+    it("[W3-1] activates Vehicle Swap Stealth out of LOS (one-time notice) and clears on <=25m recognition or crime",
+        function()
+            installMocks()
+            loadServerMain()
+
+            local p = mock.createPlayer("Swapper", "SERW31S", { pos = { 2495, -1688, 13.5 } })
+            local carA = createVehicle(411, 2495, -1688, 13.5)
+            local carB = createVehicle(560, 2498, -1688, 13.5)
+            local carC = createVehicle(415, 2501, -1688, 13.5)
+
+            warpPedIntoVehicle(p, carA, 0)
+            setWantedLevel(p, 2, "test_swap_stealth")
+            mock.advanceTime(500)
+
+            -- Grab a police ped and sync it to p
+            local cop = nil
+            for _, ped in ipairs(getElementsByType("ped")) do
+                if isPolicePed(ped) then
+                    cop = ped
+                    break
+                end
+            end
+            assert_not_nil(cop)
+            mock.setElementSyncer(cop, p)
+
+            -- Confirm player is seen in carA at 20m
+            setElementPosition(cop, 2515, -1688, 13.5)
+            mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
+            mock.advanceTime(500)
+
+            -- Break LOS (> 2000ms LOS_EXPIRE_MS)
+            mock.advanceTime(2500)
+
+            -- Re-entering SAME carA out of LOS must NOT activate vehicleSwapStealth
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carA, 0)
+            local chatBeforeSame = #mock.getChatLog()
+            triggerEvent("onPlayerVehicleEnter", p, carA, 0, nil)
+            assert_eq(#mock.getChatLog(), chatBeforeSame, "re-entering same seen vehicle must not trigger swap notice")
+
+            -- Swapping to NEW carB out of LOS activates vehicleSwapStealth + sends ONE-TIME chat notice!
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carB, 0)
+            local chatBeforeSwap1 = #mock.getChatLog()
+            mock.clearClientEvents()
+            triggerEvent("onPlayerVehicleEnter", p, carB, 0, nil)
+
+            local swapNoticeCount = 0
+            local chatAfterSwap1 = mock.getChatLog()
+            for i = chatBeforeSwap1 + 1, #chatAfterSwap1 do
+                local msg = chatAfterSwap1[i]
+                if msg.visibleTo == p and string.find(string.lower(msg.text), "trocado fora de visao") then
+                    swapNoticeCount = swapNoticeCount + 1
+                end
+            end
+            assert_eq(swapNoticeCount, 1, "swapping vehicle out of LOS must send one-time stealth chat notice")
+
+            local sawSyncStealth = false
+            local sawEvadeStealth = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicleSwapStealth == true then
+                    sawSyncStealth = true
+                elseif ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].vehicleSwapStealth == true then
+                    sawEvadeStealth = true
+                end
+            end
+            assert_true(sawSyncStealth, "vehicleSwapStealth=true must be synced to police Syncer")
+            assert_true(sawEvadeStealth, "vehicleSwapStealth=true must be included in evadeStatus")
+
+            -- Swapping while dismounting onto foot for a tick, entering carC, and returning to carB
+            -- MUST keep vehicleSwapStealth=true and emit EXACTLY 1 chat notice total!
+            removePedFromVehicle(p)
+            mock.advanceTime(600)
+            warpPedIntoVehicle(p, carC, 0)
+            triggerEvent("onPlayerVehicleEnter", p, carC, 0, nil)
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carB, 0)
+            triggerEvent("onPlayerVehicleEnter", p, carB, 0, nil)
+
+            local totalSwapNotices = 0
+            local chatAfterAllSwaps = mock.getChatLog()
+            for i = chatBeforeSwap1 + 1, #chatAfterAllSwaps do
+                local msg = chatAfterAllSwaps[i]
+                if msg.visibleTo == p and string.find(string.lower(msg.text), "trocado fora de visao") then
+                    totalSwapNotices = totalSwapNotices + 1
+                end
+            end
+            assert_eq(totalSwapNotices, 1, "dismounting + swapping carC -> carB must keep exactly 1 chat notice")
+
+            local function queryStealthFromEvadeStatus()
+                mock.clearClientEvents()
+                mock.triggerServerEvent(p, "gtasa:police:requestEvadeStatus", resourceRoot)
+                local lastPayload = nil
+                for _, ev in ipairs(mock.getClientEvents()) do
+                    if ev.name == "gtasa:police:evadeStatus" and ev.target == p then
+                        lastPayload = ev.args[1]
+                    end
+                end
+                assert_not_nil(lastPayload, "requestEvadeStatus must return evadeStatus payload")
+                return lastPayload.vehicleSwapStealth
+            end
+
+            assert_true(
+                queryStealthFromEvadeStatus(),
+                "vehicleSwapStealth must remain true after dismounting for 600ms, entering carC, and returning to carB"
+            )
+
+            -- Move back into carC (stealth still active, 0 extra notices) for 54m / 19m LOS checks
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carC, 0)
+            mock.clearClientEvents()
+            triggerEvent("onPlayerVehicleEnter", p, carC, 0, nil)
+            local enterCarCEvade = nil
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p then
+                    enterCarCEvade = ev.args[1]
+                end
+            end
+            assert_not_nil(enterCarCEvade)
+            assert_true(enterCarCEvade.vehicleSwapStealth, "stealth must be true before 55m LOS test")
+
+            -- Distant LOS report at 54m (> 40m stealth range) is rejected by server while vehicleSwapStealth active
+            setElementPosition(cop, 2555, -1688, 13.5) -- 54m from carC at x=2501
+            mock.advanceTime(600)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
+            mock.advanceTime(500)
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p and ev.args[1] then
+                    assert_true(ev.args[1].vehicleSwapStealth, "54m LOS must not clear stealth in evadeStatus")
+                elseif ev.name == "gtasa:policeSyncState" and ev.args[1] then
+                    assert_true(ev.args[1].vehicleSwapStealth, "54m LOS must not clear stealth in policeSyncState")
+                end
+            end
+            assert_true(
+                queryStealthFromEvadeStatus(),
+                "vehicleSwapStealth must remain true after 54m LOS report (rejected by 40m stealth clamp)"
+            )
+
+            -- Close recognition at 19m (<= 25m) MUST transition vehicleSwapStealth true -> false!
+            setElementPosition(cop, 2520, -1688, 13.5) -- 19m from carC
+            mock.advanceTime(600)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p, "gtasa:police:reportLOS", resourceRoot, cop, p, true)
+            mock.advanceTime(500)
+            local sawClearedSync = false
+            local sawClearedEvade = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicleSwapStealth == false then
+                    sawClearedSync = true
+                elseif ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].vehicleSwapStealth == false then
+                    sawClearedEvade = true
+                end
+            end
+            assert_true(
+                sawClearedSync,
+                "close LOS recognition (<=25m) must clear vehicleSwapStealth in policeSyncState"
+            )
+            assert_true(
+                sawClearedEvade,
+                "close LOS recognition (<=25m) must clear vehicleSwapStealth in evadeStatus"
+            )
+
+            -- Re-activate stealth out of LOS on carB, confirm true, then commit new crime -> clears true -> false!
+            mock.advanceTime(2500)
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carB, 0)
+            mock.clearClientEvents()
+            triggerEvent("onPlayerVehicleEnter", p, carB, 0, nil)
+            local reactivatedEvade = nil
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p then
+                    reactivatedEvade = ev.args[1]
+                end
+            end
+            assert_not_nil(reactivatedEvade, "re-entering carB out of LOS must emit evadeStatus")
+            assert_true(
+                reactivatedEvade.vehicleSwapStealth,
+                "vehicleSwapStealth must be reactivated on carB before crime"
+            )
+
+            mock.clearClientEvents()
+            addCrime(p, "public_shooting")
+            mock.advanceTime(500)
+            local sawClearedOnCrime = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].vehicleSwapStealth == false then
+                    sawClearedOnCrime = true
+                end
+            end
+            assert_true(sawClearedOnCrime, "committing a new crime must clear vehicleSwapStealth")
+
+            -- Re-activate stealth on carC and commit same crime WITHIN cooldown -> MUST still clear stealth!
+            mock.advanceTime(1200)
+            removePedFromVehicle(p)
+            warpPedIntoVehicle(p, carC, 0)
+            mock.clearClientEvents()
+            triggerEvent("onPlayerVehicleEnter", p, carC, 0, nil)
+            local stealthBeforeCooldownCrime = nil
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p then
+                    stealthBeforeCooldownCrime = ev.args[1]
+                end
+            end
+            assert_not_nil(stealthBeforeCooldownCrime, "re-entering carC out of LOS must emit evadeStatus")
+            assert_true(
+                stealthBeforeCooldownCrime.vehicleSwapStealth,
+                "stealth must be active on carC before cooldown crime"
+            )
+
+            mock.clearClientEvents()
+            local _, cdChanged = addCrime(p, "public_shooting")
+            assert_false(cdChanged, "second public_shooting within 8000ms must hit crime cooldown")
+            mock.advanceTime(500)
+            local sawClearedSyncOnCooldown = false
+            local sawClearedEvadeOnCooldown = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:policeSyncState" and ev.args[1] and ev.args[1].vehicleSwapStealth == false then
+                    sawClearedSyncOnCooldown = true
+                elseif ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].vehicleSwapStealth == false then
+                    sawClearedEvadeOnCooldown = true
+                end
+            end
+            assert_true(
+                sawClearedSyncOnCooldown,
+                "crime during cooldown must still clear vehicleSwapStealth in policeSyncState"
+            )
+            assert_true(
+                sawClearedEvadeOnCooldown,
+                "crime during cooldown must still clear vehicleSwapStealth in evadeStatus"
+            )
+        end
+    )
+
+    it("[W3-1] accelerates COOLDOWN at 1.75x when stationary (<10 km/h) outside cones >4s and resets on speed/cone",
+        function()
+            installMocks({
+                centerX = 2495,
+                centerY = -1688,
+                ringRadius = 115,
+                nodeCount = 16,
+            })
+            loadServerMain()
+
+            local p = mock.createPlayer("Hider", "SERW31H", { pos = { 2495, -1688, 13.5 } })
+            local car = createVehicle(411, 2495, -1688, 13.5)
+            warpPedIntoVehicle(p, car, 0)
+            setWantedLevel(p, 1, "test_hidden_cd") -- COOLDOWN_MS[1] = 20000ms, SEARCH_ZONE_RADIUS[1] = 140m
+            mock.advanceTime(500)
+
+            -- Expire 10s arrival grace -> SEARCH, then exit 140m Search Zone -> COOLDOWN (outside all police cones)
+            mock.advanceTime(10000)
+            setElementPosition(car, 2750, -1688, 13.5)
+            setElementPosition(p, 2750, -1688, 13.5)
+            setElementVelocity(car, 0, 0, 0)
+            mock.advanceTime(500) -- enters COOLDOWN and primes hiddenSinceMs
+
+            -- Stay stationary for 4500ms (> 4000ms) -> cooldownBoosted must become true!
+            mock.clearClientEvents()
+            mock.advanceTime(4500)
+            local sawBoosted = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].phase == "COOLDOWN"
+                    and ev.args[1].cooldownBoosted == true then
+                    sawBoosted = true
+                end
+            end
+            assert_true(sawBoosted, "staying <10 km/h outside cones for >4s in COOLDOWN must set cooldownBoosted=true")
+
+            -- Accelerate to > 15 km/h (0.15 * 180 = 27 km/h) -> cooldownBoosted MUST turn off immediately!
+            setElementVelocity(car, 0.15, 0, 0)
+            mock.clearClientEvents()
+            mock.advanceTime(500)
+            local sawBoostOff = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].phase == "COOLDOWN"
+                    and ev.args[1].cooldownBoosted == false then
+                    sawBoostOff = true
+                end
+            end
+            assert_true(sawBoostOff, "accelerating > 15 km/h in COOLDOWN must disable cooldownBoosted")
+
+            -- Entering a police unit's frontal vision cone while stationary must also disable cooldownBoosted!
+            setElementVelocity(car, 0, 0, 0)
+            mock.advanceTime(4500) -- re-activate boost
+            local polVeh = nil
+            for _, v in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(v) then
+                    polVeh = v
+                    break
+                end
+            end
+            assert_not_nil(polVeh)
+            setElementPosition(polVeh, 2750, -1738, 13.5) -- 50m South of player at (2750, -1688)
+            setElementRotation(polVeh, 0, 0, 0)           -- Facing North directly at player (inside +-60 deg cone)
+            mock.clearClientEvents()
+            mock.advanceTime(500)
+            local sawConeReset = false
+            for _, ev in ipairs(mock.getClientEvents()) do
+                if ev.name == "gtasa:police:evadeStatus" and ev.target == p
+                    and ev.args[1] and ev.args[1].phase == "COOLDOWN"
+                    and ev.args[1].cooldownBoosted == false then
+                    sawConeReset = true
+                end
+            end
+            assert_true(sawConeReset, "being inside a police unit's vision cone must disable cooldownBoosted")
+
+            -- Fresh 1* COOLDOWN stayed stationary the entire time: finishes in ~1/1.75 after 4s (< 15s vs 20s)
+            setElementPosition(polVeh, 2495, -1688, 13.5)
+            setElementPosition(car, 2495, -1688, 13.5)
+            setElementPosition(p, 2495, -1688, 13.5)
+            setElementVelocity(car, 0, 0, 0)
+            setWantedLevel(p, 1, "test_hidden_cd_fast")
+            mock.advanceTime(10500) -- SEARCH
+            setElementPosition(car, 2750, -1688, 13.5)
+            setElementPosition(p, 2750, -1688, 13.5)
+            mock.advanceTime(500) -- enters COOLDOWN (t_cd = 0)
+            -- 4s at 1.0x (= 4000ms) + 9.5s at 1.75x (= 16625ms) = 20625ms >= 20000ms -> escaped by 13.5s..14s!
+            mock.advanceTime(14000)
+            assert_eq(
+                getWantedLevel(p),
+                0,
+                "1* COOLDOWN (20s) hidden at 1.75x after 4s must finish within 14s (well under 20s)"
+            )
+        end
+    )
 end)
 
 -- ============================================================================
@@ -5283,6 +5828,174 @@ describe("gtasa_police :: client Syncer controller", function()
                 0,
                 "stopClientSync must remove onClientProjectileCreation handler"
             )
+        end
+    )
+
+    it("[W3-1] keeps INTERCEPTOR on intercept waypoints >=35m even with clear LOS, and converges <35m", function()
+        local analogControls = {}
+        local syncerMap = {}
+
+        _G.localPlayer = mock.createPlayer("LocalInterc", "SERW31CI", { pos = { 100, 160, 13.5 } })
+        _G.isElementSyncer = function(el) return syncerMap[el] == true end
+        _G.setPedControlState = function() return true end
+        _G.setPedAnalogControlState = function(ped, ctrl, val)
+            analogControls[ped] = analogControls[ped] or {}
+            analogControls[ped][ctrl] = val
+        end
+        _G.isLineOfSightClear = function() return true end
+        mock.setProcessLineOfSightHandler(function() return false end) -- 100% clear Driveable LOS!
+
+        addEvent("gtasa:police:reportLOS", true)
+        addEvent("gtasa:police:reportStuckReplan", true)
+
+        GtasaPoliceData = nil
+        GtasaPoliceClient = nil
+        dofile(DATA_PATH)
+        dofile(CLIENT_PATH)
+
+        -- Cruiser facing North at (100, 100), suspect 60m North at (100, 160) with full Driveable LOS.
+        -- Intercept waypoints route West (LEFT, vehicle_left > 0) to cut off parallel street!
+        local suspect = _G.localPlayer
+        local suspectCar = createVehicle(411, 100, 160, 13.5, 0, 0, 0)
+        warpPedIntoVehicle(suspect, suspectCar, 0)
+
+        local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0)
+        local cop = createPed(280, 100, 100, 13.5)
+        warpPedIntoVehicle(cop, cruiser, 0)
+        syncerMap[cruiser] = true
+
+        triggerEvent("gtasa:policeSyncState", resourceRoot, {
+            ped = cop,
+            vehicle = cruiser,
+            target = suspect,
+            targets = { suspect },
+            stars = 3,
+            mode = "chase",
+            pursuitPhase = "ACTIVE_PURSUIT",
+            role = "INTERCEPTOR",
+            waypoints = {
+                { id = 1, x = 60, y = 100, z = 13.5 },
+                { id = 2, x = 20, y = 140, z = 13.5 },
+            },
+        })
+
+        -- At 60m (>= 35m): INTERCEPTOR must follow waypoints West (vehicle_left > 0.5), NOT chase straight North!
+        mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+        assert_true(
+            (analogControls[cop]["vehicle_left"] or 0) > 0.5,
+            "INTERCEPTOR at 60m (>=35m) must keep following intercept waypoints instead of direct pursuit"
+        )
+
+        -- Move suspect to 25m North (< 35m) with clear Driveable LOS -> INTERCEPTOR converges directly North!
+        setElementPosition(suspectCar, 100, 125, 13.5)
+        setElementPosition(suspect, 100, 125, 13.5)
+        mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+        assert_near(
+            analogControls[cop]["vehicle_left"] or 0,
+            0,
+            1e-4,
+            "INTERCEPTOR within <35m with Driveable LOS must converge directly onto target"
+        )
+        assert_near(analogControls[cop]["vehicle_right"] or 0, 0, 1e-4)
+        mock.setProcessLineOfSightHandler(nil)
+    end)
+
+    it("[W3-1] enforces Vehicle Swap Stealth 40m frontal range and <=25m instant vs 0.5s grace recognition in Syncer",
+        function()
+            local syncerMap = {}
+            local losRayCalls = 0
+
+            _G.localPlayer = mock.createPlayer("LocalSwap", "SERW31CS", { pos = { 100, 155, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function() return true end
+            _G.isLineOfSightClear = function()
+                losRayCalls = losRayCalls + 1
+                return true
+            end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = _G.localPlayer
+            local swappedCar = createVehicle(560, 100, 155, 13.5)
+            warpPedIntoVehicle(suspect, swappedCar, 0)
+
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            -- 1) At 55m ahead (> 40m stealth range) with vehicleSwapStealth=true -> NOT detected, 0 raycasts!
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                vehicleSwapStealth = true,
+                targetStealthByPlayer = { [suspect] = true },
+                waypoints = {},
+            })
+            losRayCalls = 0
+            mock.clearServerEvents()
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_eq(losRayCalls, 0, "vehicleSwapStealth at 55m (>40m) must skip raycast and not detect")
+
+            -- 2) At 32m ahead (25..40m) -> requires 0.5s Awareness Grace before reporting LOS=true
+            setElementPosition(swappedCar, 100, 132, 13.5)
+            setElementPosition(suspect, 100, 132, 13.5)
+            mock.clearServerEvents()
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:police:reportLOS" then
+                    assert_false(ev.args[3] == true, "vehicleSwapStealth at 32m must NOT confirm on 1st tick")
+                end
+            end
+            mock.clearServerEvents()
+            mock.advanceTime(600) -- past 500ms Awareness Grace
+            local recognized32m = false
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:police:reportLOS" and ev.args[3] == true then
+                    recognized32m = true
+                end
+            end
+            assert_true(recognized32m, "vehicleSwapStealth at 32m must confirm recognition after 0.5s grace")
+
+            -- 3) Coop isolation: innocent/non-stealth player B at 55m IS detected while stealth player A at 55m is NOT
+            local suspectB = mock.createPlayer("CoopNonStealth", "SERW31CB", { pos = { 100, 155, 13.5 } })
+            setElementPosition(swappedCar, 100, 155, 13.5)
+            setElementPosition(suspect, 100, 155, 13.5)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect, suspectB },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                vehicleSwapStealth = true,
+                targetStealthByPlayer = { [suspect] = true, [suspectB] = false },
+                waypoints = {},
+            })
+            mock.clearServerEvents()
+            mock.advanceTime(720) -- past 500ms grace
+            local sawA, sawB = false, false
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:police:reportLOS" and ev.args[3] == true then
+                    if ev.args[2] == suspect then sawA = true end
+                    if ev.args[2] == suspectB then sawB = true end
+                end
+            end
+            assert_false(sawA, "stealth player A at 55m must remain undetected")
+            assert_true(sawB, "non-stealth coop player B at 55m must still be detected normally")
         end
     )
 end)

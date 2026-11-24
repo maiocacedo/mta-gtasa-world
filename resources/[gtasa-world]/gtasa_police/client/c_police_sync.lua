@@ -752,8 +752,10 @@ local function updateVehiclePursuit(
     local wps = st.waypoints
     local hasWaypoints = (type(wps) == "table" and #wps > 0)
     local useWaypoints = false
+    local isInterceptorFar = (st.role == "INTERCEPTOR")
+        and (distToTarget >= (GtasaPoliceData.INTERCEPTOR_DIRECT_FALLBACK_DIST or 35.0))
     if hasWaypoints then
-        if usingLkp then
+        if usingLkp or isInterceptorFar then
             useWaypoints = true
         else
             local distToDirect = GtasaPoliceData.dist2D(vx, vy, directGoalX, directGoalY)
@@ -1165,17 +1167,27 @@ end
 
 GtasaPoliceClient.evaluatePolicePerception = evaluatePolicePerception
 
+local function isTargetVehicleSwapStealth(target, st)
+    if not isElement(target) then
+        return false
+    end
+    if type(st.targetStealthByPlayer) == "table" and st.targetStealthByPlayer[target] ~= nil then
+        return st.targetStealthByPlayer[target] == true
+    end
+    if st.vehicleSwapStealth == true and (st.target == nil or target == st.target) then
+        return true
+    end
+    if type(getElementData) == "function" and getElementData(target, "gtasa:vehicleSwapStealth") == true then
+        return true
+    end
+    return false
+end
+
 local function isTargetStealth(target, st)
     if not isElement(target) then
         return false
     end
-    if st.vehicleSwapStealth == true then
-        return true
-    end
-    if type(st.targetStealthByPlayer) == "table" and st.targetStealthByPlayer[target] == true then
-        return true
-    end
-    if type(getElementData) == "function" and getElementData(target, "gtasa:vehicleSwapStealth") == true then
+    if isTargetVehicleSwapStealth(target, st) then
         return true
     end
     local targetVeh = getPedOccupiedVehicle(target)
@@ -1256,7 +1268,9 @@ local function evaluateTargetAwareness(st, cand, detectedNow, dist3D, nowMs)
         end
         return false
     end
-    local graceDist = GtasaPoliceData.AWARENESS_GRACE_DIST or 25.0
+    local graceDist = isTargetVehicleSwapStealth(cand, st)
+        and (GtasaPoliceData.VEHICLE_SWAP_RECOGNITION_DIST or GtasaPoliceData.AWARENESS_GRACE_DIST or 25.0)
+        or (GtasaPoliceData.AWARENESS_GRACE_DIST or 25.0)
     local graceMs = GtasaPoliceData.AWARENESS_GRACE_MS or 500
     st.awarenessStartMs = st.awarenessStartMs or {}
     if dist3D <= graceDist then
@@ -1351,8 +1365,9 @@ local function syncTick()
                         end
 
                         local inSearchOrCooldown = (st.pursuitPhase == "SEARCH" or st.pursuitPhase == "COOLDOWN")
+                        local primarySwapStealth = isTargetVehicleSwapStealth(target, st)
                         local hasPerceptionLOS
-                        if inSearchOrCooldown then
+                        if inSearchOrCooldown or primarySwapStealth then
                             hasPerceptionLOS = primaryConfirmed
                         else
                             hasPerceptionLOS = primaryDetected
@@ -1498,6 +1513,7 @@ local function handlePoliceSyncState(payload)
         targets = type(payload.targets) == "table" and payload.targets or {},
         stars = tonumber(payload.stars) or 1,
         mode = payload.mode or "chase",
+        role = payload.role or (prev and prev.role) or "PURSUER",
         pursuitPhase = payload.pursuitPhase or (prev and prev.pursuitPhase) or "ACTIVE_PURSUIT",
         vehicleSwapStealth = (payload.vehicleSwapStealth == true),
         targetStealthByPlayer = type(payload.targetStealthByPlayer) == "table" and payload.targetStealthByPlayer or nil,
