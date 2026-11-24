@@ -8,6 +8,8 @@ M.MAX_WANTED = 6
 
 M.SPAWN_MIN_RADIUS = 80
 M.SPAWN_MAX_RADIUS = 160
+M.EVASION_SPAWN_MIN_RADIUS = 180
+M.EVASION_SPAWN_MAX_RADIUS = 300
 M.DESPAWN_RADIUS = 190
 M.CLUSTER_RADIUS = 200
 M.MIN_SPAWN_SEPARATION = 14
@@ -52,6 +54,7 @@ M.POLICE_REVERSE_DURATION_MS = 1350
 -- Timing & distances
 M.LOS_REPORT_THROTTLE_MS = 500
 M.LOS_EXPIRE_MS = 2000
+M.POLICE_DETECTION_RADIUS = 70.0
 M.PUBLIC_SHOT_WITNESS_RADIUS = 65.0
 M.PUBLIC_SHOT_THROTTLE_MS = 1000
 M.INTERCEPT_REFRESH_MS = 2000
@@ -153,7 +156,7 @@ M.REGIONAL_POLICE = {
 
 M.ESCALATION = {
     [1] = {
-        maxVehicles = 2,
+        maxVehicles = 3,
         pedsPerVeh = 2,
         force = "regional",
         intercept = false,
@@ -161,7 +164,7 @@ M.ESCALATION = {
         decayMs = 45000,
     },
     [2] = {
-        maxVehicles = 2,
+        maxVehicles = 5,
         pedsPerVeh = 2,
         force = "regional",
         intercept = false,
@@ -169,7 +172,7 @@ M.ESCALATION = {
         decayMs = 75000,
     },
     [3] = {
-        maxVehicles = 2,
+        maxVehicles = 5,
         pedsPerVeh = 2,
         force = "regional",
         intercept = true,
@@ -177,7 +180,7 @@ M.ESCALATION = {
         decayMs = 150000,
     },
     [4] = {
-        maxVehicles = 2,
+        maxVehicles = 6,
         pedsPerVeh = 2,
         force = "swat",
         intercept = true,
@@ -188,7 +191,7 @@ M.ESCALATION = {
         decayMs = 150000,
     },
     [5] = {
-        maxVehicles = 2,
+        maxVehicles = 6,
         pedsPerVeh = 2,
         force = "fbi",
         intercept = true,
@@ -198,7 +201,7 @@ M.ESCALATION = {
         decayMs = 150000,
     },
     [6] = {
-        maxVehicles = 2,
+        maxVehicles = 7,
         pedsPerVeh = 2,
         force = "army",
         intercept = true,
@@ -614,6 +617,224 @@ function M.computePoliceObstacleAvoidance(
         targetKmh = 0,
         startReverse = false,
     }
+end
+
+-- Native GTA:SA / MTA 1.6 HUD layout constants (640x448 virtual space).
+-- Sources: gta-reversed-modern (Hud.cpp), mtasa-blue (CHudSA.cpp, CFontSA.cpp, CSettingsSA.cpp),
+-- and GTA:SA 1.0 US CHud::DrawWanted (0x58D9A0; WantedY 0x866C5C = 114.0, YScale 0x866C64 = 1.21).
+M.HUD_VIRTUAL_W = 640.0
+M.HUD_VIRTUAL_H = 448.0
+M.HUD_BASE_ASPECT = 4.0 / 3.0
+M.HUD_WANTED_RIGHT_MARGIN_VIRTUAL = 32.0
+M.HUD_WANTED_TOP_VIRTUAL = 114.0
+M.HUD_WANTED_FONT_SCALE_X = 0.6
+M.HUD_WANTED_FONT_SCALE_Y = 1.21
+M.HUD_WANTED_EMPTY_SCALE_MULT = 1.2
+M.HUD_FONT_HEIGHT_PER_SCALE = 18.0
+M.HUD_WANTED_STAR_STEP_VIRTUAL = 22.0
+M.HUD_WANTED_MAX_STARS = 6
+M.HUD_TOP_RIGHT_TOP_VIRTUAL = 20.0
+M.HUD_TOP_RIGHT_WIDTH_VIRTUAL = 190.0
+
+-- Evade banner layout constants (720p reference height)
+M.EVADE_BANNER_REF_H = 720.0
+M.EVADE_BANNER_WIDTH_720 = 294.0
+M.EVADE_BANNER_HEIGHT_720 = 36.0
+M.EVADE_BANNER_GAP_720 = 6.0
+M.EVADE_BANNER_ACCENT_W_720 = 4.0
+M.EVADE_BANNER_TEXT_PAD_L_720 = 10.0
+M.EVADE_BANNER_TEXT_PAD_R_720 = 6.0
+M.EVADE_BANNER_TEXT_SCALE_720 = 0.9
+M.EVADE_BANNER_SCREEN_MARGIN_720 = 8.0
+
+local function resolveAspectRatioValue(screenW, screenH, aspectRatioSetting)
+    if aspectRatioSetting == "4:3" then
+        return 4.0 / 3.0
+    elseif aspectRatioSetting == "16:10" then
+        return 16.0 / 10.0
+    elseif aspectRatioSetting == "16:9" then
+        return 16.0 / 9.0
+    end
+    return screenW / screenH
+end
+
+function M.computeNativeHudScale(screenW, screenH, hudMatchAspectRatio, aspectRatioSetting)
+    local sw = (isFinite(screenW) and screenW > 0) and screenW or 1280.0
+    local sh = (isFinite(screenH) and screenH > 0) and screenH or 720.0
+    local scaleX = sw / M.HUD_VIRTUAL_W
+    local baseScaleY = sh / M.HUD_VIRTUAL_H
+
+    if hudMatchAspectRatio == false then
+        return scaleX, baseScaleY
+    end
+
+    local aspect = resolveAspectRatioValue(sw, sh, aspectRatioSetting)
+    local aspectFactor = aspect / M.HUD_BASE_ASPECT
+    if hudMatchAspectRatio == nil then
+        -- Conservative default: MTA 1.6 enables HUD Match Aspect Ratio by default,
+        -- so never place the fallback above the aspect-adjusted widescreen position.
+        aspectFactor = math.max(1.0, aspectFactor)
+    end
+    return scaleX, baseScaleY * aspectFactor
+end
+
+function M.computeNativeWantedStarsRect(screenW, screenH, hudMatchAspectRatio, aspectRatioSetting)
+    local sw = (isFinite(screenW) and screenW > 0) and screenW or 1280.0
+    local sh = (isFinite(screenH) and screenH > 0) and screenH or 720.0
+    local scaleX, scaleY = M.computeNativeHudScale(sw, sh, hudMatchAspectRatio, aspectRatioSetting)
+
+    local right = sw - (M.HUD_WANTED_RIGHT_MARGIN_VIRTUAL * scaleX)
+    local width = (M.HUD_WANTED_STAR_STEP_VIRTUAL * M.HUD_WANTED_MAX_STARS) * scaleX
+    local left = right - width
+    local top = M.HUD_WANTED_TOP_VIRTUAL * scaleY
+    local height = (M.HUD_WANTED_FONT_SCALE_Y * M.HUD_WANTED_EMPTY_SCALE_MULT * M.HUD_FONT_HEIGHT_PER_SCALE) * scaleY
+
+    return {
+        left = left,
+        top = top,
+        right = right,
+        bottom = top + height,
+        width = width,
+        height = height,
+        source = "fallback",
+    }
+end
+
+function M.computeNativeTopRightHudRect(screenW, screenH, hudMatchAspectRatio, aspectRatioSetting)
+    local sw = (isFinite(screenW) and screenW > 0) and screenW or 1280.0
+    local sh = (isFinite(screenH) and screenH > 0) and screenH or 720.0
+    local scaleX, scaleY = M.computeNativeHudScale(sw, sh, hudMatchAspectRatio, aspectRatioSetting)
+    local stars = M.computeNativeWantedStarsRect(sw, sh, hudMatchAspectRatio, aspectRatioSetting)
+
+    local top = M.HUD_TOP_RIGHT_TOP_VIRTUAL * scaleY
+    local right = stars.right
+    local left = right - (M.HUD_TOP_RIGHT_WIDTH_VIRTUAL * scaleX)
+    return {
+        left = left,
+        top = top,
+        right = right,
+        bottom = stars.bottom,
+    }
+end
+
+function M.buildWantedStarsRectFromApi(screenW, screenH, posX, posY, sizeW, sizeH, textW, textH, _fontAlignment)
+    local sw = (isFinite(screenW) and screenW > 0) and screenW or 1280.0
+    local sh = (isFinite(screenH) and screenH > 0) and screenH or 720.0
+    if not isFinite(posX) or not isFinite(posY) then
+        return nil
+    end
+    -- CHudSA returns (0, 0) before RenderWanted has drawn at least once.
+    if posX <= 0 or posY <= 0 or posX > sw or posY >= sh then
+        return nil
+    end
+
+    local baseScaleY = sh / M.HUD_VIRTUAL_H
+    local baseScaleX = sw / M.HUD_VIRTUAL_W
+    local fontScaleMaxH = 8.0 * baseScaleY
+    local fontScaleMaxW = 8.0 * baseScaleX
+
+    local heightFromText = (isFinite(textH) and textH > 0) and textH or nil
+    local heightFromSize = nil
+    if isFinite(sizeH) and sizeH > 0 then
+        if sizeH < fontScaleMaxH then
+            -- MTA 1.6 "wanted" is a text component: "size" returns CFont scaleY.
+            heightFromSize = sizeH * M.HUD_FONT_HEIGHT_PER_SCALE * M.HUD_WANTED_EMPTY_SCALE_MULT
+        else
+            heightFromSize = sizeH
+        end
+    end
+
+    local starHeightPx
+    if heightFromText and heightFromSize then
+        starHeightPx = math.max(heightFromText, heightFromSize)
+    else
+        starHeightPx = heightFromText or heightFromSize
+    end
+    if not starHeightPx or starHeightPx <= 0 or starHeightPx >= (sh * 0.5) then
+        return nil
+    end
+
+    local groupWidthPx
+    if isFinite(textW) and textW > 0 then
+        groupWidthPx = textW * M.HUD_WANTED_MAX_STARS
+    elseif isFinite(sizeW) and sizeW > 0 then
+        if sizeW < fontScaleMaxW then
+            groupWidthPx = (sizeW / M.HUD_WANTED_FONT_SCALE_X)
+                * M.HUD_WANTED_STAR_STEP_VIRTUAL
+                * M.HUD_WANTED_MAX_STARS
+        elseif sizeW >= (sw * 0.08) then
+            groupWidthPx = sizeW
+        else
+            groupWidthPx = sizeW * M.HUD_WANTED_MAX_STARS
+        end
+    else
+        groupWidthPx = M.HUD_WANTED_STAR_STEP_VIRTUAL * M.HUD_WANTED_MAX_STARS * baseScaleX
+    end
+
+    -- GTA:SA CHud::DrawWanted always anchors the star row right-aligned ("right") at posX.
+    -- Ignore external fontAlignment because MTA's getter returns global CFontSA::GetOrientation().
+    local right = posX
+    local left = posX - groupWidthPx
+
+    return {
+        left = left,
+        top = posY,
+        right = right,
+        bottom = posY + starHeightPx,
+        width = right - left,
+        height = starHeightPx,
+        source = "api",
+    }
+end
+
+function M.computeEvadeBannerRect(screenW, screenH, starsRect, hudMatchAspectRatio, aspectRatioSetting)
+    local sw = (isFinite(screenW) and screenW > 0) and screenW or 1280.0
+    local sh = (isFinite(screenH) and screenH > 0) and screenH or 720.0
+    local uiScale = sh / M.EVADE_BANNER_REF_H
+
+    local starsRight, starsBottom
+    if type(starsRect) == "table" then
+        local r = starsRect.right
+        if not isFinite(r) and isFinite(starsRect.x) then
+            local rw = starsRect.w or starsRect.width
+            if isFinite(rw) then
+                r = starsRect.x + rw
+            end
+        end
+        local b = starsRect.bottom
+        if not isFinite(b) and isFinite(starsRect.y) then
+            local rh = starsRect.h or starsRect.height
+            if isFinite(rh) then
+                b = starsRect.y + rh
+            end
+        end
+        if isFinite(r) and isFinite(b) and r > 0 and b > 0 then
+            starsRight = r
+            starsBottom = b
+        end
+    end
+
+    if not starsRight or not starsBottom then
+        local fallback = M.computeNativeWantedStarsRect(sw, sh, hudMatchAspectRatio, aspectRatioSetting)
+        starsRight = fallback.right
+        starsBottom = fallback.bottom
+    end
+
+    local margin = M.EVADE_BANNER_SCREEN_MARGIN_720 * uiScale
+    local maxW = math.max(1.0, sw - (margin * 2.0))
+    local w = math.min(M.EVADE_BANNER_WIDTH_720 * uiScale, maxW)
+    local h = M.EVADE_BANNER_HEIGHT_720 * uiScale
+    local gap = M.EVADE_BANNER_GAP_720 * uiScale
+
+    local x = M.clamp(starsRight - w, margin, math.max(margin, sw - w - margin))
+    local y = M.clamp(starsBottom + gap, margin, math.max(margin, sh - h - margin))
+
+    local textScale = M.EVADE_BANNER_TEXT_SCALE_720 * uiScale
+    local accentW = M.EVADE_BANNER_ACCENT_W_720 * uiScale
+    local padLeft = M.EVADE_BANNER_TEXT_PAD_L_720 * uiScale
+    local padRight = M.EVADE_BANNER_TEXT_PAD_R_720 * uiScale
+
+    return x, y, w, h, textScale, accentW, padLeft, padRight
 end
 
 return M

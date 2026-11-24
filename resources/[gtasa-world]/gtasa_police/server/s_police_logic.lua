@@ -258,36 +258,65 @@ function M.shouldUnitReboard(vehModel, distToTarget, dismountedAtMs, nowMs)
     return dist > Data.REBOARD_DIST
 end
 
-function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs)
+function M.updateLastKnownPosition(state, playerId, x, y, z, nowMs)
+    local rec = type(state) == "table" and type(state.players) == "table" and state.players[playerId]
+    if not rec or (rec.stars or 0) < 1 then return false end
+    local now = tonumber(nowMs) or 0
+    if isFinite(x) and isFinite(y) then
+        rec.lastKnownX, rec.lastKnownY = x, y
+        rec.lastKnownZ = isFinite(z) and z or (rec.lastKnownZ or 0)
+    end
+    rec.lastSeenMs = now
+    return true
+end
+
+function M.getLastKnownPosition(state, playerId)
+    local rec = type(state) == "table" and type(state.players) == "table" and state.players[playerId]
+    if not rec then return nil, nil, nil end
+    return rec.lastKnownX, rec.lastKnownY, rec.lastKnownZ
+end
+
+function M.updateEscapeDecay(state, playerId, hasAnyLOS, nowMs, lastSightMs)
     local Data = getData()
     if type(state) ~= "table" or type(state.players) ~= "table" or playerId == nil then
-        return false, 0
+        return false, 0, { stars = 0, phase = "clear", remainingDist = 0, remainingSec = 0 }
     end
     local rec = state.players[playerId]
     if not rec or (rec.stars or 0) < 1 then
-        return false, 0
+        return false, 0, { stars = 0, phase = "clear", remainingDist = 0, remainingSec = 0 }
     end
-
     local now = tonumber(nowMs) or 0
     if hasAnyLOS == true then
-        rec.lastSeenMs = now
-        return false, rec.stars
+        local sightAt = tonumber(lastSightMs) or now
+        if sightAt > now then sightAt = now end
+        if sightAt > (rec.lastSeenMs or 0) then rec.lastSeenMs = sightAt end
+        return false, rec.stars, {
+            stars = rec.stars, phase = "chase", remainingDist = 0,
+            remainingSec = 0,
+        }
     end
-
     local tier = Data.ESCALATION[rec.stars]
     local decayMs = (tier and tier.decayMs) or 150000
-    if (now - (rec.lastSeenMs or 0)) >= decayMs then
+    local elapsed = math.max(0, now - (rec.lastSeenMs or 0))
+    local remainingSec = math.ceil(math.max(0, decayMs - elapsed) / 1000)
+    local phase = elapsed <= Data.LOS_EXPIRE_MS and "search" or "evading"
+    if elapsed >= decayMs then
         local newStars = rec.stars - 1
         if newStars <= 0 then
             state.players[playerId] = nil
-            return true, 0
+            return true, 0, { stars = 0, phase = "escaped", remainingDist = 0, remainingSec = 0 }
         end
         rec.stars = newStars
         rec.lastSeenMs = now
-        return true, newStars
+        return true, newStars, {
+            stars = newStars, phase = "evading", remainingDist = 0,
+            remainingSec = math.ceil(((Data.ESCALATION[newStars] or {}).decayMs or 150000) / 1000),
+        }
     end
-
-    return false, rec.stars
+    return false, rec.stars, {
+        stars = rec.stars, phase = phase, remainingDist = 0,
+        remainingSec = remainingSec,
+    }
 end
 
 function M.getEscalationProfile(stars, region, enableArmyRhino)
@@ -415,6 +444,31 @@ function M.pickSpawnNode(candidates, occupiedPositions, playerPosList, minPlayer
         end
     end
     return nil
+end
+
+function M.getPoliceSpawnPolicy(isEvading, profileMaxVehicles)
+    local Data = getData()
+    local profileCap = tonumber(profileMaxVehicles) or 0
+    if not isFinite(profileCap) then
+        profileCap = 0
+    end
+    profileCap = math.max(0, math.floor(profileCap))
+
+    if isEvading == true then
+        return {
+            minRadius = Data.EVASION_SPAWN_MIN_RADIUS,
+            maxRadius = Data.EVASION_SPAWN_MAX_RADIUS,
+            minPlayerDistance = Data.EVASION_SPAWN_MIN_RADIUS,
+            maxVehicles = math.max(1, math.floor(profileCap / 2)),
+        }
+    end
+
+    return {
+        minRadius = Data.SPAWN_MIN_RADIUS,
+        maxRadius = Data.SPAWN_MAX_RADIUS,
+        minPlayerDistance = Data.SPAWN_MIN_RADIUS,
+        maxVehicles = profileCap,
+    }
 end
 
 function M.findNearestWanted(ux, uy, wantedPosList)

@@ -9,14 +9,19 @@
 -- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation setPedAimTarget
 -- luacheck: globals isLineOfSightClear processLineOfSight
 -- luacheck: globals getTickCount setTimer killTimer isTimer
+-- luacheck: globals guiGetScreenSize dxDrawRectangle dxDrawText tocolor dxGetStatus getPlayerHudComponentProperty
+-- luacheck: globals outputDebugString
 -- Client Syncer pursuit & combat controller for gtasa_police (strict Lua 5.1.5, cache="false", <oop>false</oop>)
 
 addEvent("gtasa:policeSyncState", true)
+addEvent("gtasa:police:evadeStatus", true)
 
 local WAYPOINT_REACH_DIST = 14.0
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
-local PASSENGER_DRIVEBY_SLOTS = { 4, 5, 3, 2 }
+-- Native gang drive-by control is reliable with the SMG slot; rifles/shotguns
+-- can be carried by cops but are not valid fallback drive-by weapons.
+local PASSENGER_DRIVEBY_SLOTS = { 4 }
 local DRIVER_DRIVEBY_SLOTS = { 4 }
 local FOOT_FIREARM_SLOTS = { 5, 4, 3, 2 }
 
@@ -25,6 +30,8 @@ local syncTimer = nil
 local lastShotReportedMs = -10000
 local lastVehicleDamageMs = {} -- [veh] = ms
 local lastPedAssaultMs = {}    -- [ped] = ms
+local evadeHud = nil
+local evadeHudBound = false
 
 local function setAnalogOrBool(ped, ctrl, val)
     if type(setPedAnalogControlState) == "function" then
@@ -71,6 +78,9 @@ local function clearAllCopControls(ped)
 end
 
 local function checkLineOfSight(px, py, pz, tx, ty, tz, ped)
+    if GtasaPoliceData.dist3D(px, py, pz, tx, ty, tz) > GtasaPoliceData.POLICE_DETECTION_RADIUS then
+        return false
+    end
     if type(isLineOfSightClear) ~= "function" then
         return false
     end
@@ -90,6 +100,14 @@ local function checkLineOfSight(px, py, pz, tx, ty, tz, ped)
         false,
         ped
     ) == true
+end
+
+local function logRhinoDiagnostic(st, message)
+    if st.rhinoLastDiagnostic == message then return end
+    st.rhinoLastDiagnostic = message
+    if type(outputDebugString) == "function" then
+        outputDebugString("[gtasa_police] Rhino " .. message, 3)
+    end
 end
 
 local function computeElementSpeedKmh(elem)
@@ -337,14 +355,17 @@ local function updatePoliceDriveby(
         if type(setPedControlState) == "function" then
             setPedControlState(ped, "vehicle_fire", false)
         end
+        if type(setPedDoingGangDriveby) == "function" then setPedDoingGangDriveby(ped, false) end
         return
     end
 
     local slot = selectDrivebyWeaponSlot(ped, seat)
     if not slot then
+        st.losAcquiredAtMs = nil
         if type(setPedControlState) == "function" then
             setPedControlState(ped, "vehicle_fire", false)
         end
+        if type(setPedDoingGangDriveby) == "function" then setPedDoingGangDriveby(ped, false) end
         return
     end
 
@@ -416,7 +437,8 @@ local function updateRhinoCannon(
         setVehicleTurretPosition(veh, yawRad, pitchRad)
     end
 
-    local canFire = (hasLOS == true)
+    local canFire = st.canShoot ~= false
+        and (hasLOS == true)
         and (not rhinoFiredByTarget[target])
         and (dist3D >= GtasaPoliceData.RHINO_MIN_FIRE_DIST)
         and (dist3D <= GtasaPoliceData.RHINO_MAX_FIRE_DIST)
@@ -424,17 +446,38 @@ local function updateRhinoCannon(
         and ((nowMs - (st.lastRhinoFireMs or -10000)) >= GtasaPoliceData.RHINO_FIRE_COOLDOWN_MS)
 
     if canFire then
-        st.lastRhinoFireMs = nowMs
         st.rhinoFirePulse = true
-        rhinoFiredByTarget[target] = true
         if type(setPedControlState) == "function" then
-            setPedControlState(ped, "vehicle_fire", true)
+            local accepted = setPedControlState(ped, "vehicle_fire", true)
+            logRhinoDiagnostic(st, "vehicle_fire control " .. (accepted == true and "accepted" or "rejected"))
+            if accepted == true then
+                st.lastRhinoFireMs = nowMs
+                rhinoFiredByTarget[target] = true
+            end
+        else
+            st.rhinoFirePulse = false
+            logRhinoDiagnostic(st, "vehicle_fire control unavailable")
         end
     else
         st.rhinoFirePulse = false
         if type(setPedControlState) == "function" then
             setPedControlState(ped, "vehicle_fire", false)
         end
+        local reason = "aim-or-fire-gate"
+        if st.canShoot == false then
+            reason = "canShoot gate"
+        elseif hasLOS ~= true then
+            reason = "LOS/range gate"
+        elseif rhinoFiredByTarget[target] then
+            reason = "one-shot-per-target gate"
+        elseif dist3D < GtasaPoliceData.RHINO_MIN_FIRE_DIST or dist3D > GtasaPoliceData.RHINO_MAX_FIRE_DIST then
+            reason = "14..68m range gate"
+        elseif aimErrorDeg > GtasaPoliceData.RHINO_MAX_AIM_ERROR_DEG then
+            reason = "aim gate"
+        elseif (nowMs - (st.lastRhinoFireMs or -10000)) < GtasaPoliceData.RHINO_FIRE_COOLDOWN_MS then
+            reason = "cooldown gate"
+        end
+        logRhinoDiagnostic(st, reason)
     end
 end
 
@@ -462,6 +505,10 @@ local function updateVehiclePursuit(
     local targetVeh = getPedOccupiedVehicle(target)
     local targetRef = isElement(targetVeh) and targetVeh or target
     local targetSpeedKmh = computeElementSpeedKmh(targetRef)
+    local usingLkp = not hasLOS and type(st.lkpX) == "number" and type(st.lkpY) == "number"
+    local navX = usingLkp and st.lkpX or tx
+    local navY = usingLkp and st.lkpY or ty
+    local distToNav = GtasaPoliceData.dist2D(vx, vy, navX, navY)
 
     if not isRhino then
         local shouldPrepareDismount = (
@@ -539,21 +586,22 @@ local function updateVehiclePursuit(
     local tvx, tvy = getElementVelocity(targetRef)
     local _, _, rzt = getElementRotation(targetRef)
 
-    local goalX, goalY = GtasaPoliceData.computePursuitTargetPoint(
-        vx,
-        vy,
-        rz,
-        velX,
-        velY,
-        tx,
-        ty,
-        rzt,
-        tvx,
-        tvy
-    )
+    local goalX, goalY
+    if usingLkp then
+        goalX, goalY = navX, navY
+    elseif distToTarget <= 28.0 then
+        -- Close pursuit is a direct contact run. The PIT target point behind
+        -- the suspect is useful at range but makes the cruiser peel away at
+        -- the moment it should close the final gap.
+        goalX, goalY = getElementPosition(targetRef)
+    else
+        goalX, goalY = GtasaPoliceData.computePursuitTargetPoint(
+            vx, vy, rz, velX, velY, tx, ty, rzt, tvx, tvy
+        )
+    end
 
     local wps = st.waypoints
-    local useWaypoints = (distToTarget > 38.0)
+    local useWaypoints = (distToNav > 38.0)
         and not (hasLOS and distToTarget <= 55.0)
         and type(wps) == "table"
         and #wps > 0
@@ -712,6 +760,9 @@ local function updateFootPursuit(ped, st, target, px, py, tx, ty, tz, hasLOS, no
         return
     end
 
+    if not hasLOS and type(st.lkpX) == "number" and type(st.lkpY) == "number" then
+        tx, ty = st.lkpX, st.lkpY
+    end
     local dx = tx - px
     local dy = ty - py
     local dist = math.sqrt((dx * dx) + (dy * dy))
@@ -977,6 +1028,9 @@ local function handlePoliceSyncState(payload)
         mode = payload.mode or "chase",
         canShoot = canShoot,
         waypoints = waypoints,
+        lkpX = type(payload.lkpX) == "number" and payload.lkpX or nil,
+        lkpY = type(payload.lkpY) == "number" and payload.lkpY or nil,
+        lkpZ = type(payload.lkpZ) == "number" and payload.lkpZ or nil,
         waypointIndex = waypointIndex,
         meleePhase = false,
         wasLocalSync = prev and prev.wasLocalSync or false,
@@ -987,6 +1041,171 @@ local function handlePoliceSyncState(payload)
         reverseUntilMs = prev and prev.reverseUntilMs or nil,
         reverseSteer = prev and prev.reverseSteer or 0,
     }
+end
+
+local EVADE_HUD_LAYOUT_CACHE_MS = 1000
+local evadeHudLayoutCache = {
+    screenW = 0,
+    screenH = 0,
+    updatedAtMs = -10000,
+    x = 0,
+    y = 0,
+    w = 0,
+    h = 0,
+    textScale = 0.9,
+    accentW = 4,
+    padLeft = 10,
+    padRight = 6,
+}
+
+local function queryWantedStarsRect(screenW, screenH)
+    if type(getPlayerHudComponentProperty) ~= "function" then
+        return nil
+    end
+    local posX, posY = getPlayerHudComponentProperty("wanted", "position")
+    if type(posX) ~= "number" or type(posY) ~= "number" or posX <= 0 or posY <= 0 then
+        return nil
+    end
+    local sizeW, sizeH = getPlayerHudComponentProperty("wanted", "size")
+    local textW, textH = getPlayerHudComponentProperty("wanted", "textSize")
+    -- Never query "fontAlignment": MTA's CHudSA::GetComponentFontAlignment ignores the
+    -- component and returns global CFontSA::GetOrientation() from the last rendered text.
+    -- GTA:SA CHud::DrawWanted always anchors "wanted" stars right-aligned ("right") at posX.
+    return GtasaPoliceData.buildWantedStarsRectFromApi(
+        screenW,
+        screenH,
+        posX,
+        posY,
+        sizeW,
+        sizeH,
+        textW,
+        textH,
+        "right"
+    )
+end
+
+local function queryHudAspectSettings()
+    if type(dxGetStatus) ~= "function" then
+        return nil, nil
+    end
+    local st = dxGetStatus()
+    if type(st) ~= "table" then
+        return nil, nil
+    end
+    return st.SettingHUDMatchAspectRatio, st.SettingAspectRatio
+end
+
+local function getEvadeBannerLayout(nowMs)
+    local screenW, screenH = 1280, 720
+    if type(guiGetScreenSize) == "function" then
+        local width, height = guiGetScreenSize()
+        if type(width) == "number" and width > 0 then screenW = width end
+        if type(height) == "number" and height > 0 then screenH = height end
+    end
+
+    if evadeHudLayoutCache.screenW == screenW
+        and evadeHudLayoutCache.screenH == screenH
+        and (nowMs - evadeHudLayoutCache.updatedAtMs) < EVADE_HUD_LAYOUT_CACHE_MS
+    then
+        return evadeHudLayoutCache.x,
+            evadeHudLayoutCache.y,
+            evadeHudLayoutCache.w,
+            evadeHudLayoutCache.h,
+            evadeHudLayoutCache.textScale,
+            evadeHudLayoutCache.accentW,
+            evadeHudLayoutCache.padLeft,
+            evadeHudLayoutCache.padRight
+    end
+
+    local starsRect = queryWantedStarsRect(screenW, screenH)
+    local matchAspect, aspectSetting = nil, nil
+    if not starsRect then
+        matchAspect, aspectSetting = queryHudAspectSettings()
+    end
+
+    local x, y, w, h, textScale, accentW, padLeft, padRight = GtasaPoliceData.computeEvadeBannerRect(
+        screenW,
+        screenH,
+        starsRect,
+        matchAspect,
+        aspectSetting
+    )
+
+    evadeHudLayoutCache.screenW = screenW
+    evadeHudLayoutCache.screenH = screenH
+    evadeHudLayoutCache.updatedAtMs = nowMs
+    evadeHudLayoutCache.x = x
+    evadeHudLayoutCache.y = y
+    evadeHudLayoutCache.w = w
+    evadeHudLayoutCache.h = h
+    evadeHudLayoutCache.textScale = textScale
+    evadeHudLayoutCache.accentW = accentW
+    evadeHudLayoutCache.padLeft = padLeft
+    evadeHudLayoutCache.padRight = padRight
+
+    return x, y, w, h, textScale, accentW, padLeft, padRight
+end
+
+local function renderEvadeHud()
+    local status = evadeHud
+    if not status then return end
+    local nowMs = getTickCount()
+    if status.phase == "clear" and nowMs >= status.clearUntilMs then
+        evadeHud = nil
+        if type(removeEventHandler) == "function" then
+            removeEventHandler("onClientRender", root, renderEvadeHud)
+        end
+        evadeHudBound = false
+        return
+    end
+    if type(dxDrawRectangle) ~= "function"
+        or type(dxDrawText) ~= "function"
+        or type(tocolor) ~= "function"
+    then
+        return
+    end
+
+    local label
+    local accent = tocolor(225, 55, 55, 255)
+    if status.phase == "search" then
+        label = string.format("BUSCA POLICIAL: procurando local visto (%ds)", tonumber(status.remainingSec) or 0)
+        accent = tocolor(245, 190, 45, 255)
+    elseif status.phase == "evading" then
+        label = string.format("DESPISTANDO A POLICIA: %ds", tonumber(status.remainingSec) or 0)
+        accent = tocolor(70, 210, 110, 255)
+    elseif status.phase == "clear" or status.phase == "escaped" then
+        label = "VOCE DESPISTOU A POLICIA"
+        accent = tocolor(70, 210, 110, 255)
+    else
+        label = "PERSEGUICAO POLICIAL ATIVA: " .. tostring(status.stars or 0) .. " ESTRELAS"
+    end
+
+    local x, y, w, h, textScale, accentW, padLeft, padRight = getEvadeBannerLayout(nowMs)
+    dxDrawRectangle(x, y, w, h, tocolor(12, 14, 18, 195))
+    dxDrawRectangle(x, y, accentW, h, accent)
+    dxDrawText(label, x + padLeft, y, x + w - padRight, y + h, tocolor(255, 245, 230, 255),
+        textScale, "default-bold", "center", "center", true, false, false)
+end
+
+local function handleEvadeStatus(status)
+    if type(status) ~= "table" then return end
+    if status.phase == "clear" or status.phase == "escaped" or (tonumber(status.stars) or 0) < 1 then
+        evadeHud = { phase = "clear", clearUntilMs = getTickCount() + 2200 }
+    else
+        evadeHud = status
+    end
+    if not evadeHudBound then
+        evadeHudBound = true
+        addEventHandler("onClientRender", root, renderEvadeHud)
+    end
+end
+
+local function handleLocalPlayerWasted()
+    evadeHud = nil
+    if evadeHudBound and type(removeEventHandler) == "function" then
+        removeEventHandler("onClientRender", root, renderEvadeHud)
+    end
+    evadeHudBound = false
 end
 
 local function handleClientWeaponFire(weapon)
@@ -1069,6 +1288,9 @@ local function startClientSync()
     if not isTimer(syncTimer) then
         syncTimer = setTimer(syncTick, GtasaPoliceData.SYNC_TICK_MS, 0)
     end
+    if localPlayer ~= nil and type(triggerServerEvent) == "function" then
+        triggerServerEvent("gtasa:police:requestEvadeStatus", resourceRoot)
+    end
 end
 
 local stopClientSync
@@ -1085,8 +1307,11 @@ stopClientSync = function()
     syncedCops = {}
     lastVehicleDamageMs = {}
     lastPedAssaultMs = {}
+    evadeHud = nil
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:policeSyncState", resourceRoot, handlePoliceSyncState)
+        removeEventHandler("gtasa:police:evadeStatus", resourceRoot, handleEvadeStatus)
+        if evadeHudBound then removeEventHandler("onClientRender", root, renderEvadeHud) end
         removeEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
         removeEventHandler("onClientVehicleDamage", root, handleClientVehicleDamage)
         removeEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
@@ -1095,11 +1320,14 @@ stopClientSync = function()
         if localPlayer ~= nil then
             removeEventHandler("onClientPlayerWeaponFire", localPlayer, handleClientWeaponFire)
             removeEventHandler("onClientExplosion", localPlayer, handleClientExplosion)
+            removeEventHandler("onClientPlayerWasted", localPlayer, handleLocalPlayerWasted)
         end
     end
+    evadeHudBound = false
 end
 
 addEventHandler("gtasa:policeSyncState", resourceRoot, handlePoliceSyncState)
+addEventHandler("gtasa:police:evadeStatus", resourceRoot, handleEvadeStatus)
 addEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
 addEventHandler("onClientVehicleDamage", root, handleClientVehicleDamage)
 addEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
@@ -1108,6 +1336,7 @@ addEventHandler("onClientResourceStop", resourceRoot, stopClientSync)
 if localPlayer ~= nil then
     addEventHandler("onClientPlayerWeaponFire", localPlayer, handleClientWeaponFire)
     addEventHandler("onClientExplosion", localPlayer, handleClientExplosion)
+    addEventHandler("onClientPlayerWasted", localPlayer, handleLocalPlayerWasted)
 end
 
 startClientSync()
