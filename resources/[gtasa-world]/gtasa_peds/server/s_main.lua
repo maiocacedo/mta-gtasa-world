@@ -1,6 +1,7 @@
 -- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals createPed destroyElement isElement getElementType getElementsByType
--- luacheck: globals getElementPosition getElementHealth setElementHealth getElementSyncer getVehicleOccupant
+-- luacheck: globals getElementPosition getElementRotation getElementVelocity
+-- luacheck: globals getElementHealth setElementHealth getElementSyncer getVehicleOccupant
 -- luacheck: globals getElementInterior getElementDimension getElementData setElementData
 -- luacheck: globals getPedOccupiedVehicle giveWeapon setPedWeaponSlot getSlotFromWeapon
 -- luacheck: globals isPedDead addEvent addEventHandler removeEventHandler triggerClientEvent
@@ -20,13 +21,16 @@ end
 addEvent("gtasa:peds:reportGunfire", true)
 addEvent("gtasa:peds:requestWaypoints", true)
 addEvent("gtasa:peds:reportPedDamage", true)
+addEvent("gtasa:peds:updateCameraYaw", true)
 
 local activePeds = {}
 local lastGunfireByPlayer = {}
 local lastDamageReportByPlayer = {}
 local lastDamageReportByPair = {}
+local playerCameraForward = {}
 local corpseTimers = {}
 local mainTickTimer = nil
+local spawnPickCursor = 1
 
 local cachedDensity = 1.0
 local cachedAngryChance = 0.35
@@ -37,6 +41,8 @@ local CORPSE_CLEANUP_MS = 10000
 local EXPLOSION_ALERT_RADIUS = 120
 local PLAYER_DAMAGE_THROTTLE_MS = 120
 local PAIR_DAMAGE_THROTTLE_MS = 300
+local CAMERA_YAW_THROTTLE_MS = 350
+local CAMERA_YAW_STALE_MS = 5000
 
 local VALID_DAMAGE_KINDS = {
     melee = true,
@@ -241,7 +247,34 @@ local function transitionToWalk(pedState, notify)
     end
 end
 
-local function collectPlayersPosList()
+local function resolvePlayerForward(player, nowMs)
+    local rec = playerCameraForward[player]
+    if rec and (nowMs - rec.atMs) <= CAMERA_YAW_STALE_MS then
+        return rec.fwdX, rec.fwdY
+    end
+
+    local elem = (type(getPedOccupiedVehicle) == "function" and getPedOccupiedVehicle(player)) or player
+    if type(getElementVelocity) == "function" then
+        local vx, vy = getElementVelocity(elem)
+        vx = tonumber(vx) or 0
+        vy = tonumber(vy) or 0
+        local speed = math.sqrt((vx * vx) + (vy * vy))
+        if speed > 0.04 then
+            return vx / speed, vy / speed
+        end
+    end
+
+    if type(getElementRotation) == "function" then
+        local _, _, rz = getElementRotation(elem)
+        local rad = math.rad(tonumber(rz) or 0)
+        return -math.sin(rad), math.cos(rad)
+    end
+
+    return nil, nil
+end
+
+local function collectPlayersPosList(nowMs)
+    local now = nowMs or getTickCount()
     local players = getElementsByType("player")
     local list = {}
     for i = 1, #players do
@@ -249,11 +282,14 @@ local function collectPlayersPosList()
         if isElement(p) then
             local px, py, pz = getElementPosition(p)
             if type(px) == "number" and type(py) == "number" then
+                local fwdX, fwdY = resolvePlayerForward(p, now)
                 table.insert(list, {
                     player = p,
                     x = px,
                     y = py,
                     z = tonumber(pz) or 0,
+                    fwdX = fwdX,
+                    fwdY = fwdY,
                 })
             end
         end
@@ -388,22 +424,6 @@ local function rebindPedClusters(clusters)
     end
 end
 
-local function isNodeTooCloseToAnyPlayer(nx, ny, playersPosList, minRadius)
-    if type(playersPosList) ~= "table" then
-        return false
-    end
-    local minR = minRadius or GtasaPedsData.SPAWN_MIN_RADIUS
-    for i = 1, #playersPosList do
-        local p = playersPosList[i]
-        if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-            if GtasaPedsLogic.dist2D(nx, ny, p.x, p.y) < minR then
-                return true
-            end
-        end
-    end
-    return false
-end
-
 local function spawnPedAtNode(node, clusterId)
     local region = "LS"
     if isResourceAvailable("gtasa_core") then
@@ -426,7 +446,8 @@ local function spawnPedAtNode(node, clusterId)
         rot = GtasaPedsData.computeHeadingMTA(wps[1].x - node.x, wps[1].y - node.y)
     end
 
-    local ped = createPed(skin, node.x, node.y, (tonumber(node.z) or 0) + 0.5, rot)
+    local zOffset = (GtasaPedsData and GtasaPedsData.SPAWN_Z_OFFSET) or 0.85
+    local ped = createPed(skin, node.x, node.y, (tonumber(node.z) or 0) + zOffset, rot)
     if not ped then
         return nil, false
     end
@@ -556,20 +577,33 @@ local function spawnMissingPeds(players, playersPosList)
                 GtasaPedsData.SPAWN_MAX_RADIUS,
                 math.max(GtasaPedsData.MAX_PEDS_PER_CLUSTER * 2, existingCount + needed)
             )
-            if type(nodes) == "table" then
-                local spawned = 0
-                for nIdx = 1, #nodes do
-                    if spawned >= needed then
-                        break
-                    end
-                    local node = nodes[nIdx]
-                    if not isNodeTooCloseToAnyPlayer(node.x, node.y, playersPosList, GtasaPedsData.SPAWN_MIN_RADIUS)
-                        and not isNodeOccupiedNear(node.x, node.y, 4.0) then
-                        local _, ok = spawnPedAtNode(node, cluster.id)
-                        if not ok then
+            if type(nodes) == "table" and #nodes > 0 then
+                local validNodes = GtasaPedsLogic.filterSpawnCandidates(
+                    nodes,
+                    playersPosList,
+                    GtasaPedsData.SPAWN_MIN_RADIUS,
+                    GtasaPedsData.SPAWN_MAX_RADIUS,
+                    GtasaPedsData.SPAWN_FOV_MIN_RADIUS,
+                    GtasaPedsData.SPAWN_FOV_COS
+                )
+                local total = #validNodes
+                if total > 0 then
+                    local startIdx = ((spawnPickCursor - 1) % total) + 1
+                    local spawned = 0
+                    for offset = 0, total - 1 do
+                        if spawned >= needed then
                             break
                         end
-                        spawned = spawned + 1
+                        local idx = ((startIdx - 1 + offset) % total) + 1
+                        local node = validNodes[idx]
+                        if not isNodeOccupiedNear(node.x, node.y, 4.0) then
+                            local _, ok = spawnPedAtNode(node, cluster.id)
+                            if not ok then
+                                break
+                            end
+                            spawned = spawned + 1
+                            spawnPickCursor = (idx % total) + 1
+                        end
                     end
                 end
             end
@@ -579,7 +613,7 @@ end
 
 local function runServerTick()
     local nowMs = getTickCount()
-    local players, playersPosList = collectPlayersPosList()
+    local players, playersPosList = collectPlayersPosList(nowMs)
     updateActivePeds(playersPosList, nowMs)
     spawnMissingPeds(players, playersPosList)
 end
@@ -980,11 +1014,37 @@ local function handleConfigChanged(key, newValue)
     end
 end
 
+local function handleUpdateCameraYaw(fwdX, fwdY)
+    local player = client
+    if not isElement(player) or getElementType(player) ~= "player" then
+        return
+    end
+    local nowMs = getTickCount()
+    local prev = playerCameraForward[player]
+    if prev and (nowMs - prev.atMs) < CAMERA_YAW_THROTTLE_MS then
+        return
+    end
+    if type(fwdX) ~= "number" or type(fwdY) ~= "number"
+        or not GtasaPedsLogic.isFinite(fwdX) or not GtasaPedsLogic.isFinite(fwdY) then
+        return
+    end
+    local len = math.sqrt((fwdX * fwdX) + (fwdY * fwdY))
+    if len < 0.01 or len > 2.0 then
+        return
+    end
+    playerCameraForward[player] = {
+        fwdX = fwdX / len,
+        fwdY = fwdY / len,
+        atMs = nowMs,
+    }
+end
+
 local function handlePlayerQuit()
     local player = source
     lastGunfireByPlayer[player] = nil
     lastDamageReportByPlayer[player] = nil
     lastDamageReportByPair[player] = nil
+    playerCameraForward[player] = nil
     for ped, pedState in pairs(activePeds) do
         if isElement(ped)
             and (pedState.mode == "fight_melee" or pedState.mode == "fight_gun")
@@ -1022,6 +1082,8 @@ handleResourceStop = function()
     lastGunfireByPlayer = {}
     lastDamageReportByPlayer = {}
     lastDamageReportByPair = {}
+    playerCameraForward = {}
+    spawnPickCursor = 1
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("onPedDamage", root, handlePedDamage)
@@ -1029,6 +1091,7 @@ handleResourceStop = function()
         removeEventHandler("gtasa:peds:reportGunfire", resourceRoot, handleReportGunfire)
         removeEventHandler("gtasa:peds:requestWaypoints", resourceRoot, handleRequestWaypoints)
         removeEventHandler("gtasa:peds:reportPedDamage", resourceRoot, handleReportPedDamage)
+        removeEventHandler("gtasa:peds:updateCameraYaw", resourceRoot, handleUpdateCameraYaw)
         removeEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
         removeEventHandler("onElementStartSync", root, handleElementStartSync)
         removeEventHandler("onElementDestroy", root, handleElementDestroy)
@@ -1046,6 +1109,7 @@ addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("gtasa:peds:reportGunfire", resourceRoot, handleReportGunfire)
 addEventHandler("gtasa:peds:requestWaypoints", resourceRoot, handleRequestWaypoints)
 addEventHandler("gtasa:peds:reportPedDamage", resourceRoot, handleReportPedDamage)
+addEventHandler("gtasa:peds:updateCameraYaw", resourceRoot, handleUpdateCameraYaw)
 addEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
 addEventHandler("onElementStartSync", root, handleElementStartSync)
 addEventHandler("onElementDestroy", root, handleElementDestroy)

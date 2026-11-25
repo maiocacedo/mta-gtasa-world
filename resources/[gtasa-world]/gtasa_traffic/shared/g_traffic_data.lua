@@ -3,9 +3,23 @@
 GtasaTrafficData = GtasaTrafficData or {}
 local M = GtasaTrafficData
 
-M.SPAWN_MIN_RADIUS = 80
-M.SPAWN_MAX_RADIUS = 160
-M.DESPAWN_RADIUS = 190
+M.SPAWN_MIN_RADIUS = 125
+M.SPAWN_MAX_RADIUS = 220
+M.DESPAWN_RADIUS = 255
+M.SPAWN_FOV_MIN_RADIUS = 185
+M.SPAWN_FOV_COS = 0.34
+M.SPAWN_Z_OFFSET = 1.25
+M.SPAWN_MAX_PITCH_DEG = 22.0
+M.SPAWN_ROLLING_SPEED_KMH = 36.0
+M.GROUND_SINK_CHECK_INTERVAL_MS = 450
+M.GROUND_SINK_LIFT_COOLDOWN_MS = 600
+M.GROUND_SINK_MIN_DEPTH = 0.30
+M.GROUND_SINK_MAX_DEPTH = 2.80
+M.GROUND_SINK_MIN_NORMAL_Z = 0.55
+M.GROUND_SINK_PROBE_UP = 2.20
+M.GROUND_SINK_PROBE_DOWN = 2.50
+M.GROUND_SINK_CLEARANCE = 0.15
+M.DEFAULT_VEH_BASE_DIST = 0.95
 M.MAX_TRAFFIC_PER_CLUSTER = 35
 M.ANGRY_TIMEOUT_MS = 30000
 M.ANGRY_MAX_DIST = 45
@@ -420,6 +434,47 @@ function M.computeObstacleAvoidance(
         startReverse = false,
         reverseSteer = 0,
     }
+end
+
+-- Computes road slope pitch in degrees (MTA:SA ZYX: positive rotX tilts nose UP for uphill dz > 0).
+function M.computeRoadSlopePitch(x1, y1, z1, x2, y2, z2, maxPitchDeg)
+    local ax = tonumber(x1)
+    local ay = tonumber(y1)
+    local az = tonumber(z1)
+    local bx = tonumber(x2)
+    local by = tonumber(y2)
+    local bz = tonumber(z2)
+    if not isFinite(ax) or not isFinite(ay) or not isFinite(az)
+        or not isFinite(bx) or not isFinite(by) or not isFinite(bz) then
+        return 0, 0
+    end
+    local dx = bx - ax
+    local dy = by - ay
+    local dz = bz - az
+    local d2 = math.sqrt((dx * dx) + (dy * dy))
+    if not isFinite(d2) or d2 < 2.0 then
+        return 0, 0
+    end
+    local maxPitch = tonumber(maxPitchDeg)
+    if not isFinite(maxPitch) or maxPitch <= 0 then
+        maxPitch = M.SPAWN_MAX_PITCH_DEG
+    end
+    local pitch = M.clamp(math.deg(math.atan2(dz, d2)), -maxPitch, maxPitch)
+    return pitch, dz
+end
+
+-- Computes elevated spawn Z offset with extra clearance proportional to road slope delta-Z.
+function M.computeSpawnZOffset(baseOffset, slopeDz)
+    local base = tonumber(baseOffset)
+    if not isFinite(base) then
+        base = M.SPAWN_Z_OFFSET
+    end
+    local dz = tonumber(slopeDz)
+    if not isFinite(dz) then
+        dz = 0
+    end
+    local extra = math.min(0.80, math.abs(dz) * 0.25)
+    return base + extra
 end
 
 return M

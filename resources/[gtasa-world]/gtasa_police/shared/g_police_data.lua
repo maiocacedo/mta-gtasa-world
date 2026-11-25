@@ -25,6 +25,19 @@ M.CLUSTER_RADIUS = 200
 M.MIN_SPAWN_SEPARATION = 14
 M.POLICE_PRIORITY = 10
 
+-- Slope-aware spawn clearance & client terrain-embed ground recovery
+M.SPAWN_Z_OFFSET = 1.25
+M.SPAWN_MAX_PITCH_DEG = 22.0
+M.GROUND_SINK_CHECK_INTERVAL_MS = 450
+M.GROUND_SINK_LIFT_COOLDOWN_MS = 600
+M.GROUND_SINK_MIN_DEPTH = 0.30
+M.GROUND_SINK_MAX_DEPTH = 2.80
+M.GROUND_SINK_MIN_NORMAL_Z = 0.55
+M.GROUND_SINK_PROBE_UP = 2.20
+M.GROUND_SINK_PROBE_DOWN = 2.50
+M.GROUND_SINK_CLEARANCE = 0.15
+M.DEFAULT_VEH_BASE_DIST = 0.95
+
 -- Wave 2: GTA IV 3-phase pursuit, Search Zone, LKP extrapolation & perception constants
 M.SEARCH_ZONE_RADIUS = {
     [1] = 220,
@@ -400,6 +413,31 @@ function M.computeHeadingMTA(dx, dy)
         return 0
     end
     return heading
+end
+
+function M.computeRoadSlopePitch(x1, y1, z1, x2, y2, z2, maxPitchDeg)
+    if not (isFinite(x1) and isFinite(y1) and isFinite(z1)
+        and isFinite(x2) and isFinite(y2) and isFinite(z2))
+    then
+        return 0, 0
+    end
+    local dx = x2 - x1
+    local dy = y2 - y1
+    local d2 = math.sqrt((dx * dx) + (dy * dy))
+    if not isFinite(d2) or d2 < 2.0 then
+        return 0, 0
+    end
+    local dz = z2 - z1
+    local maxP = isFinite(maxPitchDeg) and math.abs(maxPitchDeg) or M.SPAWN_MAX_PITCH_DEG
+    local pitch = M.clamp(math.deg(math.atan2(dz, d2)), -maxP, maxP)
+    return pitch, dz
+end
+
+function M.computeSpawnZOffset(baseOffset, slopeDz)
+    local base = isFinite(baseOffset) and baseOffset or M.SPAWN_Z_OFFSET
+    local dz = isFinite(slopeDz) and slopeDz or 0
+    local extra = math.min(0.80, math.abs(dz) * 0.25)
+    return base + extra
 end
 
 function M.computePedCameraRotation(dx, dy)

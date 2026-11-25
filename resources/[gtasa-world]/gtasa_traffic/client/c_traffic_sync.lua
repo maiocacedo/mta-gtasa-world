@@ -2,7 +2,9 @@
 -- luacheck: globals addEvent addEventHandler triggerServerEvent setTimer killTimer isTimer
 -- luacheck: globals isElement isElementSyncer isElementOnScreen isPedDead getPedOccupiedVehicle
 -- luacheck: globals getVehicleController getVehicleOccupant getElementType
--- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity getElementMatrix
+-- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
+-- luacheck: globals getElementVelocity setElementVelocity getElementMatrix
+-- luacheck: globals getElementDistanceFromCentreOfMassToBaseOfModel getCameraMatrix
 -- luacheck: globals getElementHealth
 -- luacheck: globals setPedControlState setPedAnalogControlState setPedCameraRotation
 -- luacheck: globals processLineOfSight getTrafficLightState getTickCount
@@ -54,6 +56,16 @@ local stationaryVehicles = {} -- [veh] = sinceMs
 local activeRecoveryPeds = {} -- [ped] = true
 local syncTimer = nil
 local raycastTickPhase = 0
+local CAM_YAW_MIN_INTERVAL_MS = 500
+local CAM_YAW_HEARTBEAT_MS = 4000
+local CAM_YAW_DOT_THRESHOLD = math.cos(math.rad(15))
+local lastCamFwdX = nil
+local lastCamFwdY = nil
+local lastCamSentMs = nil
+
+local function isFinite(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
 
 local function setAnalogOrBool(ped, ctrl, value)
     if type(setPedAnalogControlState) == "function" then
@@ -618,6 +630,65 @@ local function stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, ta
     return true
 end
 
+local function checkAndRecoverVehicleGroundSink(veh, state, vx, vy, vz, nowMs)
+    local checkIntervalMs = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_CHECK_INTERVAL_MS) or 450
+    if state.lastGroundCheckMs ~= nil and (nowMs - state.lastGroundCheckMs) < checkIntervalMs then
+        return vz
+    end
+    state.lastGroundCheckMs = nowMs
+
+    if type(processLineOfSight) ~= "function" or type(setElementPosition) ~= "function" then
+        return vz
+    end
+
+    local _, _, _, _, _, upZ = getVehicleVectors(veh, vx, vy, vz, 0, nil)
+    if upZ < 0.5 then
+        return vz
+    end
+
+    local probeUp = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_PROBE_UP) or 2.20
+    local probeDown = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_PROBE_DOWN) or 2.50
+    local hit, _, _, hz, _, _, _, nz = processLineOfSight(
+        vx, vy, vz + probeUp,
+        vx, vy, vz - probeDown,
+        true, false, false, true,
+        false, false, false, false,
+        veh
+    )
+
+    local minNormalZ = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_MIN_NORMAL_Z) or 0.55
+    if hit and isFinite(hz) and isFinite(nz) and nz >= minNormalZ then
+        local distToBase = (GtasaTrafficData and GtasaTrafficData.DEFAULT_VEH_BASE_DIST) or 0.95
+        if type(getElementDistanceFromCentreOfMassToBaseOfModel) == "function" then
+            local d = getElementDistanceFromCentreOfMassToBaseOfModel(veh)
+            if isFinite(d) and d > 0.1 then
+                distToBase = d
+            end
+        end
+        local wheelZ = vz - distToBase
+        local sinkDepth = hz - wheelZ
+        local minDepth = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_MIN_DEPTH) or 0.30
+        local maxDepth = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_MAX_DEPTH) or 2.80
+        local cooldownMs = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_LIFT_COOLDOWN_MS) or 600
+        if sinkDepth > minDepth and sinkDepth <= maxDepth
+            and (nowMs - (state.lastGroundLiftMs or -10000)) >= cooldownMs then
+            local clearance = (GtasaTrafficData and GtasaTrafficData.GROUND_SINK_CLEARANCE) or 0.15
+            local newZ = hz + distToBase + clearance
+            setElementPosition(veh, vx, vy, newZ)
+            if type(getElementVelocity) == "function" and type(setElementVelocity) == "function" then
+                local velX, velY, velZ = getElementVelocity(veh)
+                if isFinite(velZ) and velZ < 0 then
+                    setElementVelocity(veh, velX or 0, velY or 0, 0)
+                end
+            end
+            state.lastGroundLiftMs = nowMs
+            return newZ
+        end
+    end
+
+    return vz
+end
+
 local function updateCruise(ped, state, nowMs, refreshRays)
     local veh = getPedOccupiedVehicle(ped)
     if not isElement(veh) then
@@ -627,6 +698,7 @@ local function updateCruise(ped, state, nowMs, refreshRays)
     end
 
     local vx, vy, vz = getElementPosition(veh)
+    vz = checkAndRecoverVehicleGroundSink(veh, state, vx, vy, vz, nowMs)
     local _, _, rz = getElementRotation(veh)
     local velX, velY, velZ = getElementVelocity(veh)
     local speedKmh = math.sqrt((velX * velX) + (velY * velY) + (velZ * velZ)) * 180.0
@@ -908,6 +980,7 @@ local function updateFlee(ped, state, nowMs)
     local veh = getPedOccupiedVehicle(ped)
     if isElement(veh) then
         local vx, vy, vz = getElementPosition(veh)
+        vz = checkAndRecoverVehicleGroundSink(veh, state, vx, vy, vz, nowMs)
         local _, _, rz = getElementRotation(veh)
         local velX, velY, velZ = getElementVelocity(veh)
         local speedKmh = math.sqrt((velX * velX) + (velY * velY) + (velZ * velZ)) * 180.0
@@ -987,8 +1060,39 @@ local function updateFlee(ped, state, nowMs)
     setPedControlState(ped, "sprint", true)
 end
 
+local function maybeSendCameraForward(nowMs)
+    if type(getCameraMatrix) ~= "function" or type(triggerServerEvent) ~= "function" then
+        return
+    end
+    if lastCamSentMs ~= nil and (nowMs - lastCamSentMs) < CAM_YAW_MIN_INTERVAL_MS then
+        return
+    end
+    local cx, cy, _, lx, ly = getCameraMatrix()
+    if not isFinite(cx) or not isFinite(cy) or not isFinite(lx) or not isFinite(ly) then
+        return
+    end
+    local dx = lx - cx
+    local dy = ly - cy
+    local len = math.sqrt((dx * dx) + (dy * dy))
+    if not isFinite(len) or len <= 1e-4 then
+        return
+    end
+    local fx = dx / len
+    local fy = dy / len
+    local needSend = (lastCamFwdX == nil or lastCamFwdY == nil)
+        or (((fx * lastCamFwdX) + (fy * lastCamFwdY)) < CAM_YAW_DOT_THRESHOLD)
+        or ((nowMs - (lastCamSentMs or 0)) >= CAM_YAW_HEARTBEAT_MS)
+    if needSend then
+        lastCamFwdX = fx
+        lastCamFwdY = fy
+        lastCamSentMs = nowMs
+        triggerServerEvent("gtasa:traffic:updateCameraYaw", resourceRoot, fx, fy)
+    end
+end
+
 local function syncTick()
     local nowMs = getTickCount()
+    maybeSendCameraForward(nowMs)
     local stale = {}
     local cruiseCount = 0
 
@@ -1119,6 +1223,8 @@ local function handleNpcSyncState(payload)
         recoveryBlockKind = keepRecovery and prev.recoveryBlockKind or nil,
         recoveryBlockX = keepRecovery and prev.recoveryBlockX or nil,
         recoveryBlockY = keepRecovery and prev.recoveryBlockY or nil,
+        lastGroundCheckMs = keepRecovery and prev.lastGroundCheckMs or nil,
+        lastGroundLiftMs = keepRecovery and prev.lastGroundLiftMs or nil,
     }
 end
 
@@ -1182,6 +1288,9 @@ local function stopClientSync()
     syncedPeds = {}
     stationaryVehicles = {}
     activeRecoveryPeds = {}
+    lastCamFwdX = nil
+    lastCamFwdY = nil
+    lastCamSentMs = nil
 end
 
 addEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)

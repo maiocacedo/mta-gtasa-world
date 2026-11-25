@@ -80,7 +80,7 @@ function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
 
     local radius = tonumber(despawnRadius)
     if not isFinite(radius) or radius < 0 then
-        radius = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 190
+        radius = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 255
     end
 
     local validPlayers = 0
@@ -100,9 +100,11 @@ function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
     return true
 end
 
-function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius)
+function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius, fovMinRadius, fovCos)
+    local normalOffFov = {}
+    local allOffFov = {}
+    local normalAll = {}
     local allFiltered = {}
-    local normalFiltered = {}
     if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
         return allFiltered
     end
@@ -112,18 +114,39 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
 
     local minR = tonumber(minRadius)
     if not isFinite(minR) or minR < 0 then
-        minR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MIN_RADIUS) or 80
+        minR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MIN_RADIUS) or 125
     end
     local maxR = tonumber(maxRadius)
     if not isFinite(maxR) or maxR < minR then
-        maxR = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 190
+        maxR = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 255
+    end
+    local fovMinR = tonumber(fovMinRadius)
+    if not isFinite(fovMinR) or fovMinR < 0 then
+        fovMinR = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_MIN_RADIUS) or 185
+    end
+    local fovC = tonumber(fovCos)
+    if not isFinite(fovC) then
+        fovC = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_COS) or 0.34
     end
 
     local validPlayers = {}
     for i = 1, #playersPosList do
-        local px, py = extractXY(playersPosList[i])
+        local entry = playersPosList[i]
+        local px, py = extractXY(entry)
         if px ~= nil and py ~= nil then
-            validPlayers[#validPlayers + 1] = { x = px, y = py }
+            local fx, fy = nil, nil
+            if type(entry) == "table" then
+                local rawFx = tonumber(entry.fwdX)
+                local rawFy = tonumber(entry.fwdY)
+                if isFinite(rawFx) and isFinite(rawFy) then
+                    local fLen = math.sqrt((rawFx * rawFx) + (rawFy * rawFy))
+                    if isFinite(fLen) and fLen > 1e-4 then
+                        fx = rawFx / fLen
+                        fy = rawFy / fLen
+                    end
+                end
+            end
+            validPlayers[#validPlayers + 1] = { x = px, y = py, fwdX = fx, fwdY = fy }
         end
     end
     if #validPlayers == 0 then
@@ -136,9 +159,12 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
         if cx ~= nil and cy ~= nil then
             local tooClose = false
             local withinMax = false
+            local inCloseFov = false
             for j = 1, #validPlayers do
                 local p = validPlayers[j]
-                local d = dist2D(cx, cy, p.x, p.y)
+                local dx = cx - p.x
+                local dy = cy - p.y
+                local d = math.sqrt((dx * dx) + (dy * dy))
                 if d < minR then
                     tooClose = true
                     break
@@ -146,18 +172,37 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
                 if d <= maxR then
                     withinMax = true
                 end
+                if not inCloseFov and p.fwdX ~= nil and p.fwdY ~= nil and d < fovMinR and d > 1e-4 then
+                    local dot = ((dx * p.fwdX) + (dy * p.fwdY)) / d
+                    if dot > fovC then
+                        inCloseFov = true
+                    end
+                end
             end
             if not tooClose and withinMax then
+                local isNormal = ((cand.flags or 0) == 0)
                 allFiltered[#allFiltered + 1] = cand
-                if (cand.flags or 0) == 0 then
-                    normalFiltered[#normalFiltered + 1] = cand
+                if isNormal then
+                    normalAll[#normalAll + 1] = cand
+                end
+                if not inCloseFov then
+                    allOffFov[#allOffFov + 1] = cand
+                    if isNormal then
+                        normalOffFov[#normalOffFov + 1] = cand
+                    end
                 end
             end
         end
     end
 
-    if #normalFiltered > 0 then
-        return normalFiltered
+    if #normalOffFov > 0 then
+        return normalOffFov
+    end
+    if #allOffFov > 0 then
+        return allOffFov
+    end
+    if #normalAll > 0 then
+        return normalAll
     end
     return allFiltered
 end

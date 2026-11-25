@@ -267,7 +267,7 @@ local function buildSyntheticGridGraph(centers)
         end
         for i = 1, 16 do
             local angle = (i - 1) * (2 * math.pi / 16)
-            local r = c.radius or 120
+            local r = c.radius or 190
             local vx = c.x + math.cos(angle) * r
             local vy = c.y + math.sin(angle) * r
             local prevV = vIds[((i - 2) % 16) + 1]
@@ -873,7 +873,7 @@ describe("Cross-Resource E2E Integration (6 isolated VMs)", function()
         function()
             local graphText = buildSyntheticGridGraph({
                 { x = 2495, y = -1688, z = 13.5, radius = 120 },
-                { x = 3100, y = -1688, z = 13.5, radius = 190 },
+                { x = 3100, y = -1688, z = 13.5, radius = 225 },
             })
             mock.setVirtualFile("assets/nav_graph.dat", graphText)
             loadWorldStack()

@@ -1,5 +1,6 @@
 -- luacheck: globals root resourceRoot resource exports source client
 -- luacheck: globals isElement getElementType getElementsByType getElementPosition getElementRotation
+-- luacheck: globals getElementVelocity setElementVelocity
 -- luacheck: globals getElementSyncer isPedDead createVehicle createPed destroyElement setElementHealth
 -- luacheck: globals warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getVehicleOccupants
 -- luacheck: globals addEvent addEventHandler triggerClientEvent getTickCount setTimer killTimer isTimer
@@ -18,12 +19,15 @@ end
 
 addEvent("gtasa:traffic:requestWaypoints", true)
 addEvent("gtasa:traffic:reportStuck", true)
+addEvent("gtasa:traffic:updateCameraYaw", true)
 
 local TICK_INTERVAL_MS = 1000
 local WP_REQUEST_COOLDOWN_MS = 400
 local STUCK_REPORT_COOLDOWN_MS = 2000
 local STUCK_REPORT_MAX_DIST = 120.0
-local SPAWN_Z_OFFSET = 0.5
+local CAMERA_YAW_COOLDOWN_MS = 350
+local CAMERA_YAW_TTL_MS = 5000
+local SPAWN_Z_OFFSET = GtasaTrafficData.SPAWN_Z_OFFSET or 1.25
 
 local config = {
     traffic_density = 1.0,
@@ -37,6 +41,7 @@ local trafficVehicles = {}    -- [vehElem] = unit
 local trafficPeds = {}        -- [pedElem] = unit
 local promotedVehicles = {}   -- [vehElem] = true
 local stuckReportByClient = {} -- [playerElem] = lastTickMs
+local playerCameraForward = {} -- [playerElem] = { fwdX, fwdY, atMs }
 local tickTimer = nil
 
 local function isResourceAvailable(resName)
@@ -222,18 +227,55 @@ local function despawnUnit(unit)
     return true
 end
 
-local function collectPlayerPositions(players)
+local function isFiniteNumber(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function computePlayerForward(p, nowMs)
+    local rec = playerCameraForward[p]
+    if type(rec) == "table" and type(rec.atMs) == "number" and (nowMs - rec.atMs) <= CAMERA_YAW_TTL_MS then
+        return rec.fwdX, rec.fwdY
+    end
+
+    local refElem = p
+    if type(getPedOccupiedVehicle) == "function" then
+        local occ = getPedOccupiedVehicle(p)
+        if isElement(occ) then
+            refElem = occ
+        end
+    end
+
+    if type(getElementVelocity) == "function" then
+        local vx, vy = getElementVelocity(refElem)
+        if isFiniteNumber(vx) and isFiniteNumber(vy) then
+            local spd = math.sqrt((vx * vx) + (vy * vy))
+            if isFiniteNumber(spd) and spd > 0.04 then
+                return vx / spd, vy / spd
+            end
+        end
+    end
+
+    local _, _, rz = getElementRotation(refElem)
+    local rad = math.rad(isFiniteNumber(rz) and rz or 0)
+    return -math.sin(rad), math.cos(rad)
+end
+
+local function collectPlayerPositions(players, nowMs)
     local list = {}
+    local tick = nowMs or getTickCount()
     for i = 1, #players do
         local p = players[i]
         if isElement(p) then
             local px, py, pz = getElementPosition(p)
             if type(px) == "number" and type(py) == "number" then
+                local fx, fy = computePlayerForward(p, tick)
                 list[#list + 1] = {
                     player = p,
                     x = px,
                     y = py,
                     z = tonumber(pz) or 0,
+                    fwdX = fx,
+                    fwdY = fy,
                 }
             end
         end
@@ -581,6 +623,7 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
     local spawnX = x
     local spawnY = y
     local heading = 0
+    local pitchDeg, slopeDz = 0, 0
     if #waypoints >= 1 then
         local firstWp = waypoints[1]
         local firstNodeId = firstWp.nodeId or firstWp.id
@@ -603,6 +646,14 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
             spawnY = y + (wpY - fny)
         end
         heading = GtasaTrafficData.computeHeadingMTA(firstWp.x - spawnX, firstWp.y - spawnY)
+        pitchDeg, slopeDz = GtasaTrafficData.computeRoadSlopePitch(
+            spawnX,
+            spawnY,
+            z,
+            firstWp.x,
+            firstWp.y,
+            firstWp.z
+        )
     end
 
     if not hasTrafficPoolCapacity(cluster.id) then
@@ -611,12 +662,13 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
 
     local vehModel = GtasaTrafficData.pickVehicleModel(region)
     local skinId = GtasaTrafficData.pickDriverSkin(region)
+    local spawnZ = z + GtasaTrafficData.computeSpawnZOffset(SPAWN_Z_OFFSET, slopeDz)
 
-    local veh = createVehicle(vehModel, spawnX, spawnY, z + SPAWN_Z_OFFSET, 0, 0, heading)
+    local veh = createVehicle(vehModel, spawnX, spawnY, spawnZ, pitchDeg, 0, heading)
     if not isElement(veh) then
         return nil
     end
-    local ped = createPed(skinId, spawnX, spawnY, z + SPAWN_Z_OFFSET, heading)
+    local ped = createPed(skinId, spawnX, spawnY, spawnZ, heading)
     if not isElement(ped) then
         destroyElement(veh)
         return nil
@@ -639,6 +691,19 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
     end
 
     warpPedIntoVehicle(ped, veh, 0)
+
+    if #waypoints >= 1 and math.abs(slopeDz) <= 2.5 and type(setElementVelocity) == "function" then
+        local speedUnits = (GtasaTrafficData.SPAWN_ROLLING_SPEED_KMH or 36.0) / 180.0
+        local hRad = math.rad(heading)
+        local pRad = math.rad(pitchDeg)
+        local cp = math.cos(pRad)
+        setElementVelocity(
+            veh,
+            (-math.sin(hRad)) * cp * speedUnits,
+            math.cos(hRad) * cp * speedUnits,
+            math.sin(pRad) * speedUnits
+        )
+    end
 
     local lastNodeId = spawnNode.id
     local prevNodeId = nil
@@ -694,8 +759,8 @@ end
 
 local function trafficTick()
     local players = getElementsByType("player")
-    local playerPosList = collectPlayerPositions(players)
     local nowMs = getTickCount()
+    local playerPosList = collectPlayerPositions(players, nowMs)
 
     -- 1. Despawn entities > 190m from ALL players and update angry ex-drivers
     local unitSnapshot = {}
@@ -809,7 +874,9 @@ local function trafficTick()
                     candidates,
                     playerPosList,
                     GtasaTrafficData.SPAWN_MIN_RADIUS,
-                    GtasaTrafficData.DESPAWN_RADIUS
+                    GtasaTrafficData.DESPAWN_RADIUS,
+                    GtasaTrafficData.SPAWN_FOV_MIN_RADIUS,
+                    GtasaTrafficData.SPAWN_FOV_COS
                 )
                 for _ = 1, needed do
                     if #validCandidates == 0 or not hasTrafficPoolCapacity(cluster.id) then
@@ -1056,6 +1123,29 @@ local function handleReportStuck(ped)
     end
 end
 
+local function handleUpdateCameraYaw(fwdX, fwdY)
+    if not validateRemoteClient(client) then
+        return
+    end
+    if not isFiniteNumber(fwdX) or not isFiniteNumber(fwdY) then
+        return
+    end
+    local len = math.sqrt((fwdX * fwdX) + (fwdY * fwdY))
+    if not isFiniteNumber(len) or len < 0.01 or len > 2.0 then
+        return
+    end
+    local nowMs = getTickCount()
+    local prev = playerCameraForward[client]
+    if type(prev) == "table" and type(prev.atMs) == "number" and (nowMs - prev.atMs) < CAMERA_YAW_COOLDOWN_MS then
+        return
+    end
+    playerCameraForward[client] = {
+        fwdX = fwdX / len,
+        fwdY = fwdY / len,
+        atMs = nowMs,
+    }
+end
+
 local function handleConfigChanged(key, newValue)
     if key == "traffic_density" and type(newValue) == "number" then
         config.traffic_density = GtasaTrafficData.clamp(newValue, 0, 1)
@@ -1091,6 +1181,7 @@ local function handlePlayerQuit()
     local gonePlayer = source
     if gonePlayer ~= nil then
         stuckReportByClient[gonePlayer] = nil
+        playerCameraForward[gonePlayer] = nil
     end
     local tx, ty = nil, nil
     if isElement(gonePlayer) then
@@ -1167,6 +1258,7 @@ local function stopTrafficSystem()
     trafficVehicles = {}
     trafficPeds = {}
     stuckReportByClient = {}
+    playerCameraForward = {}
 end
 
 addEventHandler("onVehicleEnter", root, handleVehicleEnter)
@@ -1174,6 +1266,7 @@ addEventHandler("gtasa:onPoolEvictRequest", root, handlePoolEvictRequest)
 addEventHandler("onElementStartSync", root, handleElementStartSync)
 addEventHandler("gtasa:traffic:requestWaypoints", resourceRoot, handleRequestWaypoints)
 addEventHandler("gtasa:traffic:reportStuck", resourceRoot, handleReportStuck)
+addEventHandler("gtasa:traffic:updateCameraYaw", resourceRoot, handleUpdateCameraYaw)
 addEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
 addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("onPlayerWasted", root, handlePlayerWasted)

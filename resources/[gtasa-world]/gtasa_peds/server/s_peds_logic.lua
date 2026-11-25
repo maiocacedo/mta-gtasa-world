@@ -3,7 +3,7 @@ GtasaPedsLogic = GtasaPedsLogic or {}
 local M = GtasaPedsLogic
 
 local MAX_PEDS = (GtasaPedsData and GtasaPedsData.MAX_PEDS_PER_CLUSTER) or 35
-local DEFAULT_DESPAWN_RADIUS = (GtasaPedsData and GtasaPedsData.DESPAWN_RADIUS) or 190
+local DEFAULT_DESPAWN_RADIUS = (GtasaPedsData and GtasaPedsData.DESPAWN_RADIUS) or 220
 local MELEE_MAX_DIST = (GtasaPedsData and GtasaPedsData.MELEE_MAX_DIST) or 45
 local GUN_MAX_DIST = (GtasaPedsData and GtasaPedsData.GUN_MAX_DIST) or 65
 local MELEE_CLOSE_GUARD_DIST = (GtasaPedsData and GtasaPedsData.MELEE_CLOSE_GUARD_DIST) or 6
@@ -152,6 +152,111 @@ function M.shouldDespawn(pedX, pedY, playersPosList, despawnRadius)
     end
 
     return true or not anyValidPlayer
+end
+
+function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius, fovMinRadius, fovCos)
+    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
+        return {}
+    end
+    if type(playersPosList) ~= "table" or #playersPosList == 0 then
+        return {}
+    end
+
+    local minR = tonumber(minRadius)
+    if not isFinite(minR) then
+        minR = (GtasaPedsData and GtasaPedsData.SPAWN_MIN_RADIUS) or 95
+    end
+    local maxR = tonumber(maxRadius)
+    if not isFinite(maxR) then
+        maxR = (GtasaPedsData and GtasaPedsData.SPAWN_MAX_RADIUS) or 185
+    end
+    local fovMinR = tonumber(fovMinRadius)
+    if not isFinite(fovMinR) then
+        fovMinR = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_MIN_RADIUS) or 145
+    end
+    local fovC = tonumber(fovCos)
+    if not isFinite(fovC) then
+        fovC = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_COS) or 0.34
+    end
+
+    local validPlayers = {}
+    for i = 1, #playersPosList do
+        local p = playersPosList[i]
+        if type(p) == "table" then
+            local px = tonumber(p.x)
+            local py = tonumber(p.y)
+            if isFinite(px) and isFinite(py) then
+                local fx = tonumber(p.fwdX)
+                local fy = tonumber(p.fwdY)
+                local hasFwd = false
+                local nfx, nfy = 0, 0
+                if isFinite(fx) and isFinite(fy) then
+                    local flen = math.sqrt((fx * fx) + (fy * fy))
+                    if flen > 1e-4 then
+                        nfx = fx / flen
+                        nfy = fy / flen
+                        hasFwd = true
+                    end
+                end
+                table.insert(validPlayers, {
+                    x = px,
+                    y = py,
+                    hasFwd = hasFwd,
+                    fwdX = nfx,
+                    fwdY = nfy,
+                })
+            end
+        end
+    end
+
+    if #validPlayers == 0 then
+        return {}
+    end
+
+    local offFov = {}
+    local allInRing = {}
+    for i = 1, #candidateNodes do
+        local node = candidateNodes[i]
+        if type(node) == "table" then
+            local nx = tonumber(node.x)
+            local ny = tonumber(node.y)
+            if isFinite(nx) and isFinite(ny) then
+                local tooClose = false
+                local withinMax = false
+                local inCloseFov = false
+                for j = 1, #validPlayers do
+                    local pl = validPlayers[j]
+                    local dx = nx - pl.x
+                    local dy = ny - pl.y
+                    local d = math.sqrt((dx * dx) + (dy * dy))
+                    if d < minR then
+                        tooClose = true
+                        break
+                    end
+                    if d <= maxR then
+                        withinMax = true
+                    end
+                    if pl.hasFwd and d < fovMinR and d > 1e-4 then
+                        local dot = ((dx * pl.fwdX) + (dy * pl.fwdY)) / d
+                        if dot > fovC then
+                            inCloseFov = true
+                        end
+                    end
+                end
+                if not tooClose and withinMax then
+                    table.insert(allInRing, node)
+                    if not inCloseFov then
+                        table.insert(offFov, node)
+                    end
+                end
+            end
+        end
+    end
+
+    if #offFov > 0 then
+        return offFov
+    end
+    return allInRing
 end
 
 function M.decideDamageReaction(pedState, attacker, damageKind, rng, activeGunCountForTarget)

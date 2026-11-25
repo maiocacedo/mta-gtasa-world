@@ -35,7 +35,7 @@ addEvent("gtasa:police:evadeStatus", false)
 addEvent("gtasa:police:radarState", false)
 addEvent("gtasa:police:requestEvadeStatus", true)
 
-local SPAWN_Z_OFFSET = 0.5
+local SPAWN_Z_OFFSET = GtasaPoliceData.SPAWN_Z_OFFSET or 1.25
 local EXPLOSIVE_FIRE_THROTTLE_MS = 250
 local VEHICLE_DAMAGE_THROTTLE_MS = 400
 local PED_ASSAULT_THROTTLE_MS = 400
@@ -1502,11 +1502,43 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
     end
     local heading = GtasaPoliceData.computeHeadingMTA((headingX or tx or x) - x, (headingY or ty or y) - y)
 
+    local refX, refY, refZ = nil, nil, nil
+    if presetWaypoints and type(presetWaypoints[1]) == "table"
+        and type(presetWaypoints[1].x) == "number"
+        and type(presetWaypoints[1].y) == "number"
+        and type(presetWaypoints[1].z) == "number"
+    then
+        refX, refY, refZ = presetWaypoints[1].x, presetWaypoints[1].y, presetWaypoints[1].z
+    elseif spawnNode.id ~= nil
+        and isResourceAvailable("gtasa_nav")
+        and type(exports.gtasa_nav.getNextNode) == "function"
+    then
+        local nextNode = exports.gtasa_nav:getNextNode("vehicle", spawnNode.id, nil, heading)
+        if type(nextNode) == "table"
+            and type(nextNode.x) == "number"
+            and type(nextNode.y) == "number"
+            and type(nextNode.z) == "number"
+        then
+            refX, refY, refZ = nextNode.x, nextNode.y, nextNode.z
+        end
+    end
+    if refX == nil and type(tx) == "number" and type(ty) == "number" and type(tz) == "number"
+        and GtasaPoliceData.dist2D(x, y, tx, ty) <= 60.0
+    then
+        refX, refY, refZ = tx, ty, tz
+    end
+
+    local pitchDeg, slopeDz = 0, 0
+    if refX ~= nil then
+        pitchDeg, slopeDz = GtasaPoliceData.computeRoadSlopePitch(x, y, z, refX, refY, refZ)
+    end
+    local spawnZ = z + GtasaPoliceData.computeSpawnZOffset(SPAWN_Z_OFFSET, slopeDz)
+
     modelPickCursor = modelPickCursor + 1
     local models = profile.vehicleModels
     local vehModel = models[((modelPickCursor - 1) % #models) + 1]
 
-    local veh = createVehicle(vehModel, x, y, z + SPAWN_Z_OFFSET, 0, 0, heading)
+    local veh = createVehicle(vehModel, x, y, spawnZ, pitchDeg, 0, heading)
     if not isElement(veh) then
         return nil
     end
@@ -1526,7 +1558,7 @@ local function spawnPoliceUnit(cluster, spawnNode, profile, targetPlayer, eligib
     local pedsToSpawn = math.min(profile.pedsPerVeh or 2, seatCap)
 
     for seat = 0, pedsToSpawn - 1 do
-        local ped = createPed(profile.pedSkin, x, y, z + SPAWN_Z_OFFSET, heading)
+        local ped = createPed(profile.pedSkin, x, y, spawnZ, heading)
         if isElement(ped) then
             if safeReservePoliceSlot("ped", cluster.id, ped) then
                 local warped = warpPedIntoVehicle(ped, veh, seat)

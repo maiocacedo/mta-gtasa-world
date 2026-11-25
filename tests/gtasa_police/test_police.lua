@@ -1228,6 +1228,64 @@ describe("gtasa_police :: shared data & pure logic", function()
             assert_false(bFast, "accelerating >= 10 km/h must disable cooldownBoosted")
         end
     )
+
+    it("[S3] computes road slope pitch (uphill > 0, downhill < 0, clamped +-22, short -> 0) and spawn Z offset",
+        function()
+            local Data = loadDataModule()
+
+            assert_near(Data.SPAWN_Z_OFFSET, 1.25, 1e-6)
+            assert_near(Data.SPAWN_MAX_PITCH_DEG, 22.0, 1e-6)
+            assert_eq(Data.GROUND_SINK_CHECK_INTERVAL_MS, 450)
+            assert_eq(Data.GROUND_SINK_LIFT_COOLDOWN_MS, 600)
+            assert_near(Data.GROUND_SINK_MIN_DEPTH, 0.30, 1e-6)
+            assert_near(Data.GROUND_SINK_MAX_DEPTH, 2.80, 1e-6)
+            assert_near(Data.GROUND_SINK_MIN_NORMAL_Z, 0.55, 1e-6)
+            assert_near(Data.GROUND_SINK_PROBE_UP, 2.20, 1e-6)
+            assert_near(Data.GROUND_SINK_PROBE_DOWN, 2.50, 1e-6)
+            assert_near(Data.GROUND_SINK_CLEARANCE, 0.15, 1e-6)
+            assert_near(Data.DEFAULT_VEH_BASE_DIST, 0.95, 1e-6)
+
+            -- Uphill: dz = +4 over 20m horizontal -> positive pitch
+            local pUp, dzUp = Data.computeRoadSlopePitch(0, 0, 10, 0, 20, 14)
+            assert_near(pUp, math.deg(math.atan2(4, 20)), 1e-4)
+            assert_true(pUp > 0)
+            assert_near(dzUp, 4.0, 1e-6)
+
+            -- Downhill: dz = -4 over 20m horizontal -> negative pitch
+            local pDown, dzDown = Data.computeRoadSlopePitch(0, 0, 14, 0, 20, 10)
+            assert_near(pDown, math.deg(math.atan2(-4, 20)), 1e-4)
+            assert_true(pDown < 0)
+            assert_near(dzDown, -4.0, 1e-6)
+
+            -- Steep uphill / downhill clamped to +-22 deg (and custom maxPitchDeg)
+            local pSteepUp, dzSteepUp = Data.computeRoadSlopePitch(0, 0, 0, 0, 5, 10)
+            assert_near(pSteepUp, 22.0, 1e-4)
+            assert_near(dzSteepUp, 10.0, 1e-6)
+
+            local pSteepDown, dzSteepDown = Data.computeRoadSlopePitch(0, 0, 10, 0, 5, 0)
+            assert_near(pSteepDown, -22.0, 1e-4)
+            assert_near(dzSteepDown, -10.0, 1e-6)
+
+            local pCustom = Data.computeRoadSlopePitch(0, 0, 0, 0, 5, 10, 15.0)
+            assert_near(pCustom, 15.0, 1e-4)
+
+            -- Short segment (< 2.0m horizontal) and non-finite inputs -> 0, 0
+            local pShort, dzShort = Data.computeRoadSlopePitch(0, 0, 10, 1.0, 1.0, 15)
+            assert_eq(pShort, 0)
+            assert_eq(dzShort, 0)
+
+            local pNan, dzNan = Data.computeRoadSlopePitch(0, 0, 0 / 0, 0, 20, 14)
+            assert_eq(pNan, 0)
+            assert_eq(dzNan, 0)
+
+            -- Spawn Z offset scales with |slopeDz| up to +0.80
+            assert_near(Data.computeSpawnZOffset(1.25, 0), 1.25, 1e-6)
+            assert_near(Data.computeSpawnZOffset(1.25, 2.0), 1.75, 1e-6)
+            assert_near(Data.computeSpawnZOffset(1.25, -2.0), 1.75, 1e-6)
+            assert_near(Data.computeSpawnZOffset(1.25, 10.0), 2.05, 1e-6)
+            assert_near(Data.computeSpawnZOffset(nil, nil), 1.25, 1e-6)
+        end
+    )
 end)
 
 -- ============================================================================
@@ -3910,6 +3968,61 @@ describe("gtasa_police :: server adapter integration", function()
             )
         end
     )
+
+    it("[S3] spawns police units on uphill road segments with positive pitch (rotX > 0) and slope Z clearance",
+        function()
+            installMocks()
+
+            -- Override nav exports with an explicit uphill road segment in the spawn ring (120m North of player)
+            local spawnNode = { id = 5001, type = "vehicle", x = 2495, y = -1568, z = 10.0 }
+            local uphillNext = { id = 5002, type = "vehicle", x = 2495, y = -1588, z = 15.0 }
+            local flatAnchor = { id = 5003, type = "vehicle", x = 2495, y = -1688, z = 15.0 }
+            local byId = { [5001] = spawnNode, [5002] = uphillNext, [5003] = flatAnchor }
+
+            mock.registerExport("gtasa_nav", "getNodeById", function(_t, id) return byId[id] end)
+            mock.registerExport("gtasa_nav", "getNextNode", function(_t, curId)
+                if curId == 5001 then
+                    return { id = uphillNext.id, x = uphillNext.x, y = uphillNext.y, z = uphillNext.z }
+                end
+                return nil
+            end)
+            mock.registerExport("gtasa_nav", "getNodesInRing", function(_t, _x, _y, _z, _minR, _maxR)
+                return { spawnNode }
+            end)
+            mock.registerExport("gtasa_nav", "findNearestNode", function() return flatAnchor end)
+            mock.registerExport("gtasa_nav", "findPathCoords", function()
+                return {
+                    { id = spawnNode.id, x = spawnNode.x, y = spawnNode.y, z = spawnNode.z },
+                    { id = uphillNext.id, x = uphillNext.x, y = uphillNext.y, z = uphillNext.z },
+                }
+            end)
+
+            loadServerMain()
+
+            local p = mock.createPlayer("HillFugitive", "SERS3H", { pos = { 2495, -1688, 15.0 } })
+            setWantedLevel(p, 1, "test")
+            mock.advanceTime(500)
+
+            local spawnedVeh = nil
+            for _, v in ipairs(getElementsByType("vehicle")) do
+                if isPoliceVehicle(v) then
+                    spawnedVeh = v
+                    break
+                end
+            end
+            assert_not_nil(spawnedVeh)
+
+            local _, _, vz = getElementPosition(spawnedVeh)
+            local rx, ry = getElementRotation(spawnedVeh)
+            local expectedPitch = math.deg(math.atan2(5.0, 20.0))
+
+            assert_true(rx > 0, "uphill road spawn must pitch nose up (rotX > 0)")
+            assert_near(rx, expectedPitch, 1e-3)
+            assert_near(ry, 0, 1e-4)
+            assert_true(vz >= spawnNode.z + 1.25, "spawn Z must include base 1.25 clearance")
+            assert_near(vz, spawnNode.z + 1.25 + 0.80, 1e-4)
+        end
+    )
 end)
 
 -- ============================================================================
@@ -3930,6 +4043,7 @@ describe("gtasa_police :: client Syncer controller", function()
         _G.setPedAnalogControlState = nil
         _G.setPedAimTarget = nil
         _G.isLineOfSightClear = nil
+        _G.getElementDistanceFromCentreOfMassToBaseOfModel = nil
         _G.localPlayer = nil
     end)
 
@@ -4443,6 +4557,14 @@ describe("gtasa_police :: client Syncer controller", function()
             local args = {}
             for i = 1, argc do
                 args[i] = select(i, ...)
+            end
+            -- Ignore vertical downward ground-sink probe when counting Context Steering rays
+            if argc >= 6
+                and math.abs(args[1] - args[4]) < 1e-4
+                and math.abs(args[2] - args[5]) < 1e-4
+                and args[3] > args[6]
+            then
+                return false
             end
             rayCalls[#rayCalls + 1] = { argc = argc, args = args }
             return false
@@ -5225,7 +5347,11 @@ describe("gtasa_police :: client Syncer controller", function()
             _G.setPedAnalogControlState = function() return true end
             _G.isLineOfSightClear = function() return true end
 
-            mock.setProcessLineOfSightHandler(function(sx, _sy, _sz, ex)
+            mock.setProcessLineOfSightHandler(function(sx, sy, sz, ex, ey, ez)
+                -- Ignore vertical downward ground-sink probe when counting Context Steering LOD rays
+                if math.abs(ex - sx) < 1e-4 and math.abs(ey - sy) < 1e-4 and sz > ez then
+                    return false
+                end
                 tickRayCount = tickRayCount + 1
                 if obstaclePresent and math.abs(ex - sx) < 0.5 then
                     return true, 100, 106, 13.85, nil, 0, -1, 0
@@ -6330,6 +6456,118 @@ describe("gtasa_police :: client Syncer controller", function()
             assert_false(controls[cop2]["handbrake"] == true)
             assert_near(analogControls[cop2]["vehicle_left"] or 0, 0, 1e-4)
             assert_near(analogControls[cop2]["vehicle_right"] or 0, 0, 1e-4)
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[S3] recovers embedded police vehicle onto ground while ignoring ceilings, bridges, "
+        .. "normal ground, flipped cars, and honoring 600ms cooldown",
+        function()
+            local syncerMap = {}
+            _G.localPlayer = mock.createPlayer("LocalS3", "SERS3CL", { pos = { 100, 100, 10.0 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function() return true end
+            _G.isLineOfSightClear = function() return false end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = mock.createPlayer("S3Target", "SERS3T", { pos = { 200, 200, 10.0 } })
+            local cruiser = createVehicle(596, 100, 100, 10.0, 0, 0, 0)
+            local cop = createPed(280, 100, 100, 10.0)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+            setElementVelocity(cruiser, 0, 0.1, -0.25)
+
+            local probeCfg = { hit = true, hz = 10.20, nz = 0.92, calls = 0 }
+            mock.setProcessLineOfSightHandler(function(sx, sy, sz, ex, ey, ez)
+                if math.abs(sx - ex) < 1e-4 and math.abs(sy - ey) < 1e-4 and sz > ez then
+                    probeCfg.calls = probeCfg.calls + 1
+                    if probeCfg.hit then
+                        return true, sx, sy, probeCfg.hz, nil, 0, 0, probeCfg.nz
+                    end
+                    return false
+                end
+                return false
+            end)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+
+            -- 1) First sync runs immediately: sinkDepth = 1.15 -> lifts to 11.30 and zeroes negative velZ
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- t = 120
+            local _, _, vz1 = getElementPosition(cruiser)
+            local _, _, velZ1 = getElementVelocity(cruiser)
+            assert_eq(probeCfg.calls, 1)
+            assert_near(vz1, 11.30, 1e-4)
+            assert_near(velZ1, 0.0, 1e-4)
+
+            -- 2) 600ms cooldown enforced even after 450ms check interval elapses:
+            -- Re-embed at z = 10.0; advance 480ms (t = 600, elapsed = 480ms >= 450ms check, < 600ms cooldown)
+            setElementPosition(cruiser, 100, 100, 10.0)
+            mock.advanceTime(480) -- t = 600
+            local _, _, vzCooldown = getElementPosition(cruiser)
+            assert_eq(probeCfg.calls, 2, "450ms check interval should run at +480ms")
+            assert_near(vzCooldown, 10.0, 1e-4, "600ms lift cooldown must prevent re-lifting at +480ms")
+
+            -- Advance another 480ms (t = 1080, elapsed since lift = 960ms >= 600ms) -> lifts again
+            mock.advanceTime(480) -- t = 1080
+            local _, _, vzAfterCd = getElementPosition(cruiser)
+            assert_near(vzAfterCd, 11.30, 1e-4)
+
+            -- 3) Ignores ceiling hits (nz < 0)
+            setElementPosition(cruiser, 100, 100, 10.0)
+            probeCfg.hz = 10.50
+            probeCfg.nz = -1.0
+            mock.advanceTime(720) -- past both 450ms check and 600ms cooldown
+            local _, _, vzCeil = getElementPosition(cruiser)
+            assert_near(vzCeil, 10.0, 1e-4, "ceiling normal (nz < 0) must be ignored")
+
+            -- 4) Ignores bridges overhead (sinkDepth > 2.80)
+            probeCfg.hz = 12.00 -- wheelZ = 9.05 -> sinkDepth = 2.95 > 2.80
+            probeCfg.nz = 1.0
+            mock.advanceTime(720)
+            local _, _, vzBridge = getElementPosition(cruiser)
+            assert_near(vzBridge, 10.0, 1e-4, "bridge above car (sinkDepth > 2.80) must be ignored")
+
+            -- 5) Ignores normal ground (sinkDepth <= 0.30)
+            probeCfg.hz = 9.30 -- wheelZ = 9.05 -> sinkDepth = 0.25 <= 0.30
+            probeCfg.nz = 1.0
+            mock.advanceTime(720)
+            local _, _, vzNormal = getElementPosition(cruiser)
+            assert_near(vzNormal, 10.0, 1e-4, "normal ground (sinkDepth <= 0.30) must not lift")
+
+            -- 6) Ignores flipped cars (upZ < 0.5)
+            setElementRotation(cruiser, 180, 0, 0)
+            probeCfg.hz = 10.50
+            probeCfg.nz = 1.0
+            mock.advanceTime(720)
+            local _, _, vzFlipped = getElementPosition(cruiser)
+            assert_near(vzFlipped, 10.0, 1e-4, "flipped vehicle (upZ < 0.5) must not lift")
+
+            -- 7) Honors getElementDistanceFromCentreOfMassToBaseOfModel when available
+            setElementRotation(cruiser, 0, 0, 0)
+            _G.getElementDistanceFromCentreOfMassToBaseOfModel = function() return 1.20 end
+            probeCfg.hz = 10.20 -- wheelZ = 10.0 - 1.20 = 8.80 -> sinkDepth = 1.40 -> newZ = 10.20 + 1.20 + 0.15 = 11.55
+            probeCfg.nz = 1.0
+            mock.advanceTime(720)
+            local _, _, vzCustomBase = getElementPosition(cruiser)
+            assert_near(vzCustomBase, 11.55, 1e-4)
+
             mock.setProcessLineOfSightHandler(nil)
         end
     )

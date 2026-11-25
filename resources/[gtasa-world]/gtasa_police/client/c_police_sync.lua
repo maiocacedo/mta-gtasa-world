@@ -3,7 +3,8 @@
 -- luacheck: globals isElement getElementType isElementSyncer isPedDead getElementModel getElementMatrix
 -- luacheck: globals getProjectileType
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupant
--- luacheck: globals getElementPosition getElementRotation setElementRotation getElementVelocity
+-- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
+-- luacheck: globals getElementVelocity setElementVelocity getElementDistanceFromCentreOfMassToBaseOfModel
 -- luacheck: globals getElementData isPedDucked getVehicleEngineState
 -- luacheck: globals getPedWeapon getPedWeaponSlot setPedWeaponSlot getPedTotalAmmo
 -- luacheck: globals setPedDoingGangDriveby isPedDoingGangDriveby
@@ -632,6 +633,78 @@ local function updateRhinoCannon(
     end
 end
 
+local function isFinite(n)
+    return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function checkAndRecoverPoliceVehicleGroundSink(veh, st, vx, vy, vz, nowMs)
+    local checkInterval = GtasaPoliceData.GROUND_SINK_CHECK_INTERVAL_MS or 450
+    if st.lastGroundCheckMs ~= nil and (nowMs - st.lastGroundCheckMs) < checkInterval then
+        return vz
+    end
+    if type(processLineOfSight) ~= "function" or type(setElementPosition) ~= "function" then
+        return vz
+    end
+    st.lastGroundCheckMs = nowMs
+
+    local _, _, _, _, _, _, _, _, upZ = extractVehicleBasis3D(veh)
+    if upZ < 0.5 then
+        return vz
+    end
+
+    local probeUp = GtasaPoliceData.GROUND_SINK_PROBE_UP or 2.20
+    local probeDown = GtasaPoliceData.GROUND_SINK_PROBE_DOWN or 2.50
+    local hit, _, _, hz, _, _, _, nz = processLineOfSight(
+        vx,
+        vy,
+        vz + probeUp,
+        vx,
+        vy,
+        vz - probeDown,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        veh
+    )
+    local minNormalZ = GtasaPoliceData.GROUND_SINK_MIN_NORMAL_Z or 0.55
+    if hit and isFinite(hz) and isFinite(nz) and nz >= minNormalZ then
+        local distToBase = GtasaPoliceData.DEFAULT_VEH_BASE_DIST or 0.95
+        if type(getElementDistanceFromCentreOfMassToBaseOfModel) == "function" then
+            local apiDist = getElementDistanceFromCentreOfMassToBaseOfModel(veh)
+            if isFinite(apiDist) and apiDist > 0.1 then
+                distToBase = apiDist
+            end
+        end
+        local wheelZ = vz - distToBase
+        local sinkDepth = hz - wheelZ
+        local minDepth = GtasaPoliceData.GROUND_SINK_MIN_DEPTH or 0.30
+        local maxDepth = GtasaPoliceData.GROUND_SINK_MAX_DEPTH or 2.80
+        local cooldownMs = GtasaPoliceData.GROUND_SINK_LIFT_COOLDOWN_MS or 600
+        if sinkDepth > minDepth
+            and sinkDepth <= maxDepth
+            and (nowMs - (st.lastGroundLiftMs or -10000)) >= cooldownMs
+        then
+            local clearance = GtasaPoliceData.GROUND_SINK_CLEARANCE or 0.15
+            local newZ = hz + distToBase + clearance
+            setElementPosition(veh, vx, vy, newZ)
+            if type(getElementVelocity) == "function" and type(setElementVelocity) == "function" then
+                local velX, velY, velZ = getElementVelocity(veh)
+                if isFinite(velZ) and velZ < 0 then
+                    setElementVelocity(veh, tonumber(velX) or 0, tonumber(velY) or 0, 0)
+                end
+            end
+            st.lastGroundLiftMs = nowMs
+            return newZ
+        end
+    end
+    return vz
+end
+
 local function updateVehiclePursuit(
     ped,
     veh,
@@ -653,6 +726,9 @@ local function updateVehiclePursuit(
     end
     local seat = (type(getPedOccupiedVehicleSeat) == "function") and getPedOccupiedVehicleSeat(ped) or 0
     local vx, vy, vz = getElementPosition(veh)
+    if seat == 0 then
+        vz = checkAndRecoverPoliceVehicleGroundSink(veh, st, vx, vy, vz, nowMs)
+    end
     local rx, ry, rz = getElementRotation(veh)
     local distToTarget = GtasaPoliceData.dist2D(vx, vy, tx, ty)
     local model = (type(getElementModel) == "function" and getElementModel(veh)) or 596
@@ -1555,6 +1631,8 @@ local function handlePoliceSyncState(payload)
         clearTicks = prev and prev.clearTicks or 0,
         lastHadObstacle = prev and prev.lastHadObstacle or false,
         isDistantLod = prev and prev.isDistantLod or false,
+        lastGroundCheckMs = prev and prev.lastGroundCheckMs or nil,
+        lastGroundLiftMs = prev and prev.lastGroundLiftMs or nil,
     }
 end
 

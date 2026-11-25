@@ -1,7 +1,7 @@
 -- luacheck: globals root resourceRoot localPlayer source
 -- luacheck: globals isElement isElementSyncer isPedDead getElementType getElementPosition getElementHealth
 -- luacheck: globals getElementVelocity getVehicleOccupant getPedOccupiedVehicle setElementRotation
--- luacheck: globals setPedControlState setPedCameraRotation setPedAimTarget processLineOfSight
+-- luacheck: globals setPedControlState setPedCameraRotation setPedAimTarget processLineOfSight getCameraMatrix
 -- luacheck: globals addEvent addEventHandler removeEventHandler
 -- luacheck: globals triggerServerEvent getTickCount setTimer killTimer isTimer
 -- luacheck: globals GtasaPedsData
@@ -12,6 +12,9 @@ local syncTimer = nil
 local lastGunfireSentMs = -10000
 local lastWaypointRequestByPed = {}
 local lastDamageReportByPed = {}
+local lastCamSentMs = -10000
+local lastCamFwdX = nil
+local lastCamFwdY = nil
 
 local WAYPOINT_REACH_DIST = 2.0
 local WAYPOINT_REQUEST_COOLDOWN_MS = 1000
@@ -20,6 +23,9 @@ local MELEE_SPRINT_DIST = 2.5
 local MELEE_PUNCH_DIST = 2.2
 local SHOTGUN_SHOOT_RANGE = 18.0
 local EXPLOSION_ALERT_RADIUS = 120
+local CAMERA_YAW_SEND_COOLDOWN_MS = 500
+local CAMERA_YAW_KEEPALIVE_MS = 4000
+local CAMERA_YAW_DOT_THRESHOLD = 0.9659
 
 addEvent("gtasa:pedSyncState", true)
 
@@ -249,11 +255,46 @@ local function updateGunPed(ped, st, px, py, pz, nowMs)
     setPedControlState(ped, "fire", shouldFire)
 end
 
+local function maybeSendCameraYaw(nowMs)
+    if type(getCameraMatrix) ~= "function" or type(triggerServerEvent) ~= "function" then
+        return
+    end
+    if (nowMs - lastCamSentMs) < CAMERA_YAW_SEND_COOLDOWN_MS then
+        return
+    end
+    local cx, cy, _, lx, ly = getCameraMatrix()
+    if type(cx) ~= "number" or type(cy) ~= "number" or type(lx) ~= "number" or type(ly) ~= "number" then
+        return
+    end
+    local dx = lx - cx
+    local dy = ly - cy
+    local len = math.sqrt((dx * dx) + (dy * dy))
+    if len <= 1e-4 or len ~= len or len == math.huge then
+        return
+    end
+    local fx = dx / len
+    local fy = dy / len
+    local shouldSend = (lastCamFwdX == nil or lastCamFwdY == nil)
+    if not shouldSend then
+        local dot = (fx * lastCamFwdX) + (fy * lastCamFwdY)
+        if dot < CAMERA_YAW_DOT_THRESHOLD or (nowMs - lastCamSentMs) >= CAMERA_YAW_KEEPALIVE_MS then
+            shouldSend = true
+        end
+    end
+    if shouldSend then
+        lastCamSentMs = nowMs
+        lastCamFwdX = fx
+        lastCamFwdY = fy
+        triggerServerEvent("gtasa:peds:updateCameraYaw", resourceRoot, fx, fy)
+    end
+end
+
 local function runClientSyncTick()
     if type(isElementSyncer) ~= "function" or type(setPedControlState) ~= "function" then
         return
     end
     local nowMs = getTickCount()
+    maybeSendCameraYaw(nowMs)
     local toRemove = {}
 
     for ped, st in pairs(syncedPeds) do
@@ -555,6 +596,9 @@ handleClientResourceStop = function()
     syncedPeds = {}
     lastWaypointRequestByPed = {}
     lastDamageReportByPed = {}
+    lastCamSentMs = -10000
+    lastCamFwdX = nil
+    lastCamFwdY = nil
 
     if type(removeEventHandler) == "function" then
         removeEventHandler("gtasa:pedSyncState", resourceRoot, handlePedSyncState)
