@@ -5,7 +5,7 @@
 -- luacheck: globals getPedOccupiedVehicle getPedOccupiedVehicleSeat getVehicleOccupant
 -- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
 -- luacheck: globals getElementVelocity setElementVelocity getElementDistanceFromCentreOfMassToBaseOfModel
--- luacheck: globals getElementData isPedDucked getVehicleEngineState
+-- luacheck: globals getElementData isPedDucked getVehicleEngineState isVehicleOnGround
 -- luacheck: globals getPedWeapon getPedWeaponSlot setPedWeaponSlot getPedTotalAmmo
 -- luacheck: globals setPedDoingGangDriveby isPedDoingGangDriveby
 -- luacheck: globals setVehicleTurretPosition getVehicleTurretPosition
@@ -258,7 +258,7 @@ local function hasClearVehicleCorridor(veh, vx, vy, vz, tx, ty, tz, dist, target
     local uy = (ty - vy) / dist
     local perpX = uy
     local perpY = -ux
-    local lat = GtasaPoliceData.DRIVEABLE_LOS_LATERAL_OFFSET or 0.95
+    local lat = GtasaPoliceData.DRIVEABLE_LOS_LATERAL_OFFSET or 1.25
     local zOff = GtasaPoliceData.DRIVEABLE_LOS_Z_OFFSET or 0.45
     local startFwd = math.min(2.4, dist * 0.3)
 
@@ -317,9 +317,28 @@ local function hasDriveableLOS(veh, vx, vy, vz, tx, ty, tz, distToTarget, hasLOS
     return hasClearVehicleCorridor(veh, vx, vy, vz, tx, ty, tz, distToTarget, targetSet, checkPeds)
 end
 
-local function canStringPullToWaypoint(veh, vx, vy, vz, wp, targetSet, checkPeds)
+local function computeTurnAngleDeg(ax, ay, bx, by, cx, cy)
+    local v1x, v1y = bx - ax, by - ay
+    local v2x, v2y = cx - bx, cy - by
+    local len1 = math.sqrt((v1x * v1x) + (v1y * v1y))
+    local len2 = math.sqrt((v2x * v2x) + (v2y * v2y))
+    if len1 < 1e-4 or len2 < 1e-4 then
+        return 0.0
+    end
+    local dot = GtasaPoliceData.clamp(((v1x * v2x) + (v1y * v2y)) / (len1 * len2), -1.0, 1.0)
+    return math.deg(math.acos(dot))
+end
+
+local function canStringPullToWaypoint(veh, vx, vy, vz, wp, targetSet, checkPeds, curWp)
     if type(wp) ~= "table" or type(wp.x) ~= "number" or type(wp.y) ~= "number" then
         return false
+    end
+    if type(curWp) == "table" and type(curWp.x) == "number" and type(curWp.y) == "number" then
+        local distToCur = GtasaPoliceData.dist2D(vx, vy, curWp.x, curWp.y)
+        local noCutTurn = GtasaPoliceData.CORNER_NO_CUT_TURN_DEG or 40.0
+        if distToCur > 10.0 and computeTurnAngleDeg(vx, vy, curWp.x, curWp.y, wp.x, wp.y) >= noCutTurn then
+            return false
+        end
     end
     local wz = tonumber(wp.z) or vz
     if math.abs(wz - vz) > (GtasaPoliceData.DRIVEABLE_LOS_MAX_DZ or 4.5) then
@@ -338,7 +357,7 @@ local function scanContextSteeringDangers(veh, vx, vy, vz, anglesDeg, rayLen, ta
     local ox = vx + (upX * 0.35)
     local oy = vy + (upY * 0.35)
     local oz = vz + (upZ * 0.35)
-    local startDist = GtasaPoliceData.OBSTACLE_RAY_START_DIST or 3.2
+    local startDist = GtasaPoliceData.OBSTACLE_RAY_START_DIST or 2.1
 
     local n = #anglesDeg
     local anyObstacle = false
@@ -375,7 +394,7 @@ local function scanContextSteeringDangers(veh, vx, vy, vz, anglesDeg, rayLen, ta
         scratchRawDangers[i] = nil
     end
 
-    return scratchRawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ
+    return scratchRawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ, upZ
 end
 
 local function castRearUnstuckRay(veh, ox, oy, oz, fwdX, fwdY, fwdZ, targetSet, checkPeds)
@@ -816,12 +835,12 @@ local function updateVehiclePursuit(
     local directGoalX, directGoalY
     if usingLkp then
         directGoalX, directGoalY = navX, navY
-    elseif distToTarget <= 28.0 then
-        directGoalX, directGoalY = getElementPosition(targetRef)
-    else
+    elseif targetInVeh then
         directGoalX, directGoalY = GtasaPoliceData.computePursuitTargetPoint(
             vx, vy, rz, velX, velY, tx, ty, rzt, tvx, tvy
         )
+    else
+        directGoalX, directGoalY = getElementPosition(targetRef)
     end
     local goalX, goalY = directGoalX, directGoalY
 
@@ -854,7 +873,7 @@ local function updateVehiclePursuit(
         end
     end
 
-    local cornerSpeedCapKmh = 140.0
+    local cornerSpeedCapKmh = 185.0
     if useWaypoints then
         local idx = st.waypointIndex or 1
         while idx <= #wps do
@@ -868,7 +887,7 @@ local function updateVehiclePursuit(
         if idx <= #wps then
             local pulled = 0
             while idx < #wps and pulled < STRING_PULL_MAX_STEPS do
-                if canStringPullToWaypoint(veh, vx, vy, vz, wps[idx + 1], targetSet, checkPeds) then
+                if canStringPullToWaypoint(veh, vx, vy, vz, wps[idx + 1], targetSet, checkPeds, wps[idx]) then
                     idx = idx + 1
                     pulled = pulled + 1
                 else
@@ -900,20 +919,25 @@ local function updateVehiclePursuit(
     local isRammingClose = (not cruiseAwaitSearch)
         and (not protectOnFootTarget)
         and (not useWaypoints)
-        and (distToTarget <= 28.0)
-        and (absDiff <= 35.0)
+        and targetInVeh
+        and (distToTarget <= 42.0)
+        and (absDiff <= 45.0)
 
     local baseTargetKmh
     if cruiseAwaitSearch then
         baseTargetKmh = 25.0
     elseif isRammingClose then
-        baseTargetKmh = 140.0
-    elseif absDiff <= 35.0 then
-        baseTargetKmh = 125.0
-    elseif absDiff <= 65.0 then
-        baseTargetKmh = 75.0
+        baseTargetKmh = GtasaPoliceData.clamp(math.max(195.0, targetSpeedKmh + 35.0), 195.0, 220.0)
+    elseif absDiff <= 32.0 then
+        if targetInVeh then
+            baseTargetKmh = GtasaPoliceData.clamp(math.max(175.0, targetSpeedKmh + 28.0), 175.0, 210.0)
+        else
+            baseTargetKmh = 170.0
+        end
+    elseif absDiff <= 60.0 then
+        baseTargetKmh = 110.0
     else
-        baseTargetKmh = 52.0
+        baseTargetKmh = 68.0
     end
     if useWaypoints then
         baseTargetKmh = math.min(baseTargetKmh, cornerSpeedCapKmh)
@@ -947,7 +971,7 @@ local function updateVehiclePursuit(
         or GtasaPoliceData.CONTEXT_RAY_ANGLES_LOD
 
     local rayLen = GtasaPoliceData.computeContextRayLength(speedKmh)
-    local rawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ = scanContextSteeringDangers(
+    local rawDangers, anyObstacle, frontClearDist, ox, oy, oz, fwdX, fwdY, fwdZ, upZ = scanContextSteeringDangers(
         veh, vx, vy, vz, anglesDeg, rayLen, targetSet, checkPeds
     )
     st.lastHadObstacle = anyObstacle
@@ -1000,6 +1024,9 @@ local function updateVehiclePursuit(
         steer = fsmOut.steer
         driveMode = "drive"
         targetKmh = fsmOut.targetKmh
+        if protectOnFootTarget then
+            targetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, targetKmh)
+        end
     elseif cs.allBlocked then
         steer = cs.steer
         driveMode = "brake"
@@ -1008,6 +1035,9 @@ local function updateVehiclePursuit(
         steer = cs.steer
         driveMode = "drive"
         targetKmh = cs.targetKmh
+        if isRammingClose then
+            targetKmh = math.max(cs.targetKmh, baseTargetKmh * 0.85)
+        end
     end
 
     if steer > 0 then
@@ -1037,9 +1067,53 @@ local function updateVehiclePursuit(
     elseif speedKmh < targetKmh then
         setAnalogOrBool(ped, "accelerate", 1.0)
         setAnalogOrBool(ped, "brake_reverse", 0)
+    elseif (not protectOnFootTarget)
+        and speedKmh <= (targetKmh + (GtasaPoliceData.PURSUIT_COAST_MARGIN_KMH or 8.0))
+    then
+        setAnalogOrBool(ped, "accelerate", 0)
+        setAnalogOrBool(ped, "brake_reverse", 0)
     else
         setAnalogOrBool(ped, "accelerate", 0)
-        setAnalogOrBool(ped, "brake_reverse", 0.4)
+        if speedKmh <= 2.5 then
+            setAnalogOrBool(ped, "brake_reverse", 0)
+            if type(setPedControlState) == "function" then
+                setPedControlState(ped, "handbrake", true)
+            end
+        else
+            setAnalogOrBool(ped, "brake_reverse", GtasaPoliceData.clamp((speedKmh - targetKmh) / 35.0, 0.35, 1.0))
+        end
+    end
+
+    local canBoostPath = (not useWaypoints) or (cornerSpeedCapKmh >= 180.0)
+    local onGround = (type(isVehicleOnGround) ~= "function") or (isVehicleOnGround(veh) == true)
+    if driveMode == "drive"
+        and fsmOut.mode == "drive"
+        and canBoostPath
+        and onGround
+        and type(setElementVelocity) == "function"
+    then
+        local nextVx, nextVy, boosted = GtasaPoliceData.computePursuitBoostVelocity(
+            velX,
+            velY,
+            velZ,
+            speedKmh,
+            targetKmh,
+            targetSpeedKmh,
+            distToTarget,
+            absDiff,
+            anyObstacle,
+            upZ,
+            targetInVeh,
+            isRhino,
+            protectOnFootTarget,
+            driveMode,
+            fwdX,
+            fwdY,
+            fsmOut.mode
+        )
+        if boosted then
+            setElementVelocity(veh, nextVx, nextVy, velZ)
+        end
     end
 
     if isRhino then

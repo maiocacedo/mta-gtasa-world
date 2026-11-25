@@ -129,7 +129,7 @@ M.BURST_CYCLE_MS = 1430
 M.GROUND_NORMAL_Z_THRESHOLD = 0.75
 
 -- 3D Obstacle Avoidance constants
-M.OBSTACLE_RAY_START_DIST = 3.2
+M.OBSTACLE_RAY_START_DIST = 2.1
 M.OBSTACLE_RAY_CENTER_DIST = 11.5
 M.OBSTACLE_RAY_SIDE_DIST = 9.5
 M.OBSTACLE_FEELER_DEG = 25.0
@@ -153,8 +153,8 @@ M.SERVER_TICK_MS = 500
 M.CONTEXT_RAY_ANGLES_FULL = { -78, -42, -18, 0, 18, 42, 78 }
 M.CONTEXT_RAY_ANGLES_LOD = { -42, 0, 42 }
 M.CONTEXT_RAY_MIN_LEN = 8.0
-M.CONTEXT_RAY_MAX_LEN = 24.0
-M.CONTEXT_RAY_SPEED_FACTOR = 0.16
+M.CONTEXT_RAY_MAX_LEN = 28.0
+M.CONTEXT_RAY_SPEED_FACTOR = 0.20
 M.CONTEXT_DANGER_BLEED = 0.45
 M.CONTEXT_DANGER_BLOCK_THRESHOLD = 0.75
 M.CONTEXT_FRONTAL_BLOCK_THRESHOLD = 0.85
@@ -165,28 +165,44 @@ M.CONTEXT_LOD_CLEAR_TICKS = 3
 M.PURE_PURSUIT_MIN_LD = 8.0
 M.PURE_PURSUIT_MAX_LD = 26.0
 M.PURE_PURSUIT_SPEED_FACTOR = 0.22
+M.CORNER_BRAKE_FULL_DIST = 16.0
+M.CORNER_BRAKE_START_DIST = 48.0
+M.CORNER_BRAKE_DECEL_MPS2 = 9.0
+M.CORNER_NO_CUT_TURN_DEG = 40.0
+M.CORNER_NO_CUT_RELEASE_DIST = 9.5
+M.PURSUIT_COAST_MARGIN_KMH = 8.0
+M.PURSUIT_BOOST_MIN_KMH = 35.0
+M.PURSUIT_BOOST_MIN_DIST = 18.0
+M.PURSUIT_BOOST_MAX_ANGLE_DEG = 18.0
+M.PURSUIT_BOOST_STEP_KMH = 2.2
+M.PURSUIT_BOOST_MAX_KMH = 205.0
+M.PURSUIT_BOOST_LEAD_KMH = 22.0
 
-M.UNSTUCK_PROGRESS_WINDOW_MS = 1100
+M.UNSTUCK_PROGRESS_WINDOW_MS = 750
 M.UNSTUCK_MIN_DISPLACEMENT = 1.5
 M.UNSTUCK_RECOVER_DISPLACEMENT = 2.0
-M.UNSTUCK_CONFIRM_MS = 1000
-M.UNSTUCK_REVERSE_DIST = 6.5
-M.UNSTUCK_FRONT_CLEAR_DIST = 7.5
-M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST = 2.0
-M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS = 600
+M.UNSTUCK_CONFIRM_MS = 500
+M.UNSTUCK_REVERSE_DIST = 3.6
+M.UNSTUCK_FRONT_CLEAR_DIST = 6.0
+M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST = 1.5
+M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS = 380
 M.UNSTUCK_REAR_STOP_DIST = 2.5
 M.UNSTUCK_REAR_RAY_LEN = 6.0
-M.UNSTUCK_REVERSE_TIMEOUT_MS = 3200
+M.UNSTUCK_REVERSE_TIMEOUT_MS = 1350
+M.UNSTUCK_REVERSE_STALL_MS = 700
+M.UNSTUCK_REVERSE_STALL_MIN_DIST = 0.55
+M.UNSTUCK_STUCK_MAX_SPEED_KMH = 6.0
+M.UNSTUCK_REVERSE_STALL_MAX_SPEED_KMH = 2.0
 M.UNSTUCK_PIVOT_DIST = 4.5
 M.UNSTUCK_PIVOT_ALIGN_DEG = 25.0
-M.UNSTUCK_PIVOT_TIMEOUT_MS = 1400
-M.UNSTUCK_PIVOT_KMH = 42.0
+M.UNSTUCK_PIVOT_TIMEOUT_MS = 950
+M.UNSTUCK_PIVOT_KMH = 55.0
 M.UNSTUCK_REPLAN_ATTEMPTS = 2
 M.UNSTUCK_REPLAN_WINDOW_MS = 12000
 
 M.DRIVEABLE_LOS_MAX_DZ = 4.5
 M.DRIVEABLE_LOS_MAX_DIST = 95.0
-M.DRIVEABLE_LOS_LATERAL_OFFSET = 0.95
+M.DRIVEABLE_LOS_LATERAL_OFFSET = 1.25
 M.DRIVEABLE_LOS_Z_OFFSET = 0.45
 M.DRIVEABLE_LOS_GROUND_NORMAL_Z = 0.75
 
@@ -582,26 +598,29 @@ function M.computePursuitTargetPoint(vx, vy, rz, vcx, vcy, tx, ty, rzt, vtx, vty
     local fwdCY = math.cos(radC)
     local dotFwd = (fwdCX * fwdTX) + (fwdCY * fwdTY)
 
-    if d <= 12.0 and speedTKmh >= 15.0 and dotFwd > 0.35 then
+    if d <= 14.0 and speedTKmh >= 15.0 and dotFwd > 0.30 then
         local relRight = ((xC - xT) * rightTX) + ((yC - yT) * rightTY)
         local side = (relRight >= 0) and 1.0 or -1.0
-        local pitX = xT + (fwdTX * -1.6) + (rightTX * (side * 0.65))
-        local pitY = yT + (fwdTY * -1.6) + (rightTY * (side * 0.65))
+        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 18.0), 0.05, 0.30)
+        local predX = xT + (velTX * 50.0) * dtLead
+        local predY = yT + (velTY * 50.0) * dtLead
+        local pitX = predX + (fwdTX * -0.9) + (rightTX * (side * 0.25))
+        local pitY = predY + (fwdTY * -0.9) + (rightTY * (side * 0.25))
         return pitX, pitY, "pit"
     end
 
-    if d > 16.0 and d <= 55.0 then
-        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 15.0), 0.15, 1.10)
-        local aimX = xT + (velTX * 50.0) * dtLead
-        local aimY = yT + (velTY * 50.0) * dtLead
-        return aimX, aimY, "lead"
-    end
-
-    if d <= 16.0 and speedTKmh >= 10.0 then
-        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 20.0), 0.0, 0.35)
+    if d <= 22.0 and speedTKmh >= 8.0 then
+        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 20.0), 0.05, 0.45)
         local aimX = xT + (velTX * 50.0) * dtLead
         local aimY = yT + (velTY * 50.0) * dtLead
         return aimX, aimY, "ram"
+    end
+
+    if d > 22.0 and d <= 65.0 then
+        local dtLead = M.clamp(d / math.max(speedCKmh / 3.6, 18.0), 0.15, 1.05)
+        local aimX = xT + (velTX * 50.0) * dtLead
+        local aimY = yT + (velTY * 50.0) * dtLead
+        return aimX, aimY, "lead"
     end
 
     return xT, yT, "direct"
@@ -1003,12 +1022,17 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
         end
     end
 
-    local steer = M.clamp(chosenAngleDeg / 40.0, -1.0, 1.0)
+    local steer = M.clamp(chosenAngleDeg / 28.0, -1.0, 1.0)
     if math.abs(steer) < 1e-6 then
         steer = 0.0
     end
 
-    local speedScale = M.clamp(1.0 - (0.65 * frontDanger), 0.25, 1.0)
+    local speedScale
+    if frontDanger <= 0.25 then
+        speedScale = 1.0
+    else
+        speedScale = M.clamp(1.0 - (0.60 * ((frontDanger - 0.25) / 0.75)), 0.30, 1.0)
+    end
     local targetKmh = baseKmh * speedScale
 
     return {
@@ -1030,13 +1054,13 @@ function M.computeCornerSpeedCap(turnDeg)
         deg = 0.0
     end
     if deg <= 15.0 then
-        return 140.0
+        return 185.0
     elseif deg <= 45.0 then
-        return 140.0 - (((deg - 15.0) / 30.0) * 45.0)
+        return 185.0 - (((deg - 15.0) / 30.0) * 70.0)
     elseif deg <= 90.0 then
-        return 95.0 - (((deg - 45.0) / 45.0) * 47.0)
+        return 115.0 - (((deg - 45.0) / 45.0) * 61.0)
     end
-    return M.clamp(48.0 - (((deg - 90.0) / 90.0) * 18.0), 30.0, 48.0)
+    return M.clamp(54.0 - (((deg - 90.0) / 90.0) * 20.0), 34.0, 54.0)
 end
 
 local function segmentTurnAngleDeg(ax, ay, bx, by, cx, cy)
@@ -1066,7 +1090,7 @@ function M.computePurePursuitLookahead(vehX, vehY, vehRotZ, speedKmh, waypoints,
     )
 
     if type(waypoints) ~= "table" or #waypoints == 0 then
-        return vx, vy, 1, 140.0, 0.0
+        return vx, vy, 1, 185.0, 0.0
     end
 
     local count = #waypoints
@@ -1095,6 +1119,8 @@ function M.computePurePursuitLookahead(vehX, vehY, vehRotZ, speedKmh, waypoints,
     local accum = 0.0
     local goalX, goalY = vx, vy
     local found = false
+    local noCutTurn = M.CORNER_NO_CUT_TURN_DEG or 40.0
+    local noCutRelease = M.CORNER_NO_CUT_RELEASE_DIST or 9.5
 
     for i = idx, count do
         local wp = waypoints[i]
@@ -1106,6 +1132,24 @@ function M.computePurePursuitLookahead(vehX, vehY, vehRotZ, speedKmh, waypoints,
                 goalY = prevY + ((wp.y - prevY) * t)
                 found = true
                 break
+            end
+            if i < count then
+                local wpNext = nil
+                for j = i + 1, count do
+                    local cand = waypoints[j]
+                    if type(cand) == "table" and type(cand.x) == "number" and type(cand.y) == "number" then
+                        wpNext = cand
+                        break
+                    end
+                end
+                if wpNext ~= nil then
+                    local turn = segmentTurnAngleDeg(prevX, prevY, wp.x, wp.y, wpNext.x, wpNext.y)
+                    if turn >= noCutTurn and M.dist2D(vx, vy, wp.x, wp.y) > noCutRelease then
+                        goalX, goalY = wp.x, wp.y
+                        found = true
+                        break
+                    end
+                end
             end
             accum = accum + segLen
             prevX, prevY = wp.x, wp.y
@@ -1126,9 +1170,9 @@ function M.computePurePursuitLookahead(vehX, vehY, vehRotZ, speedKmh, waypoints,
         curvature = 0.0
     end
 
-    -- Collect upcoming polyline vertices from vehicle through the next 3 waypoints (up to 2 turns)
+    -- Collect upcoming polyline vertices from vehicle through the next 5 waypoints (up to 4 turns)
     local pts = { { x = vx, y = vy } }
-    for i = idx, math.min(count, idx + 2) do
+    for i = idx, math.min(count, idx + 4) do
         local wp = waypoints[i]
         if type(wp) == "table" and type(wp.x) == "number" and type(wp.y) == "number" then
             local last = pts[#pts]
@@ -1138,20 +1182,123 @@ function M.computePurePursuitLookahead(vehX, vehY, vehRotZ, speedKmh, waypoints,
         end
     end
 
-    local maxTurnDeg = 0.0
+    local minBrakeStartDist = M.CORNER_BRAKE_START_DIST or 48.0
+    local brakeFullDist = M.CORNER_BRAKE_FULL_DIST or 16.0
+    local brakeDecel = M.CORNER_BRAKE_DECEL_MPS2 or 9.0
+    local vMps = spd / 3.6
+    local cornerSpeedCapKmh = 185.0
+    local distToTurn = 0.0
     for i = 1, #pts - 2 do
+        distToTurn = distToTurn + M.dist2D(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y)
         local turn = segmentTurnAngleDeg(
             pts[i].x, pts[i].y,
             pts[i + 1].x, pts[i + 1].y,
             pts[i + 2].x, pts[i + 2].y
         )
-        if turn > maxTurnDeg then
-            maxTurnDeg = turn
+        local rawCap = M.computeCornerSpeedCap(turn)
+        local capMps = rawCap / 3.6
+        local dynamicSpan = 0.0
+        if vMps > capMps then
+            dynamicSpan = ((vMps * vMps) - (capMps * capMps)) / (2.0 * brakeDecel)
+        end
+        local brakeStartDist = math.max(minBrakeStartDist, brakeFullDist + dynamicSpan)
+        local effCap
+        if distToTurn >= brakeStartDist then
+            effCap = 185.0
+        elseif distToTurn <= brakeFullDist then
+            effCap = rawCap
+        else
+            local blend = (distToTurn - brakeFullDist) / math.max(0.1, brakeStartDist - brakeFullDist)
+            effCap = rawCap + ((185.0 - rawCap) * blend)
+        end
+        if effCap < cornerSpeedCapKmh then
+            cornerSpeedCapKmh = effCap
         end
     end
-    local cornerSpeedCapKmh = M.computeCornerSpeedCap(maxTurnDeg)
 
     return goalX, goalY, nextIdx, cornerSpeedCapKmh, curvature
+end
+
+function M.computePursuitBoostVelocity(
+    velX,
+    velY,
+    velZ,
+    speedKmh,
+    targetKmh,
+    targetSpeedKmh,
+    distToTarget,
+    absDiff,
+    anyObstacle,
+    upZ,
+    targetInVeh,
+    isRhino,
+    protectOnFootTarget,
+    driveMode,
+    fwdX,
+    fwdY,
+    fsmMode
+)
+    local vx = tonumber(velX) or 0.0
+    local vy = tonumber(velY) or 0.0
+    local vz = tonumber(velZ) or 0.0
+    local spd = tonumber(speedKmh) or 0.0
+    local tgtKmh = tonumber(targetKmh) or 0.0
+    local dist = tonumber(distToTarget) or 0.0
+    local ang = tonumber(absDiff) or 180.0
+
+    if not (isFinite(vx) and isFinite(vy) and isFinite(vz)
+        and isFinite(spd) and isFinite(tgtKmh) and isFinite(dist) and isFinite(ang))
+    then
+        return vx, vy, false
+    end
+
+    if driveMode ~= "drive"
+        or (fsmMode ~= nil and fsmMode ~= "drive")
+        or targetInVeh ~= true
+        or isRhino == true
+        or protectOnFootTarget == true
+        or anyObstacle == true
+        or not (isFinite(upZ) and upZ >= 0.85)
+        or math.abs(vz) >= 0.08
+        or spd < (M.PURSUIT_BOOST_MIN_KMH or 35.0)
+        or dist <= (M.PURSUIT_BOOST_MIN_DIST or 18.0)
+        or ang > (M.PURSUIT_BOOST_MAX_ANGLE_DEG or 18.0)
+    then
+        return vx, vy, false
+    end
+
+    local boostCapKmh = M.clamp(
+        math.max(155.0, (tonumber(targetSpeedKmh) or 0.0) + (M.PURSUIT_BOOST_LEAD_KMH or 22.0)),
+        155.0,
+        M.PURSUIT_BOOST_MAX_KMH or 205.0
+    )
+    local effectiveCap = math.min(tgtKmh, boostCapKmh)
+    if spd >= (effectiveCap - 0.5) then
+        return vx, vy, false
+    end
+
+    local hSpd = math.sqrt((vx * vx) + (vy * vy))
+    if hSpd < 1e-4 then
+        return vx, vy, false
+    end
+
+    if fwdX ~= nil or fwdY ~= nil then
+        if not (isFinite(fwdX) and isFinite(fwdY)) then
+            return vx, vy, false
+        end
+        local fLen = math.sqrt((fwdX * fwdX) + (fwdY * fwdY))
+        if fLen < 1e-4 then
+            return vx, vy, false
+        end
+        local alignDot = ((vx * (fwdX / fLen)) + (vy * (fwdY / fLen))) / hSpd
+        if alignDot < 0.95 then
+            return vx, vy, false
+        end
+    end
+
+    local nextSpeedKmh = math.min(effectiveCap, spd + (M.PURSUIT_BOOST_STEP_KMH or 2.2))
+    local scale = nextSpeedKmh / spd
+    return vx * scale, vy * scale, true
 end
 
 local function pruneAttemptTimestamps(list, nowMs, windowMs)
@@ -1199,6 +1346,7 @@ function M.stepUnstuckFsm(fsmState, input)
     local nowMs = tonumber(inp.nowMs) or 0
     local x = tonumber(inp.x) or 0.0
     local y = tonumber(inp.y) or 0.0
+    local speedKmh = (type(inp.speedKmh) == "number" and isFinite(inp.speedKmh)) and math.abs(inp.speedKmh) or 0.0
     local wantsMove = inp.wantsMove == true
     local allFrontalBlocked = inp.allFrontalBlocked == true
     local frontClearDist = (type(inp.frontClearDist) == "number" and isFinite(inp.frontClearDist))
@@ -1315,7 +1463,7 @@ function M.stepUnstuckFsm(fsmState, input)
             st.anchorX = x
             st.anchorY = y
             st.anchorMs = nowMs
-        elseif allFrontalBlocked then
+        elseif allFrontalBlocked and speedKmh < 12.0 then
             st.state = "STUCK_CHECK"
             st.stateEnteredMs = nowMs
             st.stuckCheckX = x
@@ -1327,10 +1475,16 @@ function M.stepUnstuckFsm(fsmState, input)
                 st.anchorY = y
                 st.anchorMs = nowMs
             elseif (nowMs - st.anchorMs) >= M.UNSTUCK_PROGRESS_WINDOW_MS then
-                st.state = "STUCK_CHECK"
-                st.stateEnteredMs = nowMs
-                st.stuckCheckX = x
-                st.stuckCheckY = y
+                if speedKmh < (M.UNSTUCK_STUCK_MAX_SPEED_KMH or 6.0) then
+                    st.state = "STUCK_CHECK"
+                    st.stateEnteredMs = nowMs
+                    st.stuckCheckX = x
+                    st.stuckCheckY = y
+                else
+                    st.anchorX = x
+                    st.anchorY = y
+                    st.anchorMs = nowMs
+                end
             end
         end
         return st, {
@@ -1364,15 +1518,23 @@ function M.stepUnstuckFsm(fsmState, input)
     elseif st.state == "REVERSE_COMMIT" then
         local revDist = M.dist2D(st.reverseStartX, st.reverseStartY, x, y)
         local revElapsed = nowMs - st.stateEnteredMs
-        local minRevDist = M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST or 2.0
-        local minRevMs = M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS or 600
-        local frontClear = (st.enteredByFrontalBlock == true)
-            and (revDist >= minRevDist or revElapsed >= minRevMs)
-            and (frontClearDist ~= nil and frontClearDist >= M.UNSTUCK_FRONT_CLEAR_DIST)
+        local minRevDist = M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST or 1.5
+        local minRevMs = M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS or 380
+        local hasFrontClearance = (frontClearDist ~= nil and frontClearDist >= M.UNSTUCK_FRONT_CLEAR_DIST)
+        local frontClear
+        if st.enteredByFrontalBlock == true then
+            frontClear = hasFrontClearance and (revDist >= minRevDist or revElapsed >= minRevMs)
+        else
+            frontClear = hasFrontClearance and (revDist >= minRevDist)
+        end
         local rearBlocked = (rearClearDist ~= nil and rearClearDist < M.UNSTUCK_REAR_STOP_DIST)
+        local reverseStalled = (revElapsed >= (M.UNSTUCK_REVERSE_STALL_MS or 700))
+            and (revDist < (M.UNSTUCK_REVERSE_STALL_MIN_DIST or 0.55))
+            and (speedKmh < (M.UNSTUCK_REVERSE_STALL_MAX_SPEED_KMH or 2.0))
         if revDist >= M.UNSTUCK_REVERSE_DIST
             or frontClear
             or rearBlocked
+            or reverseStalled
             or revElapsed >= M.UNSTUCK_REVERSE_TIMEOUT_MS
         then
             return enterPivot()

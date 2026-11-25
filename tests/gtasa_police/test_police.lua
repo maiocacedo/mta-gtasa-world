@@ -721,19 +721,28 @@ describe("gtasa_police :: shared data & pure logic", function()
         end
     )
 
-    it("computes predictive pursuit lead point (16..55m) and rear-quarter PIT target (<=12m)", function()
+    it("computes predictive pursuit lead (22..65m), close RAM (<=22m), and predictive PIT (<=14m)", function()
         local Data = loadDataModule()
 
         -- Lead point at 30m: target at (100, 130) moving North (vty = 0.2 -> 36 km/h)
-        local leadX, leadY = Data.computePursuitTargetPoint(100, 100, 0, 0, 0.25, 100, 130, 0, 0, 0.2)
+        local leadX, leadY, leadMode = Data.computePursuitTargetPoint(100, 100, 0, 0, 0.25, 100, 130, 0, 0, 0.2)
+        assert_eq(leadMode, "lead")
         assert_near(leadX, 100, 1e-4)
         assert_true(leadY > 131.0, "predictive lead point must project ahead of moving target")
 
-        -- Rear-quarter PIT at <= 12m: cruiser at (101.5, 100) chasing target at (100, 108) both facing North (rz=0)
-        local pitX, pitY = Data.computePursuitTargetPoint(101.5, 100, 0, 0, 0.3, 100, 108, 0, 0, 0.25)
-        -- Cruiser is on target's right side (+X), so PIT aims at rear (-1.6Y) and right (+0.65X)
-        assert_near(pitX, 100.65, 1e-4)
-        assert_near(pitY, 106.4, 1e-4)
+        -- Close predictive RAM at 20m (<= 22m, target >= 8 km/h): projects ahead of moving target
+        local ramX, ramY, ramMode = Data.computePursuitTargetPoint(100, 100, 0, 0, 0.3, 100, 120, 270, 0.2, 0)
+        assert_eq(ramMode, "ram")
+        assert_true(ramX > 100.5, "close RAM must project ahead of laterally moving target")
+        assert_near(ramY, 120, 1e-4)
+
+        -- Rear-quarter predictive PIT at <= 14m: cruiser at (101.5, 100) chasing target at (100, 108) both facing North
+        local pitX, pitY, pitMode = Data.computePursuitTargetPoint(101.5, 100, 0, 0, 0.3, 100, 108, 0, 0, 0.25)
+        assert_eq(pitMode, "pit")
+        -- d ~ 8.14m, speedC = 54 km/h (15 m/s -> denom 18) -> dtLead 0.30s -> predY = 108 + 12.5*0.3 = 111.75
+        -- Cruiser is on target's right side (+X), so PIT aims at rear (-0.9Y) and right (+0.25X)
+        assert_near(pitX, 100.25, 1e-4)
+        assert_near(pitY, 110.85, 1e-4)
     end)
 
     it("computes scaled spread, oscillating drive-by aim point, and simultaneous shooter cap (2..6)", function()
@@ -4043,6 +4052,7 @@ describe("gtasa_police :: client Syncer controller", function()
         _G.setPedAnalogControlState = nil
         _G.setPedAimTarget = nil
         _G.isLineOfSightClear = nil
+        _G.isVehicleOnGround = nil
         _G.getElementDistanceFromCentreOfMassToBaseOfModel = nil
         _G.localPlayer = nil
     end)
@@ -4217,13 +4227,20 @@ describe("gtasa_police :: client Syncer controller", function()
                 waypoints = {},
             })
 
-            mock.advanceTime(1200) -- past 800ms first-shot delay at the 200ms Syncer cadence
+            -- Simulate moving patrol cruiser while testing 800ms drive-by burst delay (avoid 750ms stall FSM)
+            mock.advanceTime(600)
+            setElementPosition(patrolVeh, 100, 98, 13.5)
+            mock.advanceTime(600) -- past 800ms first-shot delay
             assert_true(isPedDoingGangDriveby(copDriver))
             assert_true(controls[copDriver]["vehicle_fire"] == true)
             assert_false(isPedDoingGangDriveby(copPass), "rifle-only passenger must not enter native gang drive-by")
             assert_false(controls[copPass]["vehicle_fire"] == true)
             giveWeapon(copPass, 29, 999, true) -- Compatible SMG slot 4.
-            mock.advanceTime(1000) -- Start the shot delay after the valid weapon is available.
+            setElementPosition(patrolVeh, 100, 100, 13.5)
+            mock.advanceTime(500)
+            setElementPosition(patrolVeh, 100, 98, 13.5)
+            mock.advanceTime(500) -- Start the shot delay after the valid weapon is available.
+            setElementPosition(patrolVeh, 100, 100, 13.5)
             assert_true(isPedDoingGangDriveby(copPass), "passenger should switch to its compatible SMG")
             assert_true(controls[copPass]["vehicle_fire"] == true)
 
@@ -4234,7 +4251,7 @@ describe("gtasa_police :: client Syncer controller", function()
                 if math.abs(ex - sx) > 0.5 then
                     return false
                 end
-                return true, 100, 106, 13.8, rayHitElem, 0, -1, 0
+                return true, 100, 104.8, 13.8, rayHitElem, 0, -1, 0
             end)
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             -- Target vehicle is ignored by obstacle ray -> steer stays 0 (straight ramming!)
@@ -5254,7 +5271,7 @@ describe("gtasa_police :: client Syncer controller", function()
                     return false
                 end
                 if blockFront then
-                    return true, 100, 103.8, 13.85, nil, 0, -1, 0
+                    return true, 100, 102.6, 13.85, nil, 0, -1, 0
                 end
                 return false
             end)
@@ -5287,8 +5304,8 @@ describe("gtasa_police :: client Syncer controller", function()
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             assert_eq(rearRayCount, 0, "rear ray must NOT be cast in DRIVE or STUCK_CHECK")
 
-            -- Advance through UNSTUCK_CONFIRM_MS (1000ms) -> enters REVERSE_COMMIT!
-            mock.advanceTime(1080)
+            -- Advance through UNSTUCK_CONFIRM_MS (500ms) -> enters REVERSE_COMMIT!
+            mock.advanceTime(600)
             assert_near(analogControls[cop]["brake_reverse"] or 0, 1.0, 1e-4, "FSM must enter REVERSE_COMMIT")
             assert_near(analogControls[cop]["accelerate"] or 0, 0, 1e-4)
 
@@ -5406,8 +5423,9 @@ describe("gtasa_police :: client Syncer controller", function()
 
             -- 4) Distant (>100m from localPlayer) with clear road -> 3-ray LOD!
             obstaclePresent = false
-            setElementPosition(localPlayer, 100, 230, 13.5) -- 130m away (> 100m)
-            setElementPosition(cruiser, 100, 100, 13.5)
+            setElementPosition(localPlayer, 100, 230, 13.5) -- 128m away (> 100m)
+            setElementPosition(cruiser, 100, 102, 13.5) -- moving forward (>=1.5m) so Unstuck FSM stays in DRIVE
+            setElementPosition(cop, 100, 102, 13.5)
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- clears lastHadObstacle
             tickRayCount = 0
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
@@ -6567,6 +6585,427 @@ describe("gtasa_police :: client Syncer controller", function()
             mock.advanceTime(720)
             local _, _, vzCustomBase = getElementPosition(cruiser)
             assert_near(vzCustomBase, 11.55, 1e-4)
+
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[P4] aims predictive RAM/PIT <=28m, boosts straight chase, coasts +8 km/h, "
+        .. "brakes on-foot, and blocks sharp corner string-pull",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalP4", "SERP4CL", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+                return true
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+                return true
+            end
+            _G.isLineOfSightClear = function() return true end
+            mock.setProcessLineOfSightHandler(function() return false end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) Predictive RAM at <= 28m (must NOT bypass computePursuitTargetPoint!):
+            -- Target car 20m North moving East (0.25 -> 45 km/h). RAM aims ahead (+X), so cruiser steers RIGHT!
+            local suspect = mock.createPlayer("P4Suspect", "SERP4S", { pos = { 100, 120, 13.5 } })
+            local suspectCar = createVehicle(411, 100, 120, 13.5, 0, 0, 270)
+            setElementVelocity(suspectCar, 0.25, 0, 0) -- 45 km/h East
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            setElementVelocity(cruiser, 0, 0.35, 0) -- 63 km/h North
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop]["vehicle_right"] or 0) > 0.15,
+                "at <=28m against moving vehicle, updateVehiclePursuit must use predictive RAM lead and steer right"
+            )
+            assert_near(analogControls[cop]["accelerate"] or 0, 1.0, 1e-4)
+
+            -- 2) Pursuit boost velocity on clean straight pursuit (>18m, >=35 km/h, absDiff<=18, upright, no obstacle)
+            setElementPosition(suspectCar, 100, 145, 13.5)
+            setElementPosition(suspect, 100, 145, 13.5)
+            setElementRotation(suspectCar, 0, 0, 0)
+            setElementVelocity(suspectCar, 0, 0.90, 0) -- 162 km/h North
+            setElementPosition(cruiser, 100, 100, 13.5)
+            setElementPosition(cop, 100, 100, 13.5)
+            setElementRotation(cruiser, 0, 0, 0)
+            setElementVelocity(cruiser, 0, 80.0 / 180.0, 0) -- 80 km/h North
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, boostedVy = getElementVelocity(cruiser)
+            assert_true(
+                (boostedVy * 180.0) > 81.5,
+                "straight unobstructed cruiser chasing fast car must receive pursuit boost velocity"
+            )
+
+            -- 3) Coast within +8 km/h of target speed instead of slamming brakes:
+            -- Using LKP cruiseAwaitSearch (targetKmh = 25.0) at 30 km/h (+5 km/h <= +8 km/h margin) -> COAST!
+            local cruiserCoast = createVehicle(596, 200, 200, 13.5, 0, 0, 0)
+            setElementVelocity(cruiserCoast, 0, 30.0 / 180.0, 0) -- 30 km/h (> 25, <= 25 + 8)
+            local copCoast = createPed(280, 200, 200, 13.5)
+            warpPedIntoVehicle(copCoast, cruiserCoast, 0)
+            syncerMap[cruiser] = false
+            syncerMap[cruiserCoast] = true
+            _G.isLineOfSightClear = function() return false end
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copCoast,
+                vehicle = cruiserCoast,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                lkpX = 200,
+                lkpY = 195, -- 5m away (< 12m -> cruiseAwaitSearch, baseTargetKmh = 25)
+                lkpZ = 13.5,
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[copCoast]["accelerate"] or 0,
+                0,
+                1e-4,
+                "within +8 km/h coast band must release throttle"
+            )
+            assert_near(
+                analogControls[copCoast]["brake_reverse"] or 0,
+                0,
+                1e-4,
+                "within +8 km/h coast band must NOT slam brakes"
+            )
+
+            -- Genuine overspeed (45 km/h > 25 + 8 = 33 km/h) -> applies proportional brake_reverse in [0.35, 1.0]
+            setElementVelocity(cruiserCoast, 0, 45.0 / 180.0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[copCoast]["accelerate"] or 0, 0, 1e-4)
+            assert_true(
+                (analogControls[copCoast]["brake_reverse"] or 0) >= 0.35,
+                "overspeed > +8 km/h above targetKmh must apply proportional braking"
+            )
+
+            -- 4) On-foot safety preserved: even +2 km/h over on-foot approach targetKmh STILL brakes (NO coast!)
+            local footSuspect = mock.createPlayer("P4FootSuspect", "SERP4FS", { pos = { 300, 325, 13.5 } })
+            local cruiserFoot = createVehicle(596, 300, 300, 13.5, 0, 0, 0)
+            -- At 25m on-foot target, approach speed is ~60.77 km/h; drive at 63 km/h (+2.2 km/h < +8 km/h)
+            setElementVelocity(cruiserFoot, 0, 63.0 / 180.0, 0)
+            local copFoot = createPed(280, 300, 300, 13.5)
+            warpPedIntoVehicle(copFoot, cruiserFoot, 0)
+            syncerMap[cruiserCoast] = false
+            syncerMap[cruiserFoot] = true
+            _G.isLineOfSightClear = function() return true end
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copFoot,
+                vehicle = cruiserFoot,
+                target = footSuspect,
+                targets = { footSuspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[copFoot]["accelerate"] or 0, 0, 1e-4)
+            assert_true(
+                (analogControls[copFoot]["brake_reverse"] or 0) >= 0.35,
+                "protectOnFootTarget must ALWAYS brake instead of coasting when above approach speed"
+            )
+
+            -- 5) Sharp corner string-pull guard: clear rays still refuse to skip 90-deg corner > 10m away
+            local cruiserCorner = createVehicle(596, 400, 400, 13.5, 0, 0, 0)
+            setElementVelocity(cruiserCorner, 0, 40.0 / 180.0, 0)
+            local copCorner = createPed(280, 400, 400, 13.5)
+            warpPedIntoVehicle(copCorner, cruiserCorner, 0)
+            syncerMap[cruiserFoot] = false
+            syncerMap[cruiserCorner] = true
+            _G.isLineOfSightClear = function() return false end
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copCorner,
+                vehicle = cruiserCorner,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                lkpX = 440,
+                lkpY = 418,
+                lkpZ = 13.5,
+                waypoints = {
+                    { id = 1, x = 400, y = 418, z = 13.5 }, -- 18m ahead (> 10m)
+                    { id = 2, x = 440, y = 418, z = 13.5 }, -- 90 deg East turn
+                },
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[copCorner]["vehicle_right"] or 0,
+                0,
+                1e-4,
+                "clear rays must STILL NOT string-pull or cut a 90-deg corner >10m ahead"
+            )
+            assert_near(analogControls[copCorner]["vehicle_left"] or 0, 0, 1e-4)
+
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[P4-Fix B1/B2] skips boost on corners, airborne, sideways/reverse, PIVOT_EXIT, and caps on-foot pivot speed",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+            local onGroundFlag = true
+
+            _G.localPlayer = mock.createPlayer("LocalP4Fix", "SERP4FIX", { pos = { 100, 100, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.isVehicleOnGround = function() return onGroundFlag end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+                return true
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+                return true
+            end
+            _G.isLineOfSightClear = function() return true end
+            mock.setProcessLineOfSightHandler(function() return false end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) B1: Waypoint path approaching a 90-deg corner (cornerSpeedCapKmh < 180) MUST NOT boost!
+            -- Place suspect far away in INTERCEPTOR mode (>= 35m) so useWaypoints = true even with clear LOS.
+            local suspect = mock.createPlayer("P4FixSuspect", "SERP4FS1", { pos = { 100, 180, 13.5 } })
+            local suspectCar = createVehicle(411, 100, 180, 13.5, 0, 0, 0)
+            setElementVelocity(suspectCar, 0, 0.90, 0) -- 162 km/h
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local cruiser = createVehicle(596, 100, 100, 13.5, 0, 0, 0) -- Facing North
+            setElementVelocity(cruiser, 0, 80.0 / 180.0, 0) -- 80 km/h North (below corner cap ~119.5 at 32m)
+            local cop = createPed(280, 100, 100, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                role = "INTERCEPTOR",
+                waypoints = {
+                    { id = 1, x = 100, y = 132, z = 13.5 }, -- 32m ahead -> 90-deg turn, cap ~ 119.5 (< 180)
+                    { id = 2, x = 160, y = 132, z = 13.5 },
+                },
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, cornerVy = getElementVelocity(cruiser)
+            assert_near(
+                cornerVy * 180.0,
+                80.0,
+                1e-3,
+                "B1: Syncer must NOT apply pursuit boost when approaching a corner (cornerSpeedCapKmh < 180)"
+            )
+
+            -- Straight waypoint path (cornerSpeedCapKmh == 185 >= 180) DOES allow boost!
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                role = "INTERCEPTOR",
+                waypoints = {
+                    { id = 1, x = 100, y = 140, z = 13.5 },
+                    { id = 2, x = 100, y = 200, z = 13.5 },
+                },
+            })
+            setElementVelocity(cruiser, 0, 80.0 / 180.0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, straightWpVy = getElementVelocity(cruiser)
+            assert_true(
+                (straightWpVy * 180.0) > 81.5,
+                "B1: straight waypoint highway catch-up (cornerSpeedCapKmh >= 180) must still allow boost"
+            )
+
+            -- 2) B2: Airborne check (isVehicleOnGround == false) MUST skip boost!
+            onGroundFlag = false
+            setElementPosition(suspectCar, 100, 145, 13.5)
+            setElementPosition(suspect, 100, 145, 13.5)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                role = "PURSUER",
+                waypoints = {},
+            })
+            setElementVelocity(cruiser, 0, 80.0 / 180.0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, airVy = getElementVelocity(cruiser)
+            assert_near(
+                airVy * 180.0,
+                80.0,
+                1e-3,
+                "B2: Syncer must skip boost when isVehicleOnGround returns false"
+            )
+
+            -- 3) B2: Grounded cruiser sliding sideways or moving in reverse MUST NOT boost!
+            onGroundFlag = true
+            setElementVelocity(cruiser, 80.0 / 180.0, 0, 0) -- sideways East while nose faces North
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local sideVx, sideVy = getElementVelocity(cruiser)
+            assert_near(sideVx * 180.0, 80.0, 1e-3, "B2: sideways velocity must NOT be boosted")
+            assert_near(sideVy * 180.0, 0.0, 1e-3)
+
+            setElementVelocity(cruiser, 0, -80.0 / 180.0, 0) -- reverse South while nose faces North
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, revVy = getElementVelocity(cruiser)
+            assert_near(revVy * 180.0, -80.0, 1e-3, "B2: reverse velocity must NOT be boosted")
+
+            -- 3b) B2: PIVOT_EXIT chasing a vehicle at 40 km/h (< 55 km/h pivot target) MUST NOT boost!
+            local cruiserPivotVeh = createVehicle(596, 500, 500, 13.5, 0, 0, 0)
+            local copPivotVeh = createPed(280, 500, 500, 13.5)
+            warpPedIntoVehicle(copPivotVeh, cruiserPivotVeh, 0)
+            setElementPosition(suspectCar, 500, 560, 13.5)
+            setElementPosition(suspect, 500, 560, 13.5)
+            syncerMap[cruiser] = false
+            syncerMap[cruiserPivotVeh] = true
+            local blockPivotVeh = true
+            mock.setProcessLineOfSightHandler(function(_sx, _sy, _sz, _ex, ey)
+                if blockPivotVeh and ey > 500 then
+                    return true, 500, 502.5, 13.85, nil, 0, -1, 0
+                end
+                return false
+            end)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copPivotVeh,
+                vehicle = cruiserPivotVeh,
+                target = suspect,
+                targets = { suspect },
+                stars = 3,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+            setElementVelocity(cruiserPivotVeh, 0, 0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- STUCK_CHECK
+            mock.advanceTime(600) -- REVERSE_COMMIT
+            blockPivotVeh = false
+            setElementPosition(cruiserPivotVeh, 500, 496.0, 13.5) -- backed up 4m -> transitions to PIVOT_EXIT
+            setElementPosition(copPivotVeh, 500, 496.0, 13.5)
+            setElementVelocity(cruiserPivotVeh, 0, 40.0 / 180.0, 0) -- 40 km/h (< 55 pivot speed, > 35 boost min)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            local _, pivotVehVy = getElementVelocity(cruiserPivotVeh)
+            assert_near(
+                pivotVehVy * 180.0,
+                40.0,
+                1e-3,
+                "B2: Syncer must NOT boost during PIVOT_EXIT even when chasing a vehicle"
+            )
+            syncerMap[cruiserPivotVeh] = false
+
+            -- 4) B2 polish: On-foot suspect near a cruiser in PIVOT_EXIT must cap pivot speed (no 55 km/h ram!)
+            local footSuspect = mock.createPlayer("P4FixFoot", "SERP4FF", { pos = { 300, 310, 13.5 } })
+            local cruiserPivot = createVehicle(596, 300, 300, 13.5, 0, 0, 0)
+            local copPivot = createPed(280, 300, 300, 13.5)
+            warpPedIntoVehicle(copPivot, cruiserPivot, 0)
+            syncerMap[cruiser] = false
+            syncerMap[cruiserPivot] = true
+
+            -- Place suspect 30m away initially so cruiser isn't in immediate dismount stop; trigger frontal block
+            -- to enter REVERSE_COMMIT, then move suspect to 24m (outside 22m dismount, inside 35m approach curve)
+            -- or verify PIVOT_EXIT respects computeOnFootApproachSpeed!
+            setElementPosition(footSuspect, 300, 326, 13.5) -- 26m (> 22m dismount, < 35m brake curve -> ~53 km/h?)
+            -- Even clearer: move suspect to 23m -> computeOnFootApproachSpeed(23, 55) ~ 30 km/h (< 55 km/h)
+            setElementPosition(footSuspect, 300, 323, 13.5)
+            local blockFront = true
+            mock.setProcessLineOfSightHandler(function(_sx, _sy, _sz, _ex, ey)
+                if blockFront and ey > 300 then
+                    return true, 300, 302.5, 13.85, nil, 0, -1, 0
+                end
+                return false
+            end)
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = copPivot,
+                vehicle = cruiserPivot,
+                target = footSuspect,
+                targets = { footSuspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+            setElementVelocity(cruiserPivot, 0, 0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- STUCK_CHECK
+            mock.advanceTime(600) -- past 500ms confirm -> REVERSE_COMMIT
+
+            -- Back up 3.8m so FSM transitions to PIVOT_EXIT, clear frontal obstacle, set speed = 42 km/h
+            -- (below UNSTUCK_PIVOT_KMH=55, but ABOVE computeOnFootApproachSpeed(23, 55) ~ 30.1 km/h!)
+            blockFront = false
+            setElementPosition(cruiserPivot, 300, 296.0, 13.5) -- 27m from suspect (y=323); move suspect to y=319 (23m)
+            setElementPosition(copPivot, 300, 296.0, 13.5)
+            setElementPosition(footSuspect, 300, 319.0, 13.5) -- 23m away (> 22m dismount!)
+            setElementVelocity(cruiserPivot, 0, 42.0 / 180.0, 0) -- 42 km/h: < 55 pivot speed, > 30.1 on-foot cap!
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[copPivot]["accelerate"] or 0,
+                0,
+                1e-4,
+                "B2 polish: PIVOT_EXIT with protectOnFootTarget must cap speed via computeOnFootApproachSpeed"
+            )
+            assert_true(
+                (analogControls[copPivot]["brake_reverse"] or 0) >= 0.35,
+                "B2 polish: PIVOT_EXIT exceeding on-foot approach cap must brake instead of accelerating to 55 km/h"
+            )
 
             mock.setProcessLineOfSightHandler(nil)
         end
