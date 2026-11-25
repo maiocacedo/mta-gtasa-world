@@ -41,7 +41,7 @@ local CORPSE_CLEANUP_MS = 10000
 local EXPLOSION_ALERT_RADIUS = 120
 local PLAYER_DAMAGE_THROTTLE_MS = 120
 local PAIR_DAMAGE_THROTTLE_MS = 300
-local CAMERA_YAW_THROTTLE_MS = 350
+local CAMERA_YAW_THROTTLE_MS = 200
 local CAMERA_YAW_STALE_MS = 5000
 
 local VALID_DAMAGE_KINDS = {
@@ -568,15 +568,26 @@ local function spawnMissingPeds(players, playersPosList)
         local existingCount = countPedsInCluster(cluster)
         local needed = targetPerCluster - existingCount
         if needed > 0 then
-            local nodes = exports.gtasa_nav:getNodesInRing(
+            local ringLimit = math.max(GtasaPedsData.MAX_PEDS_PER_CLUSTER * 2, 64)
+            local nearNodes = exports.gtasa_nav:getNodesInRing(
                 "ped",
                 cluster.cx,
                 cluster.cy,
                 cluster.cz or 0,
                 GtasaPedsData.SPAWN_MIN_RADIUS,
-                GtasaPedsData.SPAWN_MAX_RADIUS,
-                math.max(GtasaPedsData.MAX_PEDS_PER_CLUSTER * 2, existingCount + needed)
+                GtasaPedsData.SPAWN_FOV_MIN_RADIUS,
+                ringLimit
             )
+            local farNodes = exports.gtasa_nav:getNodesInRing(
+                "ped",
+                cluster.cx,
+                cluster.cy,
+                cluster.cz or 0,
+                GtasaPedsData.SPAWN_FOV_MIN_RADIUS,
+                GtasaPedsData.SPAWN_MAX_RADIUS,
+                ringLimit
+            )
+            local nodes = GtasaPedsLogic.mergeSpawnRings(nearNodes, farNodes, playersPosList)
             if type(nodes) == "table" and #nodes > 0 then
                 local validNodes = GtasaPedsLogic.filterSpawnCandidates(
                     nodes,

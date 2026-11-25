@@ -3,7 +3,7 @@ GtasaPedsLogic = GtasaPedsLogic or {}
 local M = GtasaPedsLogic
 
 local MAX_PEDS = (GtasaPedsData and GtasaPedsData.MAX_PEDS_PER_CLUSTER) or 35
-local DEFAULT_DESPAWN_RADIUS = (GtasaPedsData and GtasaPedsData.DESPAWN_RADIUS) or 220
+local DEFAULT_DESPAWN_RADIUS = (GtasaPedsData and GtasaPedsData.DESPAWN_RADIUS) or 155
 local MELEE_MAX_DIST = (GtasaPedsData and GtasaPedsData.MELEE_MAX_DIST) or 45
 local GUN_MAX_DIST = (GtasaPedsData and GtasaPedsData.GUN_MAX_DIST) or 65
 local MELEE_CLOSE_GUARD_DIST = (GtasaPedsData and GtasaPedsData.MELEE_CLOSE_GUARD_DIST) or 6
@@ -154,32 +154,12 @@ function M.shouldDespawn(pedX, pedY, playersPosList, despawnRadius)
     return true or not anyValidPlayer
 end
 
-function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius, fovMinRadius, fovCos)
-    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
-        return {}
-    end
-    if type(playersPosList) ~= "table" or #playersPosList == 0 then
-        return {}
-    end
-
-    local minR = tonumber(minRadius)
-    if not isFinite(minR) then
-        minR = (GtasaPedsData and GtasaPedsData.SPAWN_MIN_RADIUS) or 95
-    end
-    local maxR = tonumber(maxRadius)
-    if not isFinite(maxR) then
-        maxR = (GtasaPedsData and GtasaPedsData.SPAWN_MAX_RADIUS) or 185
-    end
-    local fovMinR = tonumber(fovMinRadius)
-    if not isFinite(fovMinR) then
-        fovMinR = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_MIN_RADIUS) or 145
-    end
-    local fovC = tonumber(fovCos)
-    if not isFinite(fovC) then
-        fovC = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_COS) or 0.34
-    end
-
+local function extractValidPlayers(playersPosList)
     local validPlayers = {}
+    local anyHasFwd = false
+    if type(playersPosList) ~= "table" then
+        return validPlayers, anyHasFwd
+    end
     for i = 1, #playersPosList do
         local p = playersPosList[i]
         if type(p) == "table" then
@@ -196,6 +176,7 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
                         nfx = fx / flen
                         nfy = fy / flen
                         hasFwd = true
+                        anyHasFwd = true
                     end
                 end
                 table.insert(validPlayers, {
@@ -208,6 +189,113 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
             end
         end
     end
+    return validPlayers, anyHasFwd
+end
+
+local function isValidNavNode(node)
+    if type(node) ~= "table" then
+        return false
+    end
+    return isFinite(tonumber(node.x)) and isFinite(tonumber(node.y))
+end
+
+local function isNodeAheadOfAnyPlayer(nx, ny, validPlayers)
+    for i = 1, #validPlayers do
+        local pl = validPlayers[i]
+        if pl.hasFwd then
+            local dx = nx - pl.x
+            local dy = ny - pl.y
+            local dot = (dx * pl.fwdX) + (dy * pl.fwdY)
+            if dot >= 0 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--- Merge near (35..85m) and far (85..125m) nav rings without starving either zone.
+--- Deduplicates nodes, prioritizes far nodes ahead of any player interleaved
+--- 1-by-1 with near off-frustum nodes, and places far rear nodes last.
+function M.mergeSpawnRings(nearNodes, farNodes, playersPosList)
+    local validPlayers, anyHasFwd = extractValidPlayers(playersPosList)
+    local seen = {}
+    local farAhead = {}
+    local farRear = {}
+    local nearList = {}
+
+    if type(farNodes) == "table" then
+        for i = 1, #farNodes do
+            local node = farNodes[i]
+            if isValidNavNode(node) then
+                local key = (node.id ~= nil) and node.id or node
+                if not seen[key] then
+                    seen[key] = true
+                    if not anyHasFwd or isNodeAheadOfAnyPlayer(tonumber(node.x), tonumber(node.y), validPlayers) then
+                        table.insert(farAhead, node)
+                    else
+                        table.insert(farRear, node)
+                    end
+                end
+            end
+        end
+    end
+
+    if type(nearNodes) == "table" then
+        for i = 1, #nearNodes do
+            local node = nearNodes[i]
+            if isValidNavNode(node) then
+                local key = (node.id ~= nil) and node.id or node
+                if not seen[key] then
+                    seen[key] = true
+                    table.insert(nearList, node)
+                end
+            end
+        end
+    end
+
+    local merged = {}
+    local maxLen = math.max(#farAhead, #nearList)
+    for i = 1, maxLen do
+        if i <= #farAhead then
+            table.insert(merged, farAhead[i])
+        end
+        if i <= #nearList then
+            table.insert(merged, nearList[i])
+        end
+    end
+    for i = 1, #farRear do
+        table.insert(merged, farRear[i])
+    end
+    return merged
+end
+
+function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius, fovMinRadius, fovCos)
+    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
+        return {}
+    end
+    if type(playersPosList) ~= "table" or #playersPosList == 0 then
+        return {}
+    end
+
+    local minR = tonumber(minRadius)
+    if not isFinite(minR) then
+        minR = (GtasaPedsData and GtasaPedsData.SPAWN_MIN_RADIUS) or 35
+    end
+    local maxR = tonumber(maxRadius)
+    if not isFinite(maxR) then
+        maxR = (GtasaPedsData and GtasaPedsData.SPAWN_MAX_RADIUS) or 125
+    end
+    local fovMinR = tonumber(fovMinRadius)
+    if not isFinite(fovMinR) then
+        fovMinR = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_MIN_RADIUS) or 85
+    end
+    local fovC = tonumber(fovCos)
+    if not isFinite(fovC) then
+        fovC = (GtasaPedsData and GtasaPedsData.SPAWN_FOV_COS) or 0.57
+    end
+
+    local validPlayers = extractValidPlayers(playersPosList)
 
     if #validPlayers == 0 then
         return {}
@@ -217,37 +305,35 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
     local allInRing = {}
     for i = 1, #candidateNodes do
         local node = candidateNodes[i]
-        if type(node) == "table" then
+        if isValidNavNode(node) then
             local nx = tonumber(node.x)
             local ny = tonumber(node.y)
-            if isFinite(nx) and isFinite(ny) then
-                local tooClose = false
-                local withinMax = false
-                local inCloseFov = false
-                for j = 1, #validPlayers do
-                    local pl = validPlayers[j]
-                    local dx = nx - pl.x
-                    local dy = ny - pl.y
-                    local d = math.sqrt((dx * dx) + (dy * dy))
-                    if d < minR then
-                        tooClose = true
-                        break
-                    end
-                    if d <= maxR then
-                        withinMax = true
-                    end
-                    if pl.hasFwd and d < fovMinR and d > 1e-4 then
-                        local dot = ((dx * pl.fwdX) + (dy * pl.fwdY)) / d
-                        if dot > fovC then
-                            inCloseFov = true
-                        end
+            local tooClose = false
+            local withinMax = false
+            local inCloseFov = false
+            for j = 1, #validPlayers do
+                local pl = validPlayers[j]
+                local dx = nx - pl.x
+                local dy = ny - pl.y
+                local d = math.sqrt((dx * dx) + (dy * dy))
+                if d < minR then
+                    tooClose = true
+                    break
+                end
+                if d <= maxR then
+                    withinMax = true
+                end
+                if pl.hasFwd and d < fovMinR and d > 1e-4 then
+                    local dot = ((dx * pl.fwdX) + (dy * pl.fwdY)) / d
+                    if dot > fovC then
+                        inCloseFov = true
                     end
                 end
-                if not tooClose and withinMax then
-                    table.insert(allInRing, node)
-                    if not inCloseFov then
-                        table.insert(offFov, node)
-                    end
+            end
+            if not tooClose and withinMax then
+                table.insert(allInRing, node)
+                if not inCloseFov then
+                    table.insert(offFov, node)
                 end
             end
         end

@@ -25,7 +25,7 @@ local TICK_INTERVAL_MS = 1000
 local WP_REQUEST_COOLDOWN_MS = 400
 local STUCK_REPORT_COOLDOWN_MS = 2000
 local STUCK_REPORT_MAX_DIST = 120.0
-local CAMERA_YAW_COOLDOWN_MS = 350
+local CAMERA_YAW_THROTTLE_MS = 200
 local CAMERA_YAW_TTL_MS = 5000
 local SPAWN_Z_OFFSET = GtasaTrafficData.SPAWN_Z_OFFSET or 1.25
 
@@ -858,23 +858,33 @@ local function trafficTick()
         local needed = targetPerCluster - activeInCluster
 
         if needed > 0 and hasTrafficPoolCapacity(cluster.id) then
-            local ringLimit = math.max(needed * 4, 48)
-            local candidates = exports.gtasa_nav:getNodesInRing(
+            local ringLimit = math.max(needed * 3, 64)
+            local nearCandidates = exports.gtasa_nav:getNodesInRing(
                 "vehicle",
                 cluster.cx,
                 cluster.cy,
                 cluster.cz or 0,
                 GtasaTrafficData.SPAWN_MIN_RADIUS,
+                GtasaTrafficData.SPAWN_FOV_MIN_RADIUS,
+                ringLimit
+            )
+            local farCandidates = exports.gtasa_nav:getNodesInRing(
+                "vehicle",
+                cluster.cx,
+                cluster.cy,
+                cluster.cz or 0,
+                GtasaTrafficData.SPAWN_FOV_MIN_RADIUS,
                 GtasaTrafficData.SPAWN_MAX_RADIUS,
                 ringLimit
             )
+            local candidates = GtasaTrafficLogic.mergeSpawnRings(nearCandidates, farCandidates, playerPosList)
 
             if type(candidates) == "table" and #candidates > 0 then
                 local validCandidates = GtasaTrafficLogic.filterSpawnCandidates(
                     candidates,
                     playerPosList,
                     GtasaTrafficData.SPAWN_MIN_RADIUS,
-                    GtasaTrafficData.DESPAWN_RADIUS,
+                    GtasaTrafficData.SPAWN_MAX_RADIUS,
                     GtasaTrafficData.SPAWN_FOV_MIN_RADIUS,
                     GtasaTrafficData.SPAWN_FOV_COS
                 )
@@ -1136,7 +1146,7 @@ local function handleUpdateCameraYaw(fwdX, fwdY)
     end
     local nowMs = getTickCount()
     local prev = playerCameraForward[client]
-    if type(prev) == "table" and type(prev.atMs) == "number" and (nowMs - prev.atMs) < CAMERA_YAW_COOLDOWN_MS then
+    if type(prev) == "table" and type(prev.atMs) == "number" and (nowMs - prev.atMs) < CAMERA_YAW_THROTTLE_MS then
         return
     end
     playerCameraForward[client] = {

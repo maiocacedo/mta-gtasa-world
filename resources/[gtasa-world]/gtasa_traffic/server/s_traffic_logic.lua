@@ -52,6 +52,33 @@ local function extractXY(entry)
     return nil, nil
 end
 
+local function extractValidPlayers(playersPosList)
+    local validPlayers = {}
+    if type(playersPosList) ~= "table" then
+        return validPlayers
+    end
+    for i = 1, #playersPosList do
+        local entry = playersPosList[i]
+        local px, py = extractXY(entry)
+        if px ~= nil and py ~= nil then
+            local fx, fy = nil, nil
+            if type(entry) == "table" then
+                local rawFx = tonumber(entry.fwdX)
+                local rawFy = tonumber(entry.fwdY)
+                if isFinite(rawFx) and isFinite(rawFy) then
+                    local fLen = math.sqrt((rawFx * rawFx) + (rawFy * rawFy))
+                    if isFinite(fLen) and fLen > 1e-4 then
+                        fx = rawFx / fLen
+                        fy = rawFy / fLen
+                    end
+                end
+            end
+            validPlayers[#validPlayers + 1] = { x = px, y = py, fwdX = fx, fwdY = fy }
+        end
+    end
+    return validPlayers
+end
+
 function M.computeTargetCount(density, maxPerCluster)
     local cap = tonumber(maxPerCluster)
     if not isFinite(cap) then
@@ -80,7 +107,7 @@ function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
 
     local radius = tonumber(despawnRadius)
     if not isFinite(radius) or radius < 0 then
-        radius = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 255
+        radius = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 195
     end
 
     local validPlayers = 0
@@ -100,6 +127,91 @@ function M.shouldDespawn(entityX, entityY, playersPosList, despawnRadius)
     return true
 end
 
+function M.mergeSpawnRings(nearNodes, farNodes, playersPosList)
+    local validPlayers = extractValidPlayers(playersPosList)
+    local playersWithFwd = {}
+    for i = 1, #validPlayers do
+        local p = validPlayers[i]
+        if p.fwdX ~= nil and p.fwdY ~= nil then
+            playersWithFwd[#playersWithFwd + 1] = p
+        end
+    end
+    local hasFwd = (#playersWithFwd > 0)
+
+    local seen = {}
+    local farAhead = {}
+    local rawFarRear = {}
+
+    if type(farNodes) == "table" then
+        for i = 1, #farNodes do
+            local node = farNodes[i]
+            local nx, ny = extractXY(node)
+            if nx ~= nil and ny ~= nil then
+                local isAhead = not hasFwd
+                if hasFwd then
+                    for j = 1, #playersWithFwd do
+                        local p = playersWithFwd[j]
+                        local dot = ((nx - p.x) * p.fwdX) + ((ny - p.y) * p.fwdY)
+                        if dot >= 0 then
+                            isAhead = true
+                            break
+                        end
+                    end
+                end
+                if isAhead then
+                    local key = (node.id ~= nil) and node.id or node
+                    if not seen[key] then
+                        seen[key] = true
+                        farAhead[#farAhead + 1] = node
+                    end
+                else
+                    rawFarRear[#rawFarRear + 1] = node
+                end
+            end
+        end
+    end
+
+    local nearUnique = {}
+    if type(nearNodes) == "table" then
+        for i = 1, #nearNodes do
+            local node = nearNodes[i]
+            local nx, ny = extractXY(node)
+            if nx ~= nil and ny ~= nil then
+                local key = (node.id ~= nil) and node.id or node
+                if not seen[key] then
+                    seen[key] = true
+                    nearUnique[#nearUnique + 1] = node
+                end
+            end
+        end
+    end
+
+    local farRear = {}
+    for i = 1, #rawFarRear do
+        local node = rawFarRear[i]
+        local key = (node.id ~= nil) and node.id or node
+        if not seen[key] then
+            seen[key] = true
+            farRear[#farRear + 1] = node
+        end
+    end
+
+    local merged = {}
+    local maxInterleave = math.max(#farAhead, #nearUnique)
+    for i = 1, maxInterleave do
+        if farAhead[i] ~= nil then
+            merged[#merged + 1] = farAhead[i]
+        end
+        if nearUnique[i] ~= nil then
+            merged[#merged + 1] = nearUnique[i]
+        end
+    end
+    for i = 1, #farRear do
+        merged[#merged + 1] = farRear[i]
+    end
+    return merged
+end
+
 function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxRadius, fovMinRadius, fovCos)
     local normalOffFov = {}
     local allOffFov = {}
@@ -114,41 +226,22 @@ function M.filterSpawnCandidates(candidateNodes, playersPosList, minRadius, maxR
 
     local minR = tonumber(minRadius)
     if not isFinite(minR) or minR < 0 then
-        minR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MIN_RADIUS) or 125
+        minR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MIN_RADIUS) or 55
     end
     local maxR = tonumber(maxRadius)
     if not isFinite(maxR) or maxR < minR then
-        maxR = (GtasaTrafficData and GtasaTrafficData.DESPAWN_RADIUS) or 255
+        maxR = (GtasaTrafficData and GtasaTrafficData.SPAWN_MAX_RADIUS) or 165
     end
     local fovMinR = tonumber(fovMinRadius)
     if not isFinite(fovMinR) or fovMinR < 0 then
-        fovMinR = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_MIN_RADIUS) or 185
+        fovMinR = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_MIN_RADIUS) or 115
     end
     local fovC = tonumber(fovCos)
     if not isFinite(fovC) then
-        fovC = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_COS) or 0.34
+        fovC = (GtasaTrafficData and GtasaTrafficData.SPAWN_FOV_COS) or 0.57
     end
 
-    local validPlayers = {}
-    for i = 1, #playersPosList do
-        local entry = playersPosList[i]
-        local px, py = extractXY(entry)
-        if px ~= nil and py ~= nil then
-            local fx, fy = nil, nil
-            if type(entry) == "table" then
-                local rawFx = tonumber(entry.fwdX)
-                local rawFy = tonumber(entry.fwdY)
-                if isFinite(rawFx) and isFinite(rawFy) then
-                    local fLen = math.sqrt((rawFx * rawFx) + (rawFy * rawFy))
-                    if isFinite(fLen) and fLen > 1e-4 then
-                        fx = rawFx / fLen
-                        fy = rawFy / fLen
-                    end
-                end
-            end
-            validPlayers[#validPlayers + 1] = { x = px, y = py, fwdX = fx, fwdY = fy }
-        end
-    end
+    local validPlayers = extractValidPlayers(playersPosList)
     if #validPlayers == 0 then
         return allFiltered
     end

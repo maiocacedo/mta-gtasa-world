@@ -267,7 +267,7 @@ local function buildSyntheticGridGraph(centers)
         end
         for i = 1, 16 do
             local angle = (i - 1) * (2 * math.pi / 16)
-            local r = c.radius or 190
+            local r = c.radius or 135
             local vx = c.x + math.cos(angle) * r
             local vy = c.y + math.sin(angle) * r
             local prevV = vIds[((i - 2) % 16) + 1]

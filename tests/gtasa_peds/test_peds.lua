@@ -69,7 +69,7 @@ local function setupCoreAndNavMocks(opts)
         angry_ped_chance = opts.angry_ped_chance ~= nil and opts.angry_ped_chance or 0.35,
         armed_ped_chance = opts.armed_ped_chance ~= nil and opts.armed_ped_chance or 0.0,
     }
-    local pedNodes = opts.pedNodes or makePedNodesRing(2495, -1688, 40, 150)
+    local pedNodes = opts.pedNodes or makePedNodesRing(2495, -1688, 40, 105)
     local nodesById = {}
     for i = 1, #pedNodes do
         nodesById[pedNodes[i].id] = pedNodes[i]
@@ -257,11 +257,11 @@ describe("gtasa_peds :: g_peds_data", function()
     end)
 
     it("defines required constants and regional civilian skin lists", function()
-        assert_eq(Data.SPAWN_MIN_RADIUS, 95)
-        assert_eq(Data.SPAWN_MAX_RADIUS, 185)
-        assert_eq(Data.DESPAWN_RADIUS, 220)
-        assert_eq(Data.SPAWN_FOV_MIN_RADIUS, 145)
-        assert_near(Data.SPAWN_FOV_COS, 0.34, 1e-6)
+        assert_eq(Data.SPAWN_MIN_RADIUS, 35)
+        assert_eq(Data.SPAWN_MAX_RADIUS, 125)
+        assert_eq(Data.DESPAWN_RADIUS, 155)
+        assert_eq(Data.SPAWN_FOV_MIN_RADIUS, 85)
+        assert_near(Data.SPAWN_FOV_COS, 0.57, 1e-6)
         assert_near(Data.SPAWN_Z_OFFSET, 0.85, 1e-6)
         assert_eq(Data.MAX_PEDS_PER_CLUSTER, 35)
         assert_eq(Data.MELEE_TIMEOUT_MS, 30000)
@@ -357,62 +357,145 @@ describe("gtasa_peds :: s_peds_logic", function()
         assert_eq(Logic.rollTemperament(1.0, 0.999), "angry")
     end)
 
-    it("evaluates despawn hysteresis strictly > 220m from all players", function()
+    it("evaluates despawn hysteresis strictly > 155m from all players", function()
         local p1 = { x = 0, y = 0 }
         local p2 = { x = 300, y = 0 }
 
-        assert_false(Logic.shouldDespawn(150, 0, { p1 }, 220))
-        assert_false(Logic.shouldDespawn(220, 0, { p1 }, 220))
-        assert_true(Logic.shouldDespawn(220.1, 0, { p1 }, 220))
-        assert_false(Logic.shouldDespawn(220, 0, { p1 }))
-        assert_true(Logic.shouldDespawn(220.1, 0, { p1 }))
+        assert_false(Logic.shouldDespawn(120, 0, { p1 }, 155))
+        assert_false(Logic.shouldDespawn(155, 0, { p1 }, 155))
+        assert_true(Logic.shouldDespawn(155.1, 0, { p1 }, 155))
+        assert_false(Logic.shouldDespawn(155, 0, { p1 }))
+        assert_true(Logic.shouldDespawn(155.1, 0, { p1 }))
 
         -- Far from p1 (240m), close to p2 (60m) -> must NOT despawn
-        assert_false(Logic.shouldDespawn(240, 0, { p1, p2 }, 220))
+        assert_false(Logic.shouldDespawn(240, 0, { p1, p2 }, 155))
         -- Far from both -> despawn
-        assert_true(Logic.shouldDespawn(0, 225, { p1, p2 }, 220))
+        assert_true(Logic.shouldDespawn(0, 160, { p1, p2 }, 155))
         -- Empty players -> despawn
-        assert_true(Logic.shouldDespawn(0, 0, {}, 220))
+        assert_true(Logic.shouldDespawn(0, 0, {}, 155))
     end)
 
-    it("filters spawn candidates against player frontal FOV cone with fallback and omitted-FOV support", function()
+    it("merges near and far spawn rings with deduplication, farAhead/near interleaving, and farRear last", function()
+        assert_eq(#Logic.mergeSpawnRings(nil, nil, nil), 0)
+        assert_eq(#Logic.mergeSpawnRings({}, {}, {}), 0)
+
+        local nearNodes = {
+            { id = 1, x = 0, y = -45 },
+            { id = 2, x = 45, y = 0 },
+            { id = 3, x = -45, y = 0 },
+            { id = 10, x = 0, y = 85 }, -- duplicate ID with farNodes
+        }
+        local farNodes = {
+            { id = 10, x = 0, y = 85 },   -- farAhead (dot >= 0)
+            { id = 11, x = 100, y = 10 }, -- farAhead
+            { id = 12, x = 0, y = -100 }, -- farRear (dot < 0)
+            { id = 13, x = -90, y = -20 },-- farRear
+            { id = 10, x = 0, y = 85 },   -- duplicate inside farNodes
+            { id = 14, x = 0 / 0, y = 100 }, -- invalid non-finite
+        }
+        local players = { { x = 0, y = 0, fwdX = 0, fwdY = 1 } }
+
+        local merged = Logic.mergeSpawnRings(nearNodes, farNodes, players)
+        local ids = {}
+        for i = 1, #merged do
+            ids[i] = merged[i].id
+        end
+        -- farAhead = {10, 11}, near = {1, 2, 3} (10 deduplicated), farRear = {12, 13}
+        -- Interleaved: 10, 1, 11, 2, 3, then farRear: 12, 13
+        assert_eq(#ids, 7)
+        assert_eq(ids[1], 10)
+        assert_eq(ids[2], 1)
+        assert_eq(ids[3], 11)
+        assert_eq(ids[4], 2)
+        assert_eq(ids[5], 3)
+        assert_eq(ids[6], 12)
+        assert_eq(ids[7], 13)
+
+        -- Multi-player: node ahead of at least one player counts as farAhead
+        local multiPlayers = {
+            { x = 0, y = 0, fwdX = 0, fwdY = 1 },
+            { x = 0, y = 0, fwdX = 0, fwdY = -1 },
+        }
+        local multiMerged = Logic.mergeSpawnRings({ { id = 1, x = 40, y = 0 } }, {
+            { id = 12, x = 0, y = -100 },
+        }, multiPlayers)
+        assert_eq(#multiMerged, 2)
+        assert_eq(multiMerged[1].id, 12)
+        assert_eq(multiMerged[2].id, 1)
+
+        -- No player forward vector -> all farNodes treated as farAhead
+        local noFwdMerged = Logic.mergeSpawnRings({ { id = 1, x = 40, y = 0 } }, {
+            { id = 12, x = 0, y = -100 },
+            { id = 13, x = -90, y = -20 },
+        }, { { x = 0, y = 0 } })
+        assert_eq(#noFwdMerged, 3)
+        assert_eq(noFwdMerged[1].id, 12)
+        assert_eq(noFwdMerged[2].id, 1)
+        assert_eq(noFwdMerged[3].id, 13)
+
+        -- Deduplicates by table ref when id == nil
+        local sharedRef = { x = 0, y = 90 }
+        local refMerged = Logic.mergeSpawnRings({ sharedRef }, { sharedRef }, players)
+        assert_eq(#refMerged, 1)
+    end)
+
+    it("filters spawn candidates against 35/85/125/0.57 frustum cone, multi-player coop, and fallback", function()
         assert_eq(#Logic.filterSpawnCandidates(nil, { { x = 0, y = 0 } }), 0)
-        assert_eq(#Logic.filterSpawnCandidates({ { x = 120, y = 0 } }, {}), 0)
+        assert_eq(#Logic.filterSpawnCandidates({ { x = 100, y = 0 } }, {}), 0)
 
         local nodes = {
-            { id = 1, x = 0, y = 50 },    -- too close (< 95m)
-            { id = 2, x = 0, y = 200 },   -- too far (> 185m)
-            { id = 3, x = 0, y = 120 },   -- in frontal cone < 145m (dot=1.0 > 0.34) -> rejected when offFov exists
-            { id = 4, x = 60, y = 100 },  -- dist ~116.6 < 145, dot = 100/116.6 = 0.857 > 0.34 -> rejected
-            { id = 5, x = 120, y = 0 },   -- right flank at 120m (dot=0) -> kept
-            { id = 6, x = -120, y = 0 },  -- left flank at 120m (dot=0) -> kept
-            { id = 7, x = 0, y = -120 },  -- rear at 120m (dot=-1) -> kept
-            { id = 8, x = 0, y = 150 },   -- far frontal at 150m (>= 145, <= 185) -> kept
+            { id = 1, x = 0, y = 25 },    -- too close (< 35m)
+            { id = 2, x = 0, y = 140 },   -- too far (> 125m)
+            { id = 3, x = 0, y = 60 },    -- in frontal cone < 85m (dot=1.0 > 0.57) -> rejected
+            { id = 4, x = 40, y = 60 },   -- dist ~72.1 < 85, dot = 60/72.1 = 0.832 > 0.57 -> rejected
+            { id = 5, x = 60, y = 0 },    -- right flank at 60m (dot=0 <= 0.57) -> kept
+            { id = 6, x = -60, y = 0 },   -- left flank at 60m (dot=0 <= 0.57) -> kept
+            { id = 7, x = 0, y = -45 },   -- rear at 45m (dot=-1 <= 0.57) -> kept
+            { id = 8, x = 0, y = 95 },    -- frontal horizon at 95m (>= 85, <= 125) -> kept
+            { id = 9, x = 50, y = 30 }, -- ~58.3m < 85m, dot ~0.514 <= 0.57 -> kept (outside cone)
         }
         local playerNorth = { { x = 0, y = 0, fwdX = 0, fwdY = 1 } }
-        local filtered = Logic.filterSpawnCandidates(nodes, playerNorth, 95, 185, 145, 0.34)
+        local filtered = Logic.filterSpawnCandidates(nodes, playerNorth)
         local ids = {}
         for i = 1, #filtered do
             ids[filtered[i].id] = true
         end
-        assert_eq(#filtered, 4)
-        assert_true(ids[5] and ids[6] and ids[7] and ids[8])
+        assert_eq(#filtered, 5)
+        assert_true(ids[5] and ids[6] and ids[7] and ids[8] and ids[9])
         assert_nil(ids[1])
         assert_nil(ids[2])
         assert_nil(ids[3])
         assert_nil(ids[4])
 
+        -- Multi-player coop: rejects close frontal cone of ANY player
+        local coopPlayers = {
+            { x = 0, y = 0, fwdX = 0, fwdY = 1 },
+            { x = 0, y = 100, fwdX = 0, fwdY = -1 }, -- looking south toward (0, 50)
+        }
+        local coopNodes = {
+            { id = 20, x = 0, y = 50 },   -- 50m north of P1 (in P1 cone) and 50m south of P2 (in P2 cone) -> rejected
+            { id = 21, x = 0, y = -45 },  -- 45m behind P1 (off P1 cone), 145m from P2 -> kept
+            { id = 22, x = 70, y = 50 },  -- off P1 cone? dist ~86 (>= 85) from P1, ~86 from P2 -> kept
+        }
+        local coopFiltered = Logic.filterSpawnCandidates(coopNodes, coopPlayers)
+        local coopIds = {}
+        for i = 1, #coopFiltered do
+            coopIds[coopFiltered[i].id] = true
+        end
+        assert_nil(coopIds[20])
+        assert_true(coopIds[21] and coopIds[22])
+
         -- Fallback when all valid ring candidates are inside close frontal cone
         local onlyFrontNodes = {
-            { id = 10, x = 0, y = 110 },
-            { id = 11, x = 10, y = 120 },
+            { id = 10, x = 0, y = 55 },
+            { id = 11, x = 10, y = 65 },
         }
-        local fallback = Logic.filterSpawnCandidates(onlyFrontNodes, playerNorth, 95, 185, 145, 0.34)
+        local fallback = Logic.filterSpawnCandidates(onlyFrontNodes, playerNorth)
         assert_eq(#fallback, 2)
 
-        -- Omitted fwdX/fwdY -> keeps all nodes in [95, 185]
-        local noFov = Logic.filterSpawnCandidates(nodes, { { x = 0, y = 0 } }, 95, 185, 145, 0.34)
-        assert_eq(#noFov, 6)
+        -- Omitted fwdX/fwdY -> keeps all nodes in [35, 125]
+        local noFov = Logic.filterSpawnCandidates(nodes, { { x = 0, y = 0 } })
+        assert_eq(#noFov, 7)
     end)
 
     it("rolls subtype and picks armed weapons according to weighted distribution", function()
@@ -523,7 +606,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         mock.installGlobals()
     end)
 
-    it("spawns peds on 'ped' nodes in [95, 185] ring respecting ped_density 0.0, 0.5, 1.0", function()
+    it("spawns peds on 'ped' nodes in [35, 125] ring respecting ped_density 0.0, 0.5, 1.0", function()
         local player = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
         local env = setupCoreAndNavMocks({ ped_density = 0.0 })
         loadPedsMain()
@@ -537,7 +620,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         mock.advanceTime(1200)
         assert_eq(getActivePedCount(), 18)
 
-        -- Check all spawned peds are civilian, in [95, 185] ring, at node.z + 0.85, and reserved in gtasa_core
+        -- Check all spawned peds are civilian, in [35, 125] ring, at node.z + 0.85, and reserved in gtasa_core
         local peds = getElementsByType("ped")
         assert_eq(#peds, 18)
         for i = 1, #peds do
@@ -548,7 +631,7 @@ describe("gtasa_peds :: server/s_main integration", function()
             assert_eq(env.reserved[ped].priority, 1)
             local px, py, pz = getElementPosition(ped)
             local dist = math.sqrt((px - 2495) ^ 2 + (py - (-1688)) ^ 2)
-            assert_true(dist >= 95 - 1e-3 and dist <= 185 + 1e-3)
+            assert_true(dist >= 35 - 1e-3 and dist <= 125 + 1e-3)
             assert_near(pz, 13.5 + 0.85, 1e-4)
         end
 
@@ -559,11 +642,11 @@ describe("gtasa_peds :: server/s_main integration", function()
         assert_not_nil(player)
     end)
 
-    it("keeps peds within 220m and despawns > 220m from all players releasing slots", function()
+    it("keeps peds within 155m and despawns > 155m from all players releasing slots", function()
         local player = mock.createPlayer("CJ", "SER_CJ", { pos = { 2495, -1688, 13.5 } })
         local env = setupCoreAndNavMocks({
             ped_density = 1.0,
-            pedNodes = makePedNodesRing(2495, -1688, 2, 150),
+            pedNodes = makePedNodesRing(2495, -1688, 2, 105),
         })
         loadPedsMain()
 
@@ -572,13 +655,13 @@ describe("gtasa_peds :: server/s_main integration", function()
         local peds = getElementsByType("ped")
         local pedA, pedB = peds[1], peds[2]
 
-        -- Disable new spawns so we isolate despawn hysteresis at 200m vs 225m
+        -- Disable new spawns so we isolate despawn hysteresis at 150m vs 160m
         env.setConfig("ped_density", 0.0)
 
-        -- Move pedA to 200m from player -> must NOT despawn
-        setElementPosition(pedA, 2495 + 200, -1688, 13.5)
-        -- Move pedB to 225m from player -> MUST despawn
-        setElementPosition(pedB, 2495 + 225, -1688, 13.5)
+        -- Move pedA to 150m from player -> must NOT despawn
+        setElementPosition(pedA, 2495 + 150, -1688, 13.5)
+        -- Move pedB to 160m from player -> MUST despawn
+        setElementPosition(pedB, 2495 + 160, -1688, 13.5)
 
         mock.advanceTime(1200)
         assert_true(isElement(pedA))
@@ -686,7 +769,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         local env = setupCoreAndNavMocks({
             ped_density = 1.0,
             angry_ped_chance = 1.0,
-            pedNodes = makePedNodesRing(2495, -1688, 3, 150),
+            pedNodes = makePedNodesRing(2495, -1688, 3, 105),
         })
         loadPedsMain()
 
@@ -778,7 +861,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         local p2 = mock.createPlayer("P2", "SER_2", { pos = { 2495, -1688, 13.5 } })
         local env = setupCoreAndNavMocks({
             ped_density = 1.0,
-            pedNodes = makePedNodesRing(2495, -1688, 3, 150),
+            pedNodes = makePedNodesRing(2495, -1688, 3, 105),
         })
         loadPedsMain()
 
@@ -829,8 +912,8 @@ describe("gtasa_peds :: server/s_main integration", function()
     end)
 
     it("B1: rebinds peds to current nearest cluster and prevents SF starvation when P1 leaves Grove", function()
-        local groveNodes = makePedNodesRing(2495, -1688, 40, 150)
-        local sfNodes = makePedNodesRing(-2000, 500, 40, 150)
+        local groveNodes = makePedNodesRing(2495, -1688, 40, 105)
+        local sfNodes = makePedNodesRing(-2000, 500, 40, 105)
         local allNodes = {}
         for i = 1, #groveNodes do
             table.insert(allNodes, groveNodes[i])
@@ -865,11 +948,11 @@ describe("gtasa_peds :: server/s_main integration", function()
             local px, py = getElementPosition(ped)
             local dGrove = math.sqrt((px - 2495) ^ 2 + (py - (-1688)) ^ 2)
             local dSF = math.sqrt((px - (-2000)) ^ 2 + (py - 500) ^ 2)
-            if dGrove <= 220 then
+            if dGrove <= 155 then
                 groveCount = groveCount + 1
                 assert_not_nil(env.reserved[ped])
                 assert_eq(env.reserved[ped].clusterId, "cluster_2")
-            elseif dSF <= 220 then
+            elseif dSF <= 155 then
                 sfCount = sfCount + 1
                 assert_not_nil(env.reserved[ped])
                 assert_eq(env.reserved[ped].clusterId, "cluster_1")
@@ -882,26 +965,26 @@ describe("gtasa_peds :: server/s_main integration", function()
         assert_not_nil(p2)
     end)
 
-    it("B2: rejects spawn nodes < 95m from ANY player in multi-player cluster", function()
+    it("B2: rejects spawn nodes < 35m from ANY player in multi-player cluster", function()
         local p1 = mock.createPlayer("P1", "SER_P1", { pos = { 0, 0, 13.5 } })
-        local p2 = mock.createPlayer("P2", "SER_P2", { pos = { 180, 0, 13.5 } })
+        local p2 = mock.createPlayer("P2", "SER_P2", { pos = { 120, 0, 13.5 } })
 
-        -- Cluster centroid is (90, 0). Nodes at (10,0) and (170,0) are 80m from centroid
-        -- but only 10m from P1/P2. Nodes at (90, +/-115..130) are >= 95m from BOTH players.
+        -- Cluster centroid is (60, 0). Nodes at (10,0) and (110,0) are 50m from centroid
+        -- but only 10m from P1/P2. Nodes at (60, +/-80..95) are >= 35m and <= 125m from BOTH players.
         local customNodes = {
             { id = 5001, type = "ped", x = 10, y = 0, z = 13.5, neighbors = { 5003 } },
-            { id = 5002, type = "ped", x = 170, y = 0, z = 13.5, neighbors = { 5003 } },
-            { id = 5003, type = "ped", x = 90, y = 115, z = 13.5, neighbors = { 5004 } },
-            { id = 5004, type = "ped", x = 90, y = -115, z = 13.5, neighbors = { 5003 } },
-            { id = 5005, type = "ped", x = 90, y = 130, z = 13.5, neighbors = { 5003 } },
-            { id = 5006, type = "ped", x = 90, y = -130, z = 13.5, neighbors = { 5004 } },
+            { id = 5002, type = "ped", x = 110, y = 0, z = 13.5, neighbors = { 5003 } },
+            { id = 5003, type = "ped", x = 60, y = 80, z = 13.5, neighbors = { 5004 } },
+            { id = 5004, type = "ped", x = 60, y = -80, z = 13.5, neighbors = { 5003 } },
+            { id = 5005, type = "ped", x = 60, y = 95, z = 13.5, neighbors = { 5003 } },
+            { id = 5006, type = "ped", x = 60, y = -95, z = 13.5, neighbors = { 5004 } },
         }
 
         setupCoreAndNavMocks({
             ped_density = 1.0,
             pedNodes = customNodes,
         })
-        -- Use centroid-updating spatial cluster like real gtasa_core so (10,0)/(170,0) enter [95,185] of (90,0)
+        -- Use centroid-updating spatial cluster like real gtasa_core so (10,0)/(110,0) enter [35,125] of (60,0)
         mock.registerExport("gtasa_core", "getSpatialClusters", function()
             local p1x, p1y, p1z = getElementPosition(p1)
             local p2x, p2y, p2z = getElementPosition(p2)
@@ -930,8 +1013,8 @@ describe("gtasa_peds :: server/s_main integration", function()
             local px, py = getElementPosition(peds[i])
             local d1 = math.sqrt((px - p1x) ^ 2 + (py - p1y) ^ 2)
             local d2 = math.sqrt((px - p2x) ^ 2 + (py - p2y) ^ 2)
-            assert_true(d1 >= 95, "ped spawned < 95m from P1: " .. tostring(d1))
-            assert_true(d2 >= 95, "ped spawned < 95m from P2: " .. tostring(d2))
+            assert_true(d1 >= 35, "ped spawned < 35m from P1: " .. tostring(d1))
+            assert_true(d2 >= 35, "ped spawned < 35m from P2: " .. tostring(d2))
         end
     end)
 
@@ -1171,7 +1254,7 @@ describe("gtasa_peds :: server/s_main integration", function()
             ped_density = 1.0,
             angry_ped_chance = 1.0,
             armed_ped_chance = 0.0,
-            pedNodes = makePedNodesRing(2495, -1688, 3, 150),
+            pedNodes = makePedNodesRing(2495, -1688, 3, 105),
         })
         local crimes = {}
         mock.registerExport("gtasa_police", "addCrime", function(player, crimeType)
@@ -1250,7 +1333,7 @@ describe("gtasa_peds :: server/s_main integration", function()
             ped_density = 1.0,
             angry_ped_chance = 0.0,
             armed_ped_chance = 1.0,
-            pedNodes = makePedNodesRing(2495, -1688, 3, 150),
+            pedNodes = makePedNodesRing(2495, -1688, 3, 105),
         })
         loadPedsMain()
         mock.advanceTime(1200)
@@ -1348,12 +1431,12 @@ describe("gtasa_peds :: server/s_main integration", function()
 
     it("S2: gtasa:peds:updateCameraYaw steers spawns away from frontal cone and rotates spawn cursor", function()
         local player = mock.createPlayer("CJ", "SER_CJ", { pos = { 0, 0, 13.5 } })
-        -- 4 nodes at 120m (< 145m fovMinR): East, North, West, South
+        -- 4 nodes at 60m (< 85m fovMinR): East, North, West, South
         local cardinalNodes = {
-            { id = 8001, type = "ped", x = 120, y = 0, z = 13.5, neighbors = { 8002 } },
-            { id = 8002, type = "ped", x = 0, y = 120, z = 13.5, neighbors = { 8003 } },
-            { id = 8003, type = "ped", x = -120, y = 0, z = 13.5, neighbors = { 8004 } },
-            { id = 8004, type = "ped", x = 0, y = -120, z = 13.5, neighbors = { 8001 } },
+            { id = 8001, type = "ped", x = 60, y = 0, z = 13.5, neighbors = { 8002 } },
+            { id = 8002, type = "ped", x = 0, y = 60, z = 13.5, neighbors = { 8003 } },
+            { id = 8003, type = "ped", x = -60, y = 0, z = 13.5, neighbors = { 8004 } },
+            { id = 8004, type = "ped", x = 0, y = -60, z = 13.5, neighbors = { 8001 } },
         }
         local env = setupCoreAndNavMocks({
             ped_density = 0.0,
@@ -1372,7 +1455,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         assert_eq(#peds, 2)
         for i = 1, #peds do
             local px = getElementPosition(peds[i])
-            assert_true(px < 50, "must not spawn in East frontal cone (< 145m); got x=" .. tostring(px))
+            assert_true(px < 30, "must not spawn in East frontal cone (< 85m); got x=" .. tostring(px))
         end
 
         -- Despawn existing and enable 1 ped at a time to verify rotating cursor picks different nodes
@@ -1383,7 +1466,7 @@ describe("gtasa_peds :: server/s_main integration", function()
         mock.advanceTime(1200)
         assert_eq(getActivePedCount(), 0)
 
-        -- Point camera North (+Y) after > 350ms throttle; offFov nodes are East(120,0), West(-120,0), South(0,-120)
+        -- Point camera North (+Y) after > 200ms throttle; offFov nodes are East(60,0), West(-60,0), South(0,-60)
         mock.triggerServerEvent(player, "gtasa:peds:updateCameraYaw", resourceRoot, 0, 1)
         -- Spawn 1 ped (round(35 * 0.03) = 1)
         env.setConfig("ped_density", 0.03)
@@ -1400,6 +1483,107 @@ describe("gtasa_peds :: server/s_main integration", function()
         local x2, y2 = getElementPosition(p2List[1])
         assert_true(x1 ~= x2 or y1 ~= y2, "rotating spawnPickCursor must advance across candidates")
     end)
+
+    it("T2: queries both near [35..85] and far [85..125] rings so frontal horizon populates with dense near ring",
+        function()
+            local player = mock.createPlayer("CJ", "SER_CJ", { pos = { 0, 0, 13.5 } })
+            local denseNodes = {}
+            local nextId = 9000
+            -- 80 dense near nodes at 40..75m behind/flanking player (y <= 0)
+            for i = 1, 80 do
+                nextId = nextId + 1
+                local r = 40 + ((i - 1) % 36)
+                local angle = math.pi + (math.pi * ((i - 1) / 79))
+                table.insert(denseNodes, {
+                    id = nextId,
+                    type = "ped",
+                    x = math.cos(angle) * r,
+                    y = math.sin(angle) * r,
+                    z = 13.5,
+                    neighbors = { nextId },
+                })
+            end
+            -- 20 far frontal horizon nodes at 90..115m ahead of player (y > 0)
+            for i = 1, 20 do
+                nextId = nextId + 1
+                local r = 90 + ((i - 1) % 25)
+                local angle = (math.pi * 0.25) + (math.pi * 0.5 * ((i - 1) / 19))
+                table.insert(denseNodes, {
+                    id = nextId,
+                    type = "ped",
+                    x = math.cos(angle) * r,
+                    y = math.sin(angle) * r,
+                    z = 13.5,
+                    neighbors = { nextId },
+                })
+            end
+
+            setupCoreAndNavMocks({
+                ped_density = 1.0,
+                pedNodes = denseNodes,
+            })
+
+            -- Override getNodesInRing to sort ascending by distance and truncate at limit (like real gtasa_nav)
+            local ringQueries = {}
+            mock.registerExport("gtasa_nav", "getNodesInRing", function(nodeType, cx, cy, _cz, minR, maxR, limit)
+                if nodeType ~= "ped" then
+                    return {}
+                end
+                table.insert(ringQueries, { minR = minR, maxR = maxR, limit = limit })
+                local matched = {}
+                for i = 1, #denseNodes do
+                    local n = denseNodes[i]
+                    local dx = n.x - cx
+                    local dy = n.y - cy
+                    local d = math.sqrt((dx * dx) + (dy * dy))
+                    if d >= minR and d <= maxR then
+                        table.insert(matched, { node = n, d = d })
+                    end
+                end
+                table.sort(matched, function(a, b)
+                    return a.d < b.d
+                end)
+                local out = {}
+                local cap = limit or #matched
+                for i = 1, math.min(#matched, cap) do
+                    out[i] = matched[i].node
+                end
+                return out
+            end)
+
+            loadPedsMain()
+            mock.triggerServerEvent(player, "gtasa:peds:updateCameraYaw", resourceRoot, 0, 1)
+            mock.advanceTime(1200)
+
+            -- Must query BOTH near [35, 85] and far [85, 125] rings
+            local sawNear, sawFar = false, false
+            for i = 1, #ringQueries do
+                local q = ringQueries[i]
+                if q.minR == 35 and q.maxR == 85 then
+                    sawNear = true
+                elseif q.minR == 85 and q.maxR == 125 then
+                    sawFar = true
+                end
+            end
+            assert_true(sawNear, "must query near ring [35, 85]")
+            assert_true(sawFar, "must query far horizon ring [85, 125]")
+
+            local peds = getElementsByType("ped")
+            assert_eq(#peds, 35)
+            local nearCount, farAheadCount = 0, 0
+            for i = 1, #peds do
+                local px, py = getElementPosition(peds[i])
+                local d = math.sqrt((px * px) + (py * py))
+                if d < 85 then
+                    nearCount = nearCount + 1
+                elseif d >= 85 and py > 0 then
+                    farAheadCount = farAheadCount + 1
+                end
+            end
+            assert_true(nearCount > 0, "must populate near off-frustum ring")
+            assert_true(farAheadCount > 0, "must populate frontal horizon ring ahead of player")
+        end
+    )
 end)
 
 describe("gtasa_peds :: client/c_peds_sync", function()
@@ -1856,7 +2040,7 @@ describe("gtasa_peds :: client/c_peds_sync", function()
         assert_true(controlHistory[ped].fire)
     end)
 
-    it("S2-client: syncs camera forward vector on first tick, >=15deg turn after 500ms, and 4000ms keepalive",
+    it("S2-client: syncs camera forward vector on first tick, >=12deg turn after 250ms, and 4000ms keepalive",
         function()
             loadPedsDataAndLogic()
 
@@ -1879,25 +2063,33 @@ describe("gtasa_peds :: client/c_peds_sync", function()
             assert_near(yawEvents[1].fx, 0, 1e-4)
             assert_near(yawEvents[1].fy, 1, 1e-4)
 
-            -- Large turn within 500ms cooldown does NOT send yet
+            -- Large turn within 250ms cooldown (160ms) does NOT send yet
             camLx, camLy = 10, 0 -- East (90 deg turn)
             mock.advanceTime(160)
             assert_eq(#yawEvents, 1)
 
-            -- After >= 500ms cooldown, >= 15 deg turn sends East (1, 0)
-            mock.advanceTime(480)
+            -- After >= 250ms cooldown (320ms), >= 12 deg turn sends East (1, 0)
+            mock.advanceTime(160)
             assert_eq(#yawEvents, 2)
             assert_near(yawEvents[2].fx, 1, 1e-4)
             assert_near(yawEvents[2].fy, 0, 1e-4)
 
-            -- Small turn (< 15 deg) does not trigger early send before 4000ms keepalive
-            camLx, camLy = 10, 1 -- ~5.7 deg
+            -- 13 deg turn after >= 250ms triggers send (dot < 0.9781)
+            camLx = math.cos(math.rad(13))
+            camLy = math.sin(math.rad(13))
+            mock.advanceTime(320)
+            assert_eq(#yawEvents, 3)
+
+            -- Small turn (< 12 deg, ~5.7 deg) does not trigger early send before 4000ms keepalive
+            local baseAngle = math.rad(18.7)
+            camLx = math.cos(baseAngle)
+            camLy = math.sin(baseAngle)
             mock.advanceTime(1600)
-            assert_eq(#yawEvents, 2)
+            assert_eq(#yawEvents, 3)
 
             -- Reaching >= 4000ms since last send triggers keepalive send
             mock.advanceTime(2560)
-            assert_eq(#yawEvents, 3)
+            assert_eq(#yawEvents, 4)
 
             _G.getCameraMatrix = nil
         end

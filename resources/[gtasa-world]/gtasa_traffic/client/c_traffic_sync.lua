@@ -56,9 +56,9 @@ local stationaryVehicles = {} -- [veh] = sinceMs
 local activeRecoveryPeds = {} -- [ped] = true
 local syncTimer = nil
 local raycastTickPhase = 0
-local CAM_YAW_MIN_INTERVAL_MS = 500
+local CAM_YAW_MIN_INTERVAL_MS = 250
 local CAM_YAW_HEARTBEAT_MS = 4000
-local CAM_YAW_DOT_THRESHOLD = math.cos(math.rad(15))
+local CAM_YAW_DOT_THRESHOLD = math.cos(math.rad(12))
 local lastCamFwdX = nil
 local lastCamFwdY = nil
 local lastCamSentMs = nil
