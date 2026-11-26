@@ -155,8 +155,10 @@ M.CONTEXT_RAY_ANGLES_LOD = { -42, 0, 42 }
 M.CONTEXT_RAY_MIN_LEN = 8.0
 M.CONTEXT_RAY_MAX_LEN = 28.0
 M.CONTEXT_RAY_SPEED_FACTOR = 0.20
-M.CONTEXT_DANGER_BLEED = 0.45
-M.CONTEXT_DANGER_BLOCK_THRESHOLD = 0.75
+M.CONTEXT_DANGER_BLEED = 0.22
+M.CONTEXT_DANGER_BLOCK_THRESHOLD = 0.82
+M.CONTEXT_STEER_SLEW_NORMAL = 0.38
+M.CONTEXT_STEER_SLEW_URGENT = 0.72
 M.CONTEXT_FRONTAL_BLOCK_THRESHOLD = 0.85
 M.CONTEXT_LOD_DIST = 100.0
 M.CONTEXT_LOD_EXPAND_DIST = 90.0
@@ -182,21 +184,21 @@ M.UNSTUCK_PROGRESS_WINDOW_MS = 750
 M.UNSTUCK_MIN_DISPLACEMENT = 1.5
 M.UNSTUCK_RECOVER_DISPLACEMENT = 2.0
 M.UNSTUCK_CONFIRM_MS = 500
-M.UNSTUCK_REVERSE_DIST = 3.6
-M.UNSTUCK_FRONT_CLEAR_DIST = 6.0
-M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST = 1.5
-M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS = 380
+M.UNSTUCK_REVERSE_DIST = 5.0
+M.UNSTUCK_FRONT_CLEAR_DIST = 8.0
+M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST = 2.6
+M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS = 600
 M.UNSTUCK_REAR_STOP_DIST = 2.5
 M.UNSTUCK_REAR_RAY_LEN = 6.0
-M.UNSTUCK_REVERSE_TIMEOUT_MS = 1350
+M.UNSTUCK_REVERSE_TIMEOUT_MS = 1800
 M.UNSTUCK_REVERSE_STALL_MS = 700
 M.UNSTUCK_REVERSE_STALL_MIN_DIST = 0.55
 M.UNSTUCK_STUCK_MAX_SPEED_KMH = 6.0
 M.UNSTUCK_REVERSE_STALL_MAX_SPEED_KMH = 2.0
 M.UNSTUCK_PIVOT_DIST = 4.5
 M.UNSTUCK_PIVOT_ALIGN_DEG = 25.0
-M.UNSTUCK_PIVOT_TIMEOUT_MS = 950
-M.UNSTUCK_PIVOT_KMH = 55.0
+M.UNSTUCK_PIVOT_TIMEOUT_MS = 1200
+M.UNSTUCK_PIVOT_KMH = 32.0
 M.UNSTUCK_REPLAN_ATTEMPTS = 2
 M.UNSTUCK_REPLAN_WINDOW_MS = 12000
 
@@ -506,33 +508,51 @@ function M.getVehicleSeatCapacity(modelId, maxPassengersFromApi)
     return fromTable or fromApi or 2
 end
 
-function M.computeInitialWaypointIndex(waypoints, curX, curY, curRotZ, reachDist)
+function M.computeInitialWaypointIndex(waypoints, curX, curY, _curRotZ, reachDist)
     if type(waypoints) ~= "table" or #waypoints == 0 then
         return 1
     end
     local vx = tonumber(curX) or 0
     local vy = tonumber(curY) or 0
-    local rot = tonumber(curRotZ) or 0
     local reach = tonumber(reachDist) or 14.0
-    if not isFinite(vx) or not isFinite(vy) or not isFinite(rot) then
+    if not isFinite(vx) or not isFinite(vy) then
         return 1
     end
-    local rad = math.rad(rot)
-    local fwdX = -math.sin(rad)
-    local fwdY = math.cos(rad)
+    if not isFinite(reach) then
+        reach = 14.0
+    end
 
+    local count = #waypoints
     local idx = 1
-    while idx <= #waypoints do
+    while idx <= count do
         local wp = waypoints[idx]
         if type(wp) ~= "table" or type(wp.x) ~= "number" or type(wp.y) ~= "number" then
             idx = idx + 1
         else
-            local dx = wp.x - vx
-            local dy = wp.y - vy
-            local dist = math.sqrt((dx * dx) + (dy * dy))
-            local dot = (dx * fwdX) + (dy * fwdY)
-            if dist < reach or dot < 0 then
+            local dist = M.dist2D(vx, vy, wp.x, wp.y)
+            if dist < reach then
                 idx = idx + 1
+            elseif idx < count then
+                local wpNext = nil
+                for j = idx + 1, count do
+                    local cand = waypoints[j]
+                    if type(cand) == "table" and type(cand.x) == "number" and type(cand.y) == "number" then
+                        wpNext = cand
+                        break
+                    end
+                end
+                if wpNext ~= nil then
+                    local segX = wpNext.x - wp.x
+                    local segY = wpNext.y - wp.y
+                    local segProgress = ((vx - wp.x) * segX) + ((vy - wp.y) * segY)
+                    if segProgress > 0.0 then
+                        idx = idx + 1
+                    else
+                        break
+                    end
+                else
+                    break
+                end
             else
                 break
             end
@@ -814,6 +834,60 @@ function M.computeContextRayLength(speedKmh)
     )
 end
 
+function M.computeContextRayLengthForAngle(angDeg, baseRayLen)
+    local absAng = math.abs(tonumber(angDeg) or 0.0)
+    if not isFinite(absAng) then
+        absAng = 0.0
+    end
+    local rawBase = tonumber(baseRayLen)
+    if not isFinite(rawBase) then
+        rawBase = 12.0
+    end
+    local base = math.max(M.CONTEXT_RAY_MIN_LEN or 8.0, rawBase)
+    if absAng <= 5.0 then
+        return base
+    elseif absAng <= 25.0 then
+        return base * 0.85
+    elseif absAng <= 55.0 then
+        return math.max(6.0, base * 0.55)
+    end
+    return math.max(4.5, base * 0.32)
+end
+
+function M.smoothSteer(prevSteer, targetSteer, frontalDanger)
+    local tgt = M.clamp(targetSteer, -1.0, 1.0)
+    if math.abs(tgt) < 1e-6 then
+        tgt = 0.0
+    end
+    if prevSteer == nil or type(prevSteer) ~= "number" or not isFinite(prevSteer) then
+        return tgt
+    end
+    local prev = M.clamp(prevSteer, -1.0, 1.0)
+    local fd = tonumber(frontalDanger) or 0.0
+    if not isFinite(fd) then
+        fd = 0.0
+    end
+    local normalSlew = M.CONTEXT_STEER_SLEW_NORMAL or 0.38
+    local urgentSlew = M.CONTEXT_STEER_SLEW_URGENT or 0.72
+    local isSignFlip = (prev * tgt) < 0.0
+    if isSignFlip and fd > 0.35 then
+        return tgt
+    end
+    local maxDelta
+    if isSignFlip and fd > 0.20 then
+        maxDelta = math.max(math.abs(prev) + normalSlew, urgentSlew)
+    elseif fd > 0.35 then
+        maxDelta = urgentSlew
+    else
+        maxDelta = normalSlew
+    end
+    local stepped = M.clamp(M.clamp(tgt, prev - maxDelta, prev + maxDelta), -1.0, 1.0)
+    if math.abs(stepped) < 1e-6 then
+        return 0.0
+    end
+    return stepped
+end
+
 function M.computeRayDanger(hitDist, startDist, rayLen)
     if hitDist == nil then
         return 0.0
@@ -852,7 +926,7 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
         danger[i] = d
     end
 
-    local bleedFactor = M.CONTEXT_DANGER_BLEED or 0.45
+    local bleedFactor = M.CONTEXT_DANGER_BLEED or 0.22
     for i = 1, n do
         local bleed = raw[i] * bleedFactor
         if bleed > 0.0 then
@@ -865,13 +939,14 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
         end
     end
 
-    local blockThresh = M.CONTEXT_DANGER_BLOCK_THRESHOLD or 0.75
+    local blockThresh = M.CONTEXT_DANGER_BLOCK_THRESHOLD or 0.82
     local frontalBlockThresh = M.CONTEXT_FRONTAL_BLOCK_THRESHOLD or 0.85
     local scores = {}
     local blocked = {}
     local unblockedCount = 0
     local frontalCount = 0
     local frontalBlockedCount = 0
+    local maxFrontalDanger = 0.0
     local leftClearSum, leftCount = 0.0, 0
     local rightClearSum, rightCount = 0.0, 0
     local centerIdx = 1
@@ -888,6 +963,9 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
             frontalCount = frontalCount + 1
             if raw[i] > frontalBlockThresh then
                 frontalBlockedCount = frontalBlockedCount + 1
+            end
+            if danger[i] > maxFrontalDanger then
+                maxFrontalDanger = danger[i]
             end
         end
 
@@ -929,6 +1007,7 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
             leftClearScore = leftClearScore,
             rightClearScore = rightClearScore,
             frontClearRatio = frontClearRatio,
+            maxFrontalDanger = maxFrontalDanger,
             dangers = danger,
         }
     end
@@ -1044,6 +1123,7 @@ function M.computeContextSteering(anglesDeg, rawDangers, goalRelDeg, baseTargetK
         leftClearScore = leftClearScore,
         rightClearScore = rightClearScore,
         frontClearRatio = frontClearRatio,
+        maxFrontalDanger = maxFrontalDanger,
         dangers = danger,
     }
 end
@@ -1430,7 +1510,7 @@ function M.stepUnstuckFsm(fsmState, input)
         st.anchorMs = nowMs
         local esc = st.escapeHeadingDeg or computeEscapeHeading(headingDeg, st.reverseSteer)
         st.escapeHeadingDeg = esc
-        local pivotSteer = M.clamp(M.angleDiffDeg(headingDeg, esc) / 40.0, -1.0, 1.0)
+        local pivotSteer = M.clamp(M.angleDiffDeg(headingDeg, esc) / 28.0, -1.0, 1.0)
         return st, {
             mode = "pivot",
             steer = pivotSteer,
@@ -1518,8 +1598,8 @@ function M.stepUnstuckFsm(fsmState, input)
     elseif st.state == "REVERSE_COMMIT" then
         local revDist = M.dist2D(st.reverseStartX, st.reverseStartY, x, y)
         local revElapsed = nowMs - st.stateEnteredMs
-        local minRevDist = M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST or 1.5
-        local minRevMs = M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS or 380
+        local minRevDist = M.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST or 2.6
+        local minRevMs = M.UNSTUCK_FRONT_CLEAR_MIN_REV_MS or 600
         local hasFrontClearance = (frontClearDist ~= nil and frontClearDist >= M.UNSTUCK_FRONT_CLEAR_DIST)
         local frontClear
         if st.enteredByFrontalBlock == true then
@@ -1558,8 +1638,13 @@ function M.stepUnstuckFsm(fsmState, input)
                 and progressDisp < M.UNSTUCK_MIN_DISPLACEMENT)
 
         if stuckAgain then
-            local invertedSteer = (st.reverseSteer >= 0.0) and -1.0 or 1.0
-            return enterReverse(invertedSteer)
+            local nextRevSteer
+            if math.abs(leftClearScore - rightClearScore) >= 0.15 then
+                nextRevSteer = chooseReverseSteer(leftClearScore, rightClearScore, headingDeg, desiredHeadingDeg)
+            else
+                nextRevSteer = (st.reverseSteer >= 0.0) and -1.0 or 1.0
+            end
+            return enterReverse(nextRevSteer)
         end
         if pivotDist >= M.UNSTUCK_PIVOT_DIST
             or alignErr <= M.UNSTUCK_PIVOT_ALIGN_DEG
@@ -1572,7 +1657,7 @@ function M.stepUnstuckFsm(fsmState, input)
             st.anchorY = y
             st.anchorMs = nowMs
         end
-        local pivotSteer = M.clamp(M.angleDiffDeg(headingDeg, esc) / 40.0, -1.0, 1.0)
+        local pivotSteer = M.clamp(M.angleDiffDeg(headingDeg, esc) / 28.0, -1.0, 1.0)
         return st, {
             mode = "pivot",
             steer = pivotSteer,

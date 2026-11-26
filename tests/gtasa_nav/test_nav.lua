@@ -633,10 +633,10 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(alignedNext.id, 12)
     end)
 
-    it("findPath applies 5x wrong-way penalty and penalizes abrupt vertical jumps (dz > 6m)", function()
+    it("findPath applies 1.8x wrong-way penalty and penalizes abrupt vertical jumps (dz > 6m)", function()
         -- Highway 101(0,0) -> 102(0,100) -> 103(0,200) is strictly one-way North (100m per segment).
         -- Node 102 has a 600m legal detour to 101 via 105(250,100) -> 106(250,0) -> 101(0,0)
-        -- (detour length = 250 + 100 + 250 = 600m > wrong-way 100m * 5.0 = 500m).
+        -- (detour length = 250 + 100 + 250 = 600m > wrong-way 100m * 1.8 = 180m).
         local hwText = table.concat({
             "GTASANAV 1",
             "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
@@ -668,14 +668,32 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
         assert_eq(normalFrom102[3], 106)
         assert_eq(normalFrom102[4], 101)
 
-        -- 4) From 102 to 101 with allowWrongWay=true: wrong-way costs 100 * 5 = 500 < 600 -> takes 102 -> 101
+        -- 4) From 102 to 101 with allowWrongWay=true: wrong-way costs 100 * 1.8 = 180 < 600 -> takes 102 -> 101
         local policeFrom102 = logic.findPath(hwGraph, "vehicle", 102, 101, 50, true)
         assert_eq(#policeFrom102, 2)
         assert_eq(policeFrom102[1], 102)
         assert_eq(policeFrom102[2], 101)
 
-        -- 5) With a 400m legal detour (between 3x=300m and 5x=500m), allowWrongWay=true MUST prefer legal!
-        local midDetourText = table.concat({
+        -- 5a) With a 150m legal detour (< 180m = 100m * 1.8), allowWrongWay=true MUST prefer legal!
+        local shortDetourText = table.concat({
+            "GTASANAV 1",
+            "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
+            "V,102,0.00,100.00,10.00,2,3,0,105:1:0:0",
+            "V,105,25.00,100.00,10.00,1,1,0,106:1:0:0",
+            "V,106,25.00,0.00,10.00,1,1,0,101:1:0:0",
+            "P,501,0.00,0.00,10.00,1,1,0,",
+        }, "\n")
+        local shortDetourGraph = assert(logic.parseGraph(shortDetourText, "file"))
+        -- Legal path 102 -> 105 -> 106 -> 101 has length 25 + 100 + 25 = 150m < 180m (1.8x wrong-way cost)
+        local policeShortLegal = logic.findPath(shortDetourGraph, "vehicle", 102, 101, 50, true)
+        assert_eq(#policeShortLegal, 4)
+        assert_eq(policeShortLegal[1], 102)
+        assert_eq(policeShortLegal[2], 105)
+        assert_eq(policeShortLegal[3], 106)
+        assert_eq(policeShortLegal[4], 101)
+
+        -- 5b) With a 400m legal detour (> 180m = 100m * 1.8), allowWrongWay=true MUST take direct 100m wrong-way!
+        local longDetourText = table.concat({
             "GTASANAV 1",
             "V,101,0.00,0.00,10.00,2,3,0,102:2:1:0",
             "V,102,0.00,100.00,10.00,2,3,0,105:1:0:0",
@@ -683,14 +701,11 @@ describe("gtasa_nav :: spatial queries, getNextNode, and bounded A*", function()
             "V,106,150.00,0.00,10.00,1,1,0,101:1:0:0",
             "P,501,0.00,0.00,10.00,1,1,0,",
         }, "\n")
-        local midDetourGraph = assert(logic.parseGraph(midDetourText, "file"))
-        -- Legal path 102 -> 105 -> 106 -> 101 has length 400m < 500m (5x wrong-way cost)
-        local policeMidLegal = logic.findPath(midDetourGraph, "vehicle", 102, 101, 50, true)
-        assert_eq(#policeMidLegal, 4)
-        assert_eq(policeMidLegal[1], 102)
-        assert_eq(policeMidLegal[2], 105)
-        assert_eq(policeMidLegal[3], 106)
-        assert_eq(policeMidLegal[4], 101)
+        local longDetourGraph = assert(logic.parseGraph(longDetourText, "file"))
+        local policeDirectWrongWay = logic.findPath(longDetourGraph, "vehicle", 102, 101, 50, true)
+        assert_eq(#policeDirectWrongWay, 2)
+        assert_eq(policeDirectWrongWay[1], 102)
+        assert_eq(policeDirectWrongWay[2], 101)
 
         -- 6) Abrupt vertical jump penalty (dz > 6.0 adds dz * 3.0 to g):
         --    Route via 2 has 2D length 100m but two 15m vertical jumps (+90m penalty = 190m)

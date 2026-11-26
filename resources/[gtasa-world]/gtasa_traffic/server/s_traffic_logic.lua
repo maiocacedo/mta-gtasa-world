@@ -481,4 +481,46 @@ function M.shouldEndAngryMelee(state, driverX, driverY, targetX, targetY, target
     return false
 end
 
+function M.shouldPanicOnAlert(unitMode, unitX, unitY, threatX, threatY, radius)
+    if unitMode ~= "cruise" and unitMode ~= "panic" then
+        return false
+    end
+    local ux = tonumber(unitX)
+    local uy = tonumber(unitY)
+    local tx = tonumber(threatX)
+    local ty = tonumber(threatY)
+    local r = tonumber(radius)
+    if not isFinite(ux) or not isFinite(uy) or not isFinite(tx) or not isFinite(ty) or not isFinite(r) or r < 0 then
+        return false
+    end
+    return dist2D(ux, uy, tx, ty) <= r
+end
+
+function M.shouldEndVehiclePanic(unit, nowMs)
+    if type(unit) ~= "table" or unit.mode ~= "panic" then
+        return false
+    end
+    if not isFinite(unit.panicExpiresAt) then
+        return false
+    end
+    local now = tonumber(nowMs)
+    if not isFinite(now) then
+        return false
+    end
+    return now >= unit.panicExpiresAt
+end
+
+function M.computePanicPreferredHeading(unitX, unitY, threatX, threatY, fallbackHeading)
+    local ux = tonumber(unitX)
+    local uy = tonumber(unitY)
+    local tx = tonumber(threatX)
+    local ty = tonumber(threatY)
+    if isFinite(ux) and isFinite(uy) and isFinite(tx) and isFinite(ty) then
+        if dist2D(ux, uy, tx, ty) > 0.5 then
+            return computeHeading(ux - tx, uy - ty)
+        end
+    end
+    return fallbackHeading
+end
+
 return M

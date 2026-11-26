@@ -5,7 +5,7 @@
 -- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
 -- luacheck: globals getElementHealth setElementHealth
 -- luacheck: globals getElementVelocity setElementVelocity getElementSyncer setElementSyncer
--- luacheck: globals isPedDead killPed warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle
+-- luacheck: globals isPedDead killPed warpPedIntoVehicle removePedFromVehicle getPedOccupiedVehicle getVehicleOccupant
 -- luacheck: globals getTrafficLightState setTrafficLightState
 -- luacheck: globals addEvent addEventHandler triggerEvent triggerClientEvent triggerServerEvent
 -- luacheck: globals getTickCount setTimer killTimer isTimer
@@ -583,6 +583,17 @@ describe("gtasa_traffic :: g_traffic_data", function()
         assert_near(Data.computeSpawnZOffset(1.25, -2.0), 1.75, 1e-4)
         assert_near(Data.computeSpawnZOffset(1.25, 10.0), 2.05, 1e-4)
     end)
+
+    it("defines panic constants for alert radii, duration, speed, and cooldowns", function()
+        assert_eq(Data.PANIC_DURATION_MS, 18000)
+        assert_near(Data.PANIC_RADIUS_DAMAGE_SPLASH, 30.0, 1e-4)
+        assert_near(Data.PANIC_RADIUS_GUNFIRE, 45.0, 1e-4)
+        assert_near(Data.PANIC_RADIUS_EXPLOSION, 85.0, 1e-4)
+        assert_near(Data.PANIC_TARGET_KMH, 115.0, 1e-4)
+        assert_near(Data.ALERT_MAX_REPORT_DIST, 120.0, 1e-4)
+        assert_eq(Data.ALERT_DAMAGE_COOLDOWN_MS, 350)
+        assert_eq(Data.ALERT_AMBIENT_COOLDOWN_MS, 800)
+    end)
 end)
 
 -- ============================================================================
@@ -937,6 +948,44 @@ describe("gtasa_traffic :: s_traffic_logic", function()
         assert_eq(#onlyNear, 1)
         assert_eq(onlyNear[1].id, 51)
     end)
+
+    it("evaluates pure panic helpers: shouldPanicOnAlert, shouldEndVehiclePanic, computePanicPreferredHeading",
+        function()
+            -- shouldPanicOnAlert: cruise/panic within radius -> true; others or outside/invalid -> false
+            assert_true(Logic.shouldPanicOnAlert("cruise", 0, 30, 0, 0, 30.0))
+            assert_true(Logic.shouldPanicOnAlert("panic", 10, 0, 0, 0, 45.0))
+            assert_true(Logic.shouldPanicOnAlert("cruise", 5, 5, 5, 5, 0.0))
+            assert_false(Logic.shouldPanicOnAlert("cruise", 0, 30.1, 0, 0, 30.0))
+            assert_false(Logic.shouldPanicOnAlert("flee", 0, 0, 0, 0, 50.0))
+            assert_false(Logic.shouldPanicOnAlert("fight_melee", 0, 0, 0, 0, 50.0))
+            assert_false(Logic.shouldPanicOnAlert("dead", 0, 0, 0, 0, 50.0))
+            assert_false(Logic.shouldPanicOnAlert("cruise", 0 / 0, 0, 0, 0, 50.0))
+            assert_false(Logic.shouldPanicOnAlert("cruise", 0, 0, math.huge, 0, 50.0))
+            assert_false(Logic.shouldPanicOnAlert("cruise", 0, 0, 0, 0, -5.0))
+            assert_false(Logic.shouldPanicOnAlert("cruise", nil, 0, 0, 0, 50.0))
+
+            -- shouldEndVehiclePanic
+            assert_false(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = 20000 }, 19999))
+            assert_true(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = 20000 }, 20000))
+            assert_true(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = 20000 }, 25000))
+            assert_false(Logic.shouldEndVehiclePanic({ mode = "cruise", panicExpiresAt = 20000 }, 25000))
+            assert_false(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = nil }, 25000))
+            assert_false(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = 0 / 0 }, 25000))
+            assert_false(Logic.shouldEndVehiclePanic({ mode = "panic", panicExpiresAt = 20000 }, 0 / 0))
+            assert_false(Logic.shouldEndVehiclePanic(nil, 25000))
+
+            -- computePanicPreferredHeading: away from threat (unit - threat) in MTA convention
+            assert_near(Logic.computePanicPreferredHeading(0, 10, 0, 0, 123), 0, 1e-4)
+            assert_near(Logic.computePanicPreferredHeading(10, 0, 0, 0, 123), 270, 1e-4)
+            assert_near(Logic.computePanicPreferredHeading(0, -10, 0, 0, 123), 180, 1e-4)
+            assert_near(Logic.computePanicPreferredHeading(-10, 0, 0, 0, 123), 90, 1e-4)
+            -- Too close (<= 0.5m) or non-finite -> fallbackHeading
+            assert_eq(Logic.computePanicPreferredHeading(0.2, 0.2, 0, 0, 145), 145)
+            assert_eq(Logic.computePanicPreferredHeading(0.5, 0, 0, 0, 145), 145)
+            assert_eq(Logic.computePanicPreferredHeading(0 / 0, 10, 0, 0, 210), 210)
+            assert_eq(Logic.computePanicPreferredHeading(0, 10, nil, 0, 210), 210)
+        end
+    )
 end)
 
 -- ============================================================================
@@ -1941,6 +1990,189 @@ describe("gtasa_traffic :: server s_main", function()
             assert_true(nearOffFovCount >= 2, "near off-frustum (55..115m) must also spawn alongside horizon")
         end
     )
+
+    it("handles gtasa:traffic:reportAlert damage, splash, gunfire, explosion, rate-limits, expiry, and panic routing",
+        function()
+            local nodesById = {
+                [1] = {
+                    id = 1, type = "vehicle", x = 2595, y = -1688, z = 13.5,
+                    lanes = 2, speed = 1, flags = 0, neighbors = { 10 },
+                },
+                [2] = {
+                    id = 2, type = "vehicle", x = 2615, y = -1688, z = 13.5,
+                    lanes = 2, speed = 1, flags = 0, neighbors = { 10 },
+                },
+                [3] = {
+                    id = 3, type = "vehicle", x = 2645, y = -1688, z = 13.5,
+                    lanes = 2, speed = 1, flags = 0, neighbors = { 10 },
+                },
+                [10] = {
+                    id = 10, type = "vehicle", x = 2675, y = -1688, z = 13.5,
+                    lanes = 2, speed = 1, flags = 0, neighbors = { 11 },
+                },
+                [11] = {
+                    id = 11, type = "vehicle", x = 2715, y = -1688, z = 13.5,
+                    lanes = 2, speed = 1, flags = 0, neighbors = { 10 },
+                },
+            }
+            installCoreAndNavMocks({
+                traffic_density = 0.09, -- target = 3
+                nodesById = nodesById,
+                orderedNodes = { nodesById[1], nodesById[2], nodesById[3] },
+            })
+            local seenPanicHeadings = {}
+            mock.registerExport("gtasa_nav", "getNextNode", function(_nodeType, curId, prevId, preferredHeading)
+                seenPanicHeadings[#seenPanicHeadings + 1] = preferredHeading
+                local cur = nodesById[curId]
+                if not cur or not cur.neighbors then
+                    return nil
+                end
+                for i = 1, #cur.neighbors do
+                    local nid = cur.neighbors[i]
+                    if nid ~= prevId and nodesById[nid] then
+                        return nodesById[nid]
+                    end
+                end
+                return nodesById[cur.neighbors[1]]
+            end)
+
+            local p1 = mock.createPlayer("Shooter", "SER_SH", { pos = { 2495, -1688, 13.5 } })
+            loadTrafficServer()
+            mock.advanceTime(1000)
+
+            local vehs = getElementsByType("vehicle")
+            assert_eq(#vehs, 3)
+
+            -- Position the 3 traffic vehicles explicitly at known coordinates for deterministic distance checks:
+            -- veh1 at (2595, -1688), veh2 at (2615, -1688) [20m from veh1], veh3 at (2655, -1688) [60m from veh1]
+            local veh1, veh2, veh3 = vehs[1], vehs[2], vehs[3]
+            local ped1 = getVehicleOccupant(veh1, 0)
+            local ped2 = getVehicleOccupant(veh2, 0)
+            local ped3 = getVehicleOccupant(veh3, 0)
+            setElementPosition(veh1, 2595, -1688, 13.5)
+            setElementPosition(ped1, 2595, -1688, 13.5)
+            setElementPosition(veh2, 2615, -1688, 13.5)
+            setElementPosition(ped2, 2615, -1688, 13.5)
+            setElementPosition(veh3, 2655, -1688, 13.5)
+            setElementPosition(ped3, 2655, -1688, 13.5)
+            setElementSyncer(ped1, p1)
+            setElementSyncer(ped2, p1)
+            setElementSyncer(ped3, p1)
+
+            -- Move player near veh1 at (2585, -1688) -> 10m West of veh1
+            setElementPosition(p1, 2585, -1688, 13.5)
+            mock.clearClientEvents()
+
+            -- 1) Invalid alertKind must be ignored safely
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, veh1, "nuke", 2585, -1688)
+            assert_eq(#findClientEventsByName("gtasa:npcSyncState"), 0)
+
+            -- 1b) Server-side onVehicleDamage (attacker-less bump) must NOT trigger panic or splash
+            triggerEvent("onVehicleDamage", veh1, 15.0)
+            assert_eq(
+                #findClientEventsByName("gtasa:npcSyncState"),
+                0,
+                "server onVehicleDamage must not panic traffic on attacker-less bumps"
+            )
+
+            -- 2) Damage on veh1 panics veh1 AND splash-panics veh2 (20m <= 30m), NOT veh3 (60m > 30m)
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, veh1, "damage", 2585, -1688)
+            local dmgEvts = findClientEventsByName("gtasa:npcSyncState")
+            assert_eq(#dmgEvts, 2, "damage must panic hit vehicle + nearby <=30m splash vehicle only")
+            local panickedPeds = {}
+            for i = 1, #dmgEvts do
+                local payload = dmgEvts[i].args[1]
+                assert_eq(payload.mode, "panic")
+                panickedPeds[payload.ped] = payload
+            end
+            assert_not_nil(panickedPeds[ped1], "hit vehicle ped1 must panic")
+            assert_not_nil(panickedPeds[ped2], "nearby <=30m ped2 must splash-panic")
+            assert_nil(panickedPeds[ped3], "far >30m ped3 must NOT splash-panic")
+
+            -- 3) Damage rate-limit (< 350ms) rejects rapid spam even on veh3
+            mock.clearClientEvents()
+            mock.advanceTime(100)
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, veh3, "damage", 2585, -1688)
+            assert_eq(#findClientEventsByName("gtasa:npcSyncState"), 0, "rapid damage spam <350ms must be rejected")
+
+            -- 4) requestWaypoints works during panic and passes away-from-threat heading (~270 East) to getNextNode
+            seenPanicHeadings = {}
+            mock.clearClientEvents()
+            mock.advanceTime(500)
+            mock.triggerServerEvent(p1, "gtasa:traffic:requestWaypoints", resourceRoot, ped1)
+            local wpEvts = findClientEventsByName("gtasa:npcSyncState")
+            assert_eq(#wpEvts, 1, "requestWaypoints must succeed during panic")
+            assert_eq(wpEvts[1].args[1].mode, "panic")
+            assert_true(#seenPanicHeadings >= 1)
+            assert_near(seenPanicHeadings[1], 270, 1.0, "panic routing must head away from West threat -> East (270)")
+
+            -- 5) Panic expires back to cruise after 18000ms
+            mock.clearClientEvents()
+            mock.advanceTime(18000)
+            local expEvts = findClientEventsByName("gtasa:npcSyncState")
+            local returnedCruise = {}
+            for i = 1, #expEvts do
+                local payload = expEvts[i].args[1]
+                if payload.mode == "cruise" then
+                    returnedCruise[payload.ped] = true
+                end
+            end
+            assert_true(returnedCruise[ped1], "ped1 must return to cruise after 18000ms panic duration")
+            assert_true(returnedCruise[ped2], "ped2 must return to cruise after 18000ms panic duration")
+
+            -- 6) Gunfire uses server-side player pos (ignores spoofed coords near veh3) and panics <= 45m only
+            -- Player is at (2585, -1688): veh1 is 10m away (<=45), veh2 is 30m away (<=45), veh3 is 70m away (>45)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, nil, "gunfire", 2655, -1688)
+            local gunEvts = findClientEventsByName("gtasa:npcSyncState")
+            assert_eq(#gunEvts, 2, "gunfire must use server client pos (<=45m: veh1 & veh2), ignoring spoofed veh3 pos")
+            local gunPanicked = {}
+            for i = 1, #gunEvts do
+                local payload = gunEvts[i].args[1]
+                assert_eq(payload.mode, "panic")
+                gunPanicked[payload.ped] = true
+            end
+            assert_true(gunPanicked[ped1])
+            assert_true(gunPanicked[ped2])
+            assert_nil(gunPanicked[ped3], "veh3 at 70m (>45m) must NOT panic from gunfire even with spoofed coords")
+
+            -- 7) Ambient rate-limit (< 800ms) rejects rapid explosion spam right after gunfire
+            mock.clearClientEvents()
+            mock.advanceTime(300)
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, nil, "explosion", 2655, -1688)
+            assert_eq(#findClientEventsByName("gtasa:npcSyncState"), 0, "ambient alert <800ms must be rate-limited")
+
+            -- 8) Explosion after >= 800ms with valid coords (<= 120m from client) panics veh3 within 85m!
+            mock.advanceTime(600)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, nil, "explosion", 2660, -1688)
+            local expAlertEvts = findClientEventsByName("gtasa:npcSyncState")
+            local veh3Panicked = false
+            for i = 1, #expAlertEvts do
+                local payload = expAlertEvts[i].args[1]
+                if payload.ped == ped3 and payload.mode == "panic" then
+                    veh3Panicked = true
+                end
+            end
+            assert_true(veh3Panicked, "explosion within 85m must panic veh3")
+
+            -- 9) Wait for panic expiry, then test far damage (> 120m) & spoofed far explosion (> 120m) rejection
+            mock.advanceTime(19000)
+            setElementPosition(p1, 2400, -1688, 13.5) -- > 190m from veh1/veh2/veh3
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, veh1, "damage", 2595, -1688)
+            assert_eq(#findClientEventsByName("gtasa:npcSyncState"), 0, "damage on >120m vehicle must be rejected")
+
+            mock.advanceTime(1000)
+            mock.clearClientEvents()
+            mock.triggerServerEvent(p1, "gtasa:traffic:reportAlert", resourceRoot, nil, "explosion", 2615, -1688)
+            assert_eq(
+                #findClientEventsByName("gtasa:npcSyncState"),
+                0,
+                "spoofed explosion >120m from client must fall back to client pos and panic nobody far away"
+            )
+        end
+    )
 end)
 
 -- ============================================================================
@@ -1982,6 +2214,7 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         addEvent("gtasa:traffic:requestWaypoints", true)
         addEvent("gtasa:traffic:reportStuck", true)
         addEvent("gtasa:traffic:updateCameraYaw", true)
+        addEvent("gtasa:traffic:reportAlert", true)
 
         loadDataModule()
         dofile(CLIENT_PATH)
@@ -2877,6 +3110,242 @@ describe("gtasa_traffic :: client c_traffic_sync", function()
         end
         assert_eq(#camEvts3, 1, "camera rotation of 13 deg (>= 12 deg) after >= 250ms must send updateCameraYaw")
     end)
+
+    it("drives panicked traffic at 115 km/h flooring throttle, ignoring red lights, and driving away without waypoints",
+        function()
+            local veh = createVehicle(405, 0, 0, 10, 0, 0, 0)
+            local ped = createPed(7, 0, 0, 10, 0)
+            warpPedIntoVehicle(ped, veh, 0)
+            syncerMap[ped] = true
+
+            -- Moving North at ~60 km/h (0.333 GTA units) -> normal level-1 road limit (45 km/h) would brake,
+            -- AND red N-S traffic light (state 2, tl = 1 at 12m) would hard-brake!
+            setElementVelocity(veh, 0, 60.0 / 180.0, 0)
+            setTrafficLightState(2) -- N-S red
+
+            triggerEvent("gtasa:npcSyncState", resourceRoot, {
+                ped = ped,
+                vehicle = veh,
+                mode = "panic",
+                threatX = 0,
+                threatY = -20,
+                waypoints = {
+                    { id = 1, nodeId = 1, x = 0, y = 12, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 1 },
+                    { id = 2, nodeId = 2, x = 0, y = 80, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                },
+            })
+
+            mock.advanceTime(150)
+            assert_near(analogControls[ped].accelerate, 1.0, 1e-4, "panic must floor accelerate=1.0 toward 115 km/h")
+            assert_near(analogControls[ped].brake_reverse, 0, 1e-4, "panic must ignore red light and not brake")
+            assert_false(controls[ped] and controls[ped].handbrake == true, "panic must not engage handbrake at red")
+
+            -- Empty waypoints during panic -> must request waypoints AND floor throttle away from threat
+            mock.clearServerEvents()
+            setElementPosition(veh, 0, 0, 10)
+            setElementRotation(veh, 0, 0, 0)
+            setElementVelocity(veh, 0, 0.1, 0)
+            triggerEvent("gtasa:npcSyncState", resourceRoot, {
+                ped = ped,
+                vehicle = veh,
+                mode = "panic",
+                threatX = 0,
+                threatY = -20,
+                waypoints = {},
+            })
+            mock.advanceTime(900)
+            assert_near(analogControls[ped].accelerate, 1.0, 1e-4, "panic with 0 waypoints must still accelerate=1.0")
+            local reqFound = false
+            for _, ev in ipairs(mock.getServerEvents()) do
+                if ev.name == "gtasa:traffic:requestWaypoints" and ev.args[1] == ped then
+                    reqFound = true
+                    break
+                end
+            end
+            assert_true(reqFound, "panic with 0 waypoints must request waypoints from server")
+        end
+    )
+
+    it("reports gtasa:traffic:reportAlert on client vehicle damage, ped damage, weapon fire, and explosion",
+        function()
+            local lp = mock.createPlayer("LocalCJ", "SER_LP", { pos = { 0, 0, 10 } })
+            _G.localPlayer = lp
+
+            local veh = createVehicle(405, 10, 0, 10, 0, 0, 0)
+            local ped = createPed(7, 10, 0, 10, 0)
+            warpPedIntoVehicle(ped, veh, 0)
+            syncerMap[ped] = true
+
+            triggerEvent("gtasa:npcSyncState", resourceRoot, {
+                ped = ped,
+                vehicle = veh,
+                mode = "cruise",
+                waypoints = {
+                    { id = 1, nodeId = 1, x = 10, y = 60, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                },
+            })
+
+            local function getAlertEvents()
+                local out = {}
+                for _, ev in ipairs(mock.getServerEvents()) do
+                    if ev.name == "gtasa:traffic:reportAlert" then
+                        out[#out + 1] = ev
+                    end
+                end
+                return out
+            end
+
+            -- 1) onClientVehicleDamage with loss < 2.0 ignored; loss >= 2.0 reports "damage" and throttles 350ms
+            mock.clearServerEvents()
+            triggerEvent("onClientVehicleDamage", veh, lp, 31, 1.5)
+            assert_eq(#getAlertEvents(), 0, "vehicle damage loss < 2.0 must not report alert")
+
+            triggerEvent("onClientVehicleDamage", veh, lp, 31, 12.0)
+            local ev1 = getAlertEvents()
+            assert_eq(#ev1, 1, "onClientVehicleDamage on synced traffic vehicle must emit reportAlert")
+            assert_eq(ev1[1].args[1], veh)
+            assert_eq(ev1[1].args[2], "damage")
+            assert_near(ev1[1].args[3], 0, 1e-4)
+            assert_near(ev1[1].args[4], 0, 1e-4)
+
+            -- Throttled within 350ms
+            triggerEvent("onClientVehicleDamage", veh, lp, 31, 12.0)
+            assert_eq(#getAlertEvents(), 1, "vehicle damage alert must be throttled for 350ms")
+
+            -- 2) onClientPedDamage on cruise driver reports "damage"
+            mock.clearServerEvents()
+            triggerEvent("onClientPedDamage", ped, lp, 31, 3, 5.0)
+            local ev2 = getAlertEvents()
+            assert_eq(#ev2, 1, "onClientPedDamage on cruise driver must emit reportAlert")
+            assert_eq(ev2[1].args[1], ped)
+            assert_eq(ev2[1].args[2], "damage")
+
+            -- 3) onClientPlayerWeaponFire on localPlayer with firearm (22..38) reports "gunfire", melee ignored
+            mock.clearServerEvents()
+            triggerEvent("onClientPlayerWeaponFire", lp, 4) -- knife (melee) -> ignored
+            assert_eq(#getAlertEvents(), 0, "melee weapon fire must not emit gunfire alert")
+
+            triggerEvent("onClientPlayerWeaponFire", lp, 31) -- M4 -> gunfire
+            local ev3 = getAlertEvents()
+            assert_eq(#ev3, 1, "firearm weapon fire must emit gunfire reportAlert")
+            assert_nil(ev3[1].args[1])
+            assert_eq(ev3[1].args[2], "gunfire")
+
+            -- 4) onClientExplosion throttled < 800ms, succeeds after >= 800ms within 120m, ignores > 120m
+            mock.clearServerEvents()
+            triggerEvent("onClientExplosion", root, 25, 10, 10)
+            assert_eq(#getAlertEvents(), 0, "explosion right after gunfire must respect 800ms ambient throttle")
+
+            mock.advanceTime(900)
+            triggerEvent("onClientExplosion", root, 200, 0, 10) -- 200m > 120m -> ignored
+            assert_eq(#getAlertEvents(), 0, "explosion > 120m from localPlayer must be ignored")
+
+            triggerEvent("onClientExplosion", root, 30, 15, 10)
+            local ev4 = getAlertEvents()
+            assert_eq(#ev4, 1, "explosion <= 120m after 800ms must emit explosion reportAlert")
+            assert_nil(ev4[1].args[1])
+            assert_eq(ev4[1].args[2], "explosion")
+            assert_near(ev4[1].args[3], 30, 1e-4)
+            assert_near(ev4[1].args[4], 15, 1e-4)
+
+            -- 5) Resource stop removes alert handlers cleanly
+            mock.advanceTime(1000)
+            mock.clearServerEvents()
+            triggerEvent("onClientResourceStop", resourceRoot)
+            triggerEvent("onClientVehicleDamage", veh, lp, 31, 20.0)
+            triggerEvent("onClientExplosion", root, 10, 10, 10)
+            assert_eq(#getAlertEvents(), 0, "after onClientResourceStop, alert handlers must be removed")
+            _G.localPlayer = nil
+        end
+    )
+
+    it("B2: gates damage reportAlert on player-attributable attackers and ignores curb/NPC bumps",
+        function()
+            local lp = mock.createPlayer("LocalCJ", "SER_LP2", { pos = { 0, 0, 10 } })
+            _G.localPlayer = lp
+
+            local veh = createVehicle(405, 10, 0, 10, 0, 0, 0)
+            local ped = createPed(7, 10, 0, 10, 0)
+            warpPedIntoVehicle(ped, veh, 0)
+            syncerMap[ped] = true
+
+            local npcVeh = createVehicle(401, 14, 0, 10, 0, 0, 0)
+            local npcPed = createPed(14, 14, 0, 10, 0)
+            warpPedIntoVehicle(npcPed, npcVeh, 0)
+
+            local emptyVeh = createVehicle(411, 18, 0, 10, 0, 0, 0)
+
+            local playerVeh = createVehicle(415, 2, 0, 10, 0, 0, 0)
+            warpPedIntoVehicle(lp, playerVeh, 0)
+
+            triggerEvent("gtasa:npcSyncState", resourceRoot, {
+                ped = ped,
+                vehicle = veh,
+                mode = "cruise",
+                waypoints = {
+                    { id = 1, nodeId = 1, x = 10, y = 60, z = 10, speed = 1, lanes = 1, oneWay = false, tl = 0 },
+                },
+            })
+
+            local function getAlertEvents()
+                local out = {}
+                for _, ev in ipairs(mock.getServerEvents()) do
+                    if ev.name == "gtasa:traffic:reportAlert" then
+                        out[#out + 1] = ev
+                    end
+                end
+                return out
+            end
+
+            -- Attacker-less curb bumps, falls, unoccupied vehicles, and NPC-on-NPC bumps must NOT emit reportAlert
+            mock.clearServerEvents()
+            triggerEvent("onClientVehicleDamage", veh, nil, 0, 25.0)
+            triggerEvent("onClientVehicleDamage", veh, false, 54, 25.0)
+            triggerEvent("onClientVehicleDamage", veh, npcVeh, 49, 25.0)
+            triggerEvent("onClientVehicleDamage", veh, emptyVeh, 0, 25.0)
+            triggerEvent("onClientPedDamage", ped, nil, 0, 3, 10.0)
+            triggerEvent("onClientPedDamage", ped, npcVeh, 49, 3, 10.0)
+            assert_eq(#getAlertEvents(), 0, "curb/fall/NPC bumps must not emit reportAlert")
+
+            -- Ignored bumps must NOT consume the 350ms damage cooldown: player gunshot right after succeeds
+            triggerEvent("onClientVehicleDamage", veh, lp, 24, 12.0)
+            local evShot = getAlertEvents()
+            assert_eq(#evShot, 1, "player gunshot (weapon 24) must emit reportAlert")
+            assert_eq(evShot[1].args[1], veh)
+            assert_eq(evShot[1].args[2], "damage")
+
+            -- Player vehicle ram (attacker = playerVeh driven by lp) after cooldown emits reportAlert
+            mock.advanceTime(400)
+            mock.clearServerEvents()
+            triggerEvent("onClientVehicleDamage", veh, playerVeh, 49, 15.0)
+            local evRam = getAlertEvents()
+            assert_eq(#evRam, 1, "player vehicle ram must emit reportAlert")
+            assert_eq(evRam[1].args[1], veh)
+            assert_eq(evRam[1].args[2], "damage")
+            assert_near(evRam[1].args[3], 2, 1e-4)
+
+            -- Nil-attacker explosive/firearm weapon (16..39) emits reportAlert using vehicle pos
+            mock.advanceTime(400)
+            mock.clearServerEvents()
+            triggerEvent("onClientVehicleDamage", veh, nil, 16, 20.0)
+            local evExp = getAlertEvents()
+            assert_eq(#evExp, 1, "projectile/explosive weapon 16..39 with nil attacker must emit reportAlert")
+            assert_eq(evExp[1].args[1], veh)
+            assert_eq(evExp[1].args[2], "damage")
+            assert_near(evExp[1].args[3], 10, 1e-4)
+
+            -- Player vehicle ramming driver ped on foot/in vehicle emits reportAlert via onClientPedDamage
+            mock.advanceTime(400)
+            mock.clearServerEvents()
+            triggerEvent("onClientPedDamage", ped, playerVeh, 49, 3, 10.0)
+            local evPed = getAlertEvents()
+            assert_eq(#evPed, 1, "player vehicle hitting traffic ped must emit reportAlert")
+            assert_eq(evPed[1].args[1], ped)
+            assert_eq(evPed[1].args[2], "damage")
+
+            _G.localPlayer = nil
+        end
+    )
 end)
 
 if not _G.__RUN_TESTS_ACTIVE then

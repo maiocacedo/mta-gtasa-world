@@ -27,8 +27,10 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_near(Data.CONTEXT_RAY_MIN_LEN, 8.0, 1e-6)
         assert_near(Data.CONTEXT_RAY_MAX_LEN, 28.0, 1e-6)
         assert_near(Data.CONTEXT_RAY_SPEED_FACTOR, 0.20, 1e-6)
-        assert_near(Data.CONTEXT_DANGER_BLEED, 0.45, 1e-6)
-        assert_near(Data.CONTEXT_DANGER_BLOCK_THRESHOLD, 0.75, 1e-6)
+        assert_near(Data.CONTEXT_DANGER_BLEED, 0.22, 1e-6)
+        assert_near(Data.CONTEXT_DANGER_BLOCK_THRESHOLD, 0.82, 1e-6)
+        assert_near(Data.CONTEXT_STEER_SLEW_NORMAL, 0.38, 1e-6)
+        assert_near(Data.CONTEXT_STEER_SLEW_URGENT, 0.72, 1e-6)
         assert_near(Data.CONTEXT_FRONTAL_BLOCK_THRESHOLD, 0.85, 1e-6)
         assert_near(Data.CONTEXT_LOD_DIST, 100.0, 1e-6)
         assert_near(Data.CONTEXT_LOD_EXPAND_DIST, 90.0, 1e-6)
@@ -51,26 +53,26 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_near(Data.PURSUIT_BOOST_MAX_KMH, 205.0, 1e-6)
         assert_near(Data.PURSUIT_BOOST_LEAD_KMH, 22.0, 1e-6)
 
-        -- K-Turn Unstuck FSM constants (P4 snappy short reverse)
+        -- K-Turn Unstuck FSM constants (Spec A2 ray-guided clearance)
         assert_eq(Data.UNSTUCK_PROGRESS_WINDOW_MS, 750)
         assert_near(Data.UNSTUCK_MIN_DISPLACEMENT, 1.5, 1e-6)
         assert_near(Data.UNSTUCK_RECOVER_DISPLACEMENT, 2.0, 1e-6)
         assert_eq(Data.UNSTUCK_CONFIRM_MS, 500)
-        assert_near(Data.UNSTUCK_REVERSE_DIST, 3.6, 1e-6)
-        assert_near(Data.UNSTUCK_FRONT_CLEAR_DIST, 6.0, 1e-6)
-        assert_near(Data.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST, 1.5, 1e-6)
-        assert_eq(Data.UNSTUCK_FRONT_CLEAR_MIN_REV_MS, 380)
+        assert_near(Data.UNSTUCK_REVERSE_DIST, 5.0, 1e-6)
+        assert_near(Data.UNSTUCK_FRONT_CLEAR_DIST, 8.0, 1e-6)
+        assert_near(Data.UNSTUCK_FRONT_CLEAR_MIN_REV_DIST, 2.6, 1e-6)
+        assert_eq(Data.UNSTUCK_FRONT_CLEAR_MIN_REV_MS, 600)
         assert_near(Data.UNSTUCK_REAR_STOP_DIST, 2.5, 1e-6)
         assert_near(Data.UNSTUCK_REAR_RAY_LEN, 6.0, 1e-6)
-        assert_eq(Data.UNSTUCK_REVERSE_TIMEOUT_MS, 1350)
+        assert_eq(Data.UNSTUCK_REVERSE_TIMEOUT_MS, 1800)
         assert_eq(Data.UNSTUCK_REVERSE_STALL_MS, 700)
         assert_near(Data.UNSTUCK_REVERSE_STALL_MIN_DIST, 0.55, 1e-6)
         assert_near(Data.UNSTUCK_STUCK_MAX_SPEED_KMH, 6.0, 1e-6)
         assert_near(Data.UNSTUCK_REVERSE_STALL_MAX_SPEED_KMH, 2.0, 1e-6)
         assert_near(Data.UNSTUCK_PIVOT_DIST, 4.5, 1e-6)
         assert_near(Data.UNSTUCK_PIVOT_ALIGN_DEG, 25.0, 1e-6)
-        assert_eq(Data.UNSTUCK_PIVOT_TIMEOUT_MS, 950)
-        assert_near(Data.UNSTUCK_PIVOT_KMH, 55.0, 1e-6)
+        assert_eq(Data.UNSTUCK_PIVOT_TIMEOUT_MS, 1200)
+        assert_near(Data.UNSTUCK_PIVOT_KMH, 32.0, 1e-6)
         assert_eq(Data.UNSTUCK_REPLAN_ATTEMPTS, 2)
         assert_eq(Data.UNSTUCK_REPLAN_WINDOW_MS, 12000)
 
@@ -146,23 +148,23 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_true(wallRight.leftClearScore > wallRight.rightClearScore)
     end)
 
-    it("applies Danger Bleed (0.45) to adjacent rays and detects allBlocked when all rays exceed 0.75", function()
+    it("applies Danger Bleed (0.22) to adjacent rays and detects allBlocked when all rays exceed 0.82", function()
         local Data = loadData()
         local angles = Data.CONTEXT_RAY_ANGLES_FULL -- { -78, -42, -18, 0, 18, 42, 78 }
 
-        -- Narrow gap: -18 and +18 are blocked (0.9 each) while center raw danger is 0.0.
-        -- Danger bleed adds 0.45 * 0.9 + 0.45 * 0.9 = 0.81 > 0.75 into center -> center is masked!
+        -- Narrow gap with partial center obstruction: -18 and +18 are blocked (0.95 each) and center is 0.45.
+        -- Danger bleed adds 0.22 * 0.95 + 0.22 * 0.95 = 0.418 -> center = 0.868 > 0.82 -> center is masked!
         local narrowGap = Data.computeContextSteering(
             angles,
-            { 0.0, 0.0, 0.90, 0.0, 0.90, 0.0, 0.0 },
+            { 0.0, 0.0, 0.95, 0.45, 0.95, 0.0, 0.0 },
             0,
             100
         )
         assert_false(narrowGap.allBlocked)
-        assert_true(narrowGap.bestAngleDeg ~= 0, "bleed from +-18 must mask narrow 0-deg gap")
-        assert_true(narrowGap.frontClearRatio < 0.25, "bled frontal clearance must drop below 0.25")
+        assert_true(narrowGap.bestAngleDeg ~= 0, "bleed from +-18 must mask obstructed 0-deg gap")
+        assert_true(narrowGap.frontClearRatio < 0.20, "bled frontal clearance must drop below 0.20")
 
-        -- Single obstacle on +18 (0.8) bleeds 0.36 into center (0) and +42, biasing steer right (< 0)
+        -- Single obstacle on +18 (0.80) bleeds 0.22 * 0.80 = 0.176 into center (0) and +42, biasing steer right (< 0)
         local sideObstacle = Data.computeContextSteering(
             angles,
             { 0.0, 0.0, 0.0, 0.0, 0.80, 0.0, 0.0 },
@@ -171,12 +173,22 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         )
         assert_false(sideObstacle.allBlocked)
         assert_true(sideObstacle.steer < 0, "bleed from +18 must bias steering away to the right")
-        assert_true(sideObstacle.frontClearRatio <= 0.65, "center ray must inherit 0.45 * 0.8 = 0.36 bleed")
+        assert_near(sideObstacle.frontClearRatio, 1.0 - (0.22 * 0.80), 1e-5)
 
-        -- All rays > 0.75 -> allBlocked == true, targetKmh == 0
+        -- Sidewalk wall on +42 (1.0) bleeds only 0.22 into +18 (NOT wiping out the smooth +18 lane!)
+        local sidewalkWall = Data.computeContextSteering(
+            angles,
+            { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0 },
+            15,
+            100
+        )
+        assert_false(sidewalkWall.allBlocked)
+        assert_near(sidewalkWall.dangers[5], 0.22, 1e-5, "+18 lane must only receive 0.22 bleed from +42")
+
+        -- All rays > 0.82 -> allBlocked == true, targetKmh == 0
         local trapped = Data.computeContextSteering(
             angles,
-            { 0.80, 0.85, 0.90, 0.95, 0.90, 0.85, 0.80 },
+            { 0.85, 0.88, 0.90, 0.95, 0.90, 0.88, 0.85 },
             0,
             110
         )
@@ -535,7 +547,7 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_false(out.requestReplan)
         assert_not_nil(st.escapeHeadingDeg)
 
-        -- Tick 3: backed up 2.0m (< 3.6m), rear clear 5.0m (>= 2.5m), front 4.0m (< 6.0m) -> stays in REVERSE_COMMIT
+        -- Tick 3: backed up 2.0m (< 5.0m), rear clear 5.0m (>= 2.5m), front 4.0m (< 8.0m) -> stays in REVERSE_COMMIT
         st, out = Data.stepUnstuckFsm(st, {
             nowMs = 2850,
             x = 0,
@@ -554,11 +566,11 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_eq(out.mode, "reverse")
         assert_true(out.castRearRay)
 
-        -- Tick 4: backed up 3.7m (>= 3.6m) -> transitions to PIVOT_EXIT
+        -- Tick 4: backed up 5.1m (>= 5.0m) -> transitions to PIVOT_EXIT
         st, out = Data.stepUnstuckFsm(st, {
             nowMs = 3250,
             x = 0,
-            y = -3.0,
+            y = -4.4,
             speedKmh = 18,
             wantsMove = true,
             allFrontalBlocked = false,
@@ -579,8 +591,8 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         st, out = Data.stepUnstuckFsm(st, {
             nowMs = 3750,
             x = 4.0,
-            y = -0.7,
-            speedKmh = 35,
+            y = -2.1,
+            speedKmh = 25,
             wantsMove = true,
             allFrontalBlocked = false,
             frontClearDist = 15.0,
@@ -595,7 +607,7 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_false(out.castRearRay)
     end)
 
-    it("aborts REVERSE_COMMIT immediately on rearClearDist < 2.5m, inverts side, and requests replan on 2nd attempt",
+    it("aborts REVERSE_COMMIT on rear < 2.5m, alternates on symmetric stuckAgain, and replans on 2nd attempt",
         function()
             local Data = loadData()
 
@@ -655,8 +667,8 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
             assert_eq(out.mode, "pivot")
             assert_false(out.castRearRay)
 
-            -- Gets stuck again during PIVOT_EXIT within < 12s -> re-enters REVERSE_COMMIT,
-            -- inverts steer (-1.0 -> +1.0), increments attempts to 2, and emits requestReplan = true
+            -- Gets stuck again during PIVOT_EXIT with symmetric sides (0.5 vs 0.5) within < 12s ->
+            -- re-enters REVERSE_COMMIT, inverts steer (-1.0 -> +1.0), increments attempts to 2, and emits requestReplan
             st, out = Data.stepUnstuckFsm(st, {
                 nowMs = 2600,
                 x = 10,
@@ -666,8 +678,8 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
                 allFrontalBlocked = true,
                 frontClearDist = 1.2,
                 rearClearDist = nil,
-                leftClearScore = 0.95,
-                rightClearScore = 0.15,
+                leftClearScore = 0.5,
+                rightClearScore = 0.5,
                 headingDeg = 8,
                 desiredHeadingDeg = 0,
             })
@@ -727,7 +739,7 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_eq(st.state, "DRIVE")
         assert_eq(out.mode, "drive")
 
-        -- REVERSE_COMMIT -> PIVOT_EXIT on frontClearDist >= 6.0m, then PIVOT_EXIT -> DRIVE on alignment <= 25 deg
+        -- REVERSE_COMMIT -> PIVOT_EXIT on frontClearDist >= 8.0m (>= 2.6m revDist), then PIVOT_EXIT -> DRIVE on align
         st = Data.stepUnstuckFsm(nil, {
             nowMs = 1000, x = 0, y = 0, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
             frontClearDist = 1.5, rearClearDist = nil, leftClearScore = 0.2, rightClearScore = 0.8,
@@ -740,14 +752,14 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         })
         assert_eq(st.state, "REVERSE_COMMIT")
         st = Data.stepUnstuckFsm(st, {
-            nowMs = 1950, x = 0, y = -1.6, speedKmh = 12, wantsMove = true, allFrontalBlocked = false,
-            frontClearDist = 6.2, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
+            nowMs = 2200, x = 0, y = -2.7, speedKmh = 12, wantsMove = true, allFrontalBlocked = false,
+            frontClearDist = 8.2, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
             headingDeg = 340, desiredHeadingDeg = 0,
         })
         assert_eq(st.state, "PIVOT_EXIT")
         -- Align within <= 25 deg of escapeHeadingDeg (305 deg -> 320 deg is 15 deg diff)
         st, out = Data.stepUnstuckFsm(st, {
-            nowMs = 2150, x = 0.5, y = -1.1, speedKmh = 25, wantsMove = true, allFrontalBlocked = false,
+            nowMs = 2400, x = 0.5, y = -2.2, speedKmh = 25, wantsMove = true, allFrontalBlocked = false,
             frontClearDist = 12.0, rearClearDist = nil, leftClearScore = 0.8, rightClearScore = 0.8,
             headingDeg = 320, desiredHeadingDeg = 0,
         })
@@ -756,12 +768,12 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
 
         -- Attempt > 12s later expires previous attempt so attempts resets to 1 and requestReplan is false
         st = Data.stepUnstuckFsm(st, {
-            nowMs = 15000, x = 0.5, y = -1.1, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
+            nowMs = 15000, x = 0.5, y = -2.2, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
             frontClearDist = 1.0, rearClearDist = nil, leftClearScore = 0.2, rightClearScore = 0.8,
             headingDeg = 0, desiredHeadingDeg = 0,
         })
         st, out = Data.stepUnstuckFsm(st, {
-            nowMs = 15550, x = 0.5, y = -1.1, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
+            nowMs = 15550, x = 0.5, y = -2.2, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
             frontClearDist = 1.0, rearClearDist = nil, leftClearScore = 0.2, rightClearScore = 0.8,
             headingDeg = 0, desiredHeadingDeg = 0,
         })
@@ -769,30 +781,30 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_eq(out.attempts, 1)
         assert_false(out.requestReplan)
 
-        -- REVERSE_COMMIT timeout (>= 1350ms) -> PIVOT_EXIT -> timeout (>= 950ms) -> DRIVE
+        -- REVERSE_COMMIT timeout (>= 1800ms) -> PIVOT_EXIT -> timeout (>= 1200ms) -> DRIVE
         st = Data.stepUnstuckFsm(st, {
-            nowMs = 16950, x = 0.5, y = -2.6, speedKmh = 5, wantsMove = true, allFrontalBlocked = false,
+            nowMs = 17400, x = 0.5, y = -3.7, speedKmh = 5, wantsMove = true, allFrontalBlocked = false,
             frontClearDist = 4.0, rearClearDist = 5.0, leftClearScore = 0.2, rightClearScore = 0.8,
             headingDeg = 350, desiredHeadingDeg = 0,
         })
         assert_eq(st.state, "PIVOT_EXIT")
         st, out = Data.stepUnstuckFsm(st, {
-            nowMs = 17950, x = 0.5, y = -1.0, speedKmh = 20, wantsMove = true, allFrontalBlocked = false,
-            frontClearDist = 8.0, rearClearDist = nil, leftClearScore = 0.8, rightClearScore = 0.8,
+            nowMs = 18650, x = 0.5, y = -2.0, speedKmh = 20, wantsMove = true, allFrontalBlocked = false,
+            frontClearDist = 8.5, rearClearDist = nil, leftClearScore = 0.8, rightClearScore = 0.8,
             headingDeg = 350, desiredHeadingDeg = 0,
         })
         assert_eq(st.state, "DRIVE")
         assert_eq(out.mode, "drive")
     end)
 
-    it("exits REVERSE_COMMIT cleanly on stall-entry frontClear (>=1.5m), frontal-block min rev, and reverseStalled",
+    it("exits REVERSE_COMMIT cleanly on stall-entry frontClear (>=2.6m), frontal-block min rev, and reverseStalled",
         function()
             local Data = loadData()
 
-            -- 1) Stall entry (allFrontalBlocked = false) with clear front ray (frontClearDist = 8.0m):
+            -- 1) Stall entry (allFrontalBlocked = false) with clear front ray (frontClearDist = 8.5m):
             local st = Data.stepUnstuckFsm(nil, {
                 nowMs = 1000, x = 0, y = 0, speedKmh = 1, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
+                frontClearDist = 8.5, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
                 headingDeg = 0, desiredHeadingDeg = 0,
             })
             assert_eq(st.state, "DRIVE")
@@ -800,7 +812,7 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
             -- Stall for 800ms (>= 750ms, < 1.5m displacement) -> STUCK_CHECK
             st = Data.stepUnstuckFsm(st, {
                 nowMs = 1800, x = 0, y = 0.2, speedKmh = 1, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
+                frontClearDist = 8.5, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
                 headingDeg = 0, desiredHeadingDeg = 0,
             })
             assert_eq(st.state, "STUCK_CHECK")
@@ -809,37 +821,37 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
             local out
             st, out = Data.stepUnstuckFsm(st, {
                 nowMs = 2350, x = 0, y = 0.3, speedKmh = 0.5, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
+                frontClearDist = 8.5, rearClearDist = nil, leftClearScore = 0.4, rightClearScore = 0.8,
                 headingDeg = 0, desiredHeadingDeg = 0,
             })
             assert_eq(st.state, "REVERSE_COMMIT")
             assert_eq(out.mode, "reverse")
             assert_false(st.enteredByFrontalBlock == true)
 
-            -- Next tick (+120ms, revDist = 0.3m < 1.5m) with frontClearDist = 8.0: MUST STAY in REVERSE_COMMIT!
+            -- Next tick (+120ms, revDist = 1.6m < 2.6m) with frontClearDist = 8.5: MUST STAY in REVERSE_COMMIT!
             st, out = Data.stepUnstuckFsm(st, {
-                nowMs = 2470, x = 0, y = 0.0, speedKmh = 8, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = 6.0, leftClearScore = 0.4, rightClearScore = 0.8,
+                nowMs = 2470, x = 0, y = -1.3, speedKmh = 12, wantsMove = true, allFrontalBlocked = false,
+                frontClearDist = 8.5, rearClearDist = 6.0, leftClearScore = 0.4, rightClearScore = 0.8,
                 headingDeg = 358, desiredHeadingDeg = 0,
             })
-            assert_eq(st.state, "REVERSE_COMMIT", "stall entry must not exit REVERSE_COMMIT before backing up 1.5m")
+            assert_eq(st.state, "REVERSE_COMMIT", "stall entry must not exit REVERSE_COMMIT before backing up 2.6m")
             assert_eq(out.mode, "reverse")
 
-            -- Once backed up >= 1.5m (revDist = 1.6m) with wide-open front (8.0 >= 6.0) -> exits cleanly to PIVOT_EXIT!
+            -- Once backed up >= 2.6m (revDist = 2.7m) with wide-open front (8.5 >= 8.0) -> exits cleanly to PIVOT_EXIT!
             st, out = Data.stepUnstuckFsm(st, {
-                nowMs = 2750, x = 0, y = -1.3, speedKmh = 15, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = 6.0, leftClearScore = 0.4, rightClearScore = 0.8,
+                nowMs = 2750, x = 0, y = -2.4, speedKmh = 15, wantsMove = true, allFrontalBlocked = false,
+                frontClearDist = 8.5, rearClearDist = 6.0, leftClearScore = 0.4, rightClearScore = 0.8,
                 headingDeg = 350, desiredHeadingDeg = 0,
             })
             assert_eq(
                 st.state,
                 "PIVOT_EXIT",
-                "stall entry must exit REVERSE_COMMIT once revDist >= 1.5m and front >= 6.0m"
+                "stall entry must exit REVERSE_COMMIT once revDist >= 2.6m and front >= 8.0m"
             )
             assert_eq(out.mode, "pivot")
 
-            -- 2) Frontal-block entry (allFrontalBlocked = true): must NOT exit on frontClearDist >= 6.0
-            -- before revDist >= 1.5m or elapsed >= 380ms
+            -- 2) Frontal-block entry (allFrontalBlocked = true): must NOT exit on frontClearDist >= 8.0
+            -- before revDist >= 2.6m or elapsed >= 600ms
             local st2 = Data.stepUnstuckFsm(nil, {
                 nowMs = 1000, x = 0, y = 0, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
                 frontClearDist = 1.5, rearClearDist = nil, leftClearScore = 0.2, rightClearScore = 0.8,
@@ -853,18 +865,18 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
             assert_eq(st2.state, "REVERSE_COMMIT")
             assert_true(st2.enteredByFrontalBlock == true)
 
-            -- Too early (+120ms < 380ms, 0.5m < 1.5m): stays in REVERSE_COMMIT even with frontClearDist = 8.0
-            st2 = Data.stepUnstuckFsm(st2, {
-                nowMs = 1670, x = 0, y = -0.5, speedKmh = 10, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 8.0, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
-                headingDeg = 355, desiredHeadingDeg = 0,
-            })
-            assert_eq(st2.state, "REVERSE_COMMIT", "frontal-block entry requires >=1.5m or >=380ms before frontClear")
-
-            -- Elapsed >= 380ms with frontClearDist = 6.5 -> exits to PIVOT_EXIT
+            -- Too early (+400ms < 600ms, 1.0m < 2.6m): stays in REVERSE_COMMIT even with frontClearDist = 8.5
             st2 = Data.stepUnstuckFsm(st2, {
                 nowMs = 1950, x = 0, y = -1.0, speedKmh = 10, wantsMove = true, allFrontalBlocked = false,
-                frontClearDist = 6.5, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
+                frontClearDist = 8.5, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
+                headingDeg = 355, desiredHeadingDeg = 0,
+            })
+            assert_eq(st2.state, "REVERSE_COMMIT", "frontal-block entry requires >=2.6m or >=600ms before frontClear")
+
+            -- Elapsed >= 600ms with frontClearDist = 8.5 -> exits to PIVOT_EXIT
+            st2 = Data.stepUnstuckFsm(st2, {
+                nowMs = 2200, x = 0, y = -1.8, speedKmh = 10, wantsMove = true, allFrontalBlocked = false,
+                frontClearDist = 8.5, rearClearDist = 6.0, leftClearScore = 0.2, rightClearScore = 0.8,
                 headingDeg = 345, desiredHeadingDeg = 0,
             })
             assert_eq(st2.state, "PIVOT_EXIT")
@@ -984,6 +996,203 @@ describe("gtasa_police :: Wave 1 steering constants & pure helpers", function()
         assert_eq(stRev.state, "PIVOT_EXIT", "truly stalled reverse (< 2.0 km/h) must abort to PIVOT_EXIT")
         assert_eq(out.mode, "pivot")
     end)
+
+    it("[Spec A2-Fix B1] computeInitialWaypointIndex advances by segment progress and preserves path for U-turn",
+        function()
+            local Data = loadData()
+
+            -- 1) Cruiser at (0, 12) facing North on wp1=(0,0) -> wp2=(0,50):
+            -- Closer to wp1 (12m) than wp2 (38m), but segProgress = 12*50 = +600 > 0 -> returns 2 (no U-turn!)
+            local passedWp1Path = {
+                { x = 0, y = 0 },
+                { x = 0, y = 50 },
+            }
+            assert_eq(
+                Data.computeInitialWaypointIndex(passedWp1Path, 0, 12, 0, 9.0),
+                2,
+                "cruiser past wp[1] along wp1->wp2 must advance to 2 even when closer to wp[1]"
+            )
+
+            -- 2) Cruiser at (0, 0) facing South (rz=180) with wp1=(0,10) -> wp2=(0,60):
+            -- segProgress = (-10)*50 = -500 <= 0 -> returns 1 (does NOT drop path!)
+            local northPath = {
+                { x = 0, y = 10 },
+                { x = 0, y = 60 },
+                { x = 0, y = 110 },
+            }
+            assert_eq(
+                Data.computeInitialWaypointIndex(northPath, 0, 0, 180, 9.0),
+                1,
+                "cruiser before wp[1] facing South must keep wp[1] to U-turn onto Northbound path"
+            )
+
+            -- 3) Cruiser already passed wp[1] AND wp[2] heading toward wp[3] -> advances cleanly to 3
+            assert_eq(
+                Data.computeInitialWaypointIndex(northPath, 0, 72, 0, 9.0),
+                3,
+                "cruiser past wp[1] and wp[2] heading toward wp[3] must advance to 3"
+            )
+
+            -- 4) Single/final waypoint behind cruiser facing away: MUST keep 1 unless dist < reach
+            local singlePath = { { x = 0, y = 20 } }
+            assert_eq(Data.computeInitialWaypointIndex(singlePath, 0, 0, 180, 9.0), 1)
+            assert_eq(Data.computeInitialWaypointIndex(singlePath, 0, 15, 180, 9.0), 2)
+
+            -- 5) Approaching a 90-degree corner orthogonally (segProgress == 0) stays at wp[1]
+            local cornerPath = {
+                { x = 0, y = 20 },
+                { x = 40, y = 20 },
+            }
+            assert_eq(Data.computeInitialWaypointIndex(cornerPath, 0, 0, 0, 9.0), 1)
+
+            -- 6) Cruiser already past wp[1] and within reach of final waypoint -> returns #waypoints + 1
+            local shortPath = {
+                { x = 0, y = 20 },
+                { x = 0, y = 50 },
+            }
+            assert_eq(
+                Data.computeInitialWaypointIndex(shortPath, 0, 46, 0, 9.0),
+                3,
+                "arriving within reach of final waypoint must return #waypoints + 1"
+            )
+        end
+    )
+
+    it("[Spec A2] computeContextRayLengthForAngle shortens wide rays while keeping center ray full length",
+        function()
+            local Data = loadData()
+
+            -- Base = 20.0m: 0 deg = 20.0m, +-18 = 17.0m, +-42 = 11.0m, +-78 = 6.4m (<= 0.35 * base = 7.0m)
+            assert_near(Data.computeContextRayLengthForAngle(0, 20.0), 20.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(18, 20.0), 17.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(-18, 20.0), 17.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(42, 20.0), 11.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(-42, 20.0), 11.0, 1e-6)
+            local sideLen = Data.computeContextRayLengthForAngle(78, 20.0)
+            assert_near(sideLen, 6.4, 1e-6)
+            assert_true(sideLen <= 0.35 * 20.0, "+-78 ray must be <= 0.35 * base so 8m sidewalk buildings don't hit")
+            assert_near(Data.computeContextRayLengthForAngle(-78, 20.0), sideLen, 1e-6)
+
+            -- Clamps to minimum floors at low speed (base = 8.0m)
+            assert_near(Data.computeContextRayLengthForAngle(0, 8.0), 8.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(42, 8.0), 6.0, 1e-6)
+            assert_near(Data.computeContextRayLengthForAngle(78, 8.0), 4.5, 1e-6)
+
+            -- Building 8m to the side along +-78 deg at base = 20m is beyond 6.4m -> zero false blocking!
+            assert_near(Data.computeRayDanger(8.0, Data.OBSTACLE_RAY_START_DIST, sideLen), 0.0, 1e-6)
+        end
+    )
+
+    it("[Spec A2-Fix B3] exposes maxFrontalDanger on +-18/+-42 hits and flips smoothSteer sign immediately",
+        function()
+            local Data = loadData()
+            local angles = Data.CONTEXT_RAY_ANGLES_FULL -- { -78, -42, -18, 0, 18, 42, 78 }
+
+            -- 1) Side frontal obstacle on +18 (0.75) while center 0 deg raw danger is 0.0:
+            -- maxFrontalDanger must capture 0.75 even though frontClearRatio stays high (~0.835).
+            local hit18 = Data.computeContextSteering(angles, { 0.0, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0 }, 0, 100)
+            assert_near(hit18.maxFrontalDanger, 0.75, 1e-6)
+            assert_true(hit18.frontClearRatio > 0.80)
+
+            -- 2) Side frontal obstacle on -42 (0.60) while 0 deg is completely clear (frontClearRatio == 1.0):
+            local hit42 = Data.computeContextSteering(angles, { 0.0, 0.60, 0.0, 0.0, 0.0, 0.0, 0.0 }, 0, 100)
+            assert_near(hit42.maxFrontalDanger, 0.60, 1e-6)
+            assert_near(hit42.frontClearRatio, 1.0, 1e-6)
+
+            -- 3) Outer +-78 ray (0.95) does not directly count as |ang|<=45 (only its 0.22 bleed onto +-42 does)
+            local hit78 = Data.computeContextSteering(angles, { 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }, 0, 100)
+            assert_near(hit78.maxFrontalDanger, 0.22 * 0.95, 1e-6)
+
+            -- 4) allBlocked return table also exposes maxFrontalDanger
+            local trapped = Data.computeContextSteering(
+                angles,
+                { 0.85, 0.88, 0.90, 0.95, 0.90, 0.88, 0.85 },
+                0,
+                110
+            )
+            assert_true(trapped.allBlocked)
+            assert_near(trapped.maxFrontalDanger, 1.0, 1e-6)
+
+            -- 5) smoothSteer: nil or non-finite prevSteer returns clamped target directly
+            assert_near(Data.smoothSteer(nil, 1.5, 0.0), 1.0, 1e-6)
+            assert_near(Data.smoothSteer(0 / 0, -0.8, 0.0), -0.8, 1e-6)
+
+            -- Clear driving (frontalDanger <= 0.35, no obstacle sign flip): max delta = 0.38
+            assert_near(Data.smoothSteer(0.0, 1.0, 0.0), 0.38, 1e-6)
+            assert_near(Data.smoothSteer(0.0, -1.0, 0.35), -0.38, 1e-6)
+            assert_near(Data.smoothSteer(0.20, 0.35, 0.10), 0.35, 1e-6)
+            assert_near(Data.smoothSteer(0.8, -0.8, 0.0), 0.42, 1e-6)
+
+            -- Urgent obstacle avoidance without sign flip (frontalDanger > 0.35): max delta = 0.72
+            assert_near(Data.smoothSteer(0.0, 1.0, 0.45), 0.72, 1e-6)
+
+            -- Sign-flip obstacle bypass: NEVER keep turning into an obstacle on the first tick!
+            local flipHigh = Data.smoothSteer(0.8, -0.8, 0.50)
+            assert_true(flipHigh < 0.0, "smoothSteer(0.8, -0.8, 0.50) must flip < 0 on the very first tick")
+            assert_near(flipHigh, -0.8, 1e-6)
+
+            local flipMod = Data.smoothSteer(0.8, -0.8, 0.25)
+            assert_true(flipMod < 0.0, "smoothSteer(0.8, -0.8, 0.25) must cross zero immediately on sign flip")
+        end
+    )
+
+    it("[Spec A2] stepUnstuckFsm PIVOT_EXIT stuckAgain preserves clearly open side and alternates only when symmetric",
+        function()
+            local Data = loadData()
+
+            -- Case 1: Right is clearly open (rightClear=0.9, leftClear=0.1) -> reverseSteer = +1.0 (nose RIGHT).
+            local st = Data.stepUnstuckFsm(nil, {
+                nowMs = 1000, x = 0, y = 0, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
+                frontClearDist = 1.5, rearClearDist = nil, leftClearScore = 0.1, rightClearScore = 0.9,
+                headingDeg = 0, desiredHeadingDeg = 0,
+            })
+            local out
+            st, out = Data.stepUnstuckFsm(st, {
+                nowMs = 1600, x = 0, y = 0, speedKmh = 0, wantsMove = true, allFrontalBlocked = true,
+                frontClearDist = 1.5, rearClearDist = nil, leftClearScore = 0.1, rightClearScore = 0.9,
+                headingDeg = 0, desiredHeadingDeg = 0,
+            })
+            assert_eq(st.state, "REVERSE_COMMIT")
+            assert_near(out.steer, 1.0, 1e-6)
+
+            -- Transition into PIVOT_EXIT via rear wall < 2.5m
+            st, out = Data.stepUnstuckFsm(st, {
+                nowMs = 1800, x = 0, y = -1.0, speedKmh = 5, wantsMove = true, allFrontalBlocked = false,
+                frontClearDist = 3.0, rearClearDist = 1.8, leftClearScore = 0.1, rightClearScore = 0.9,
+                headingDeg = 350, desiredHeadingDeg = 0,
+            })
+            assert_eq(st.state, "PIVOT_EXIT")
+            -- Pivot steer uses sharper / 28.0 scaling (escapeHeadingDeg = 305, diff = -45 -> -1.0)
+            assert_near(out.steer, -1.0, 1e-6)
+
+            -- Gets stuck again in PIVOT_EXIT while right is STILL clearly open (0.9 vs 0.1, diff=0.8 >= 0.15):
+            -- MUST keep swinging nose right (+1.0) instead of blindly inverting into the left wall!
+            st, out = Data.stepUnstuckFsm(st, {
+                nowMs = 2100, x = 0, y = -0.8, speedKmh = 1, wantsMove = true, allFrontalBlocked = true,
+                frontClearDist = 1.2, rearClearDist = nil, leftClearScore = 0.1, rightClearScore = 0.9,
+                headingDeg = 350, desiredHeadingDeg = 0,
+            })
+            assert_eq(st.state, "REVERSE_COMMIT")
+            assert_near(out.steer, 1.0, 1e-6, "must keep swinging nose toward open right side instead of left wall")
+            assert_eq(out.attempts, 2)
+            assert_true(out.requestReplan)
+
+            -- Case 2: Symmetric clearance (0.5 vs 0.5, diff=0 < 0.15) -> MUST alternate (+1.0 -> -1.0)!
+            st = Data.stepUnstuckFsm(st, {
+                nowMs = 2300, x = 0, y = -1.5, speedKmh = 5, wantsMove = true, allFrontalBlocked = false,
+                frontClearDist = 3.0, rearClearDist = 1.5, leftClearScore = 0.5, rightClearScore = 0.5,
+                headingDeg = 345, desiredHeadingDeg = 0,
+            })
+            assert_eq(st.state, "PIVOT_EXIT")
+            st, out = Data.stepUnstuckFsm(st, {
+                nowMs = 2600, x = 0, y = -1.4, speedKmh = 1, wantsMove = true, allFrontalBlocked = true,
+                frontClearDist = 1.2, rearClearDist = nil, leftClearScore = 0.5, rightClearScore = 0.5,
+                headingDeg = 345, desiredHeadingDeg = 0,
+            })
+            assert_eq(st.state, "REVERSE_COMMIT")
+            assert_near(out.steer, -1.0, 1e-6, "symmetric clearance must alternate reverseSteer (+1.0 -> -1.0)")
+        end
+    )
 end)
 
 if not _G.__RUN_TESTS_ACTIVE then

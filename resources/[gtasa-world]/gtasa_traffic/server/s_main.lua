@@ -20,6 +20,7 @@ end
 addEvent("gtasa:traffic:requestWaypoints", true)
 addEvent("gtasa:traffic:reportStuck", true)
 addEvent("gtasa:traffic:updateCameraYaw", true)
+addEvent("gtasa:traffic:reportAlert", true)
 
 local TICK_INTERVAL_MS = 1000
 local WP_REQUEST_COOLDOWN_MS = 400
@@ -27,6 +28,7 @@ local STUCK_REPORT_COOLDOWN_MS = 2000
 local STUCK_REPORT_MAX_DIST = 120.0
 local CAMERA_YAW_THROTTLE_MS = 200
 local CAMERA_YAW_TTL_MS = 5000
+local PANIC_SYNC_REFRESH_MIN_MS = 1500
 local SPAWN_Z_OFFSET = GtasaTrafficData.SPAWN_Z_OFFSET or 1.25
 
 local config = {
@@ -36,11 +38,12 @@ local config = {
 
 local nextUnitId = 0
 local spawnPickCursor = 0
-local activeUnits = {}        -- [unitId] = unit
-local trafficVehicles = {}    -- [vehElem] = unit
-local trafficPeds = {}        -- [pedElem] = unit
-local promotedVehicles = {}   -- [vehElem] = true
+local activeUnits = {}         -- [unitId] = unit
+local trafficVehicles = {}     -- [vehElem] = unit
+local trafficPeds = {}         -- [pedElem] = unit
+local promotedVehicles = {}    -- [vehElem] = true
 local stuckReportByClient = {} -- [playerElem] = lastTickMs
+local alertReportByClient = {} -- [playerElem] = { damage = ms, ambient = ms }
 local playerCameraForward = {} -- [playerElem] = { fwdX, fwdY, atMs }
 local tickTimer = nil
 
@@ -156,6 +159,9 @@ local function sendSyncState(unit, fallbackPlayer)
         return false
     end
     local targetPlayer = getElementSyncer(unit.ped)
+    if not isElement(targetPlayer) and isElement(unit.vehicle) then
+        targetPlayer = getElementSyncer(unit.vehicle)
+    end
     if not isElement(targetPlayer) and isElement(fallbackPlayer) then
         targetPlayer = fallbackPlayer
     end
@@ -542,6 +548,11 @@ local function extendUnitWaypoints(unit)
         return {}, unit.lastNodeId, unit.prevNodeId, unit.heading
     end
 
+    if unit.mode == "panic" and isElement(unit.vehicle) then
+        local vx, vy = getElementPosition(unit.vehicle)
+        heading = GtasaTrafficLogic.computePanicPreferredHeading(vx, vy, unit.threatX, unit.threatY, heading)
+    end
+
     local nextSlice = GtasaTrafficLogic.buildWaypointSlice(
         navApi,
         anchorId,
@@ -601,6 +612,34 @@ local function transitionAngryToFlee(unit, threatX, threatY, skipFallback)
     unit.waypoints = {}
     local fallback = (not skipFallback and isElement(prevTarget)) and prevTarget or nil
     sendSyncState(unit, fallback)
+end
+
+local function triggerUnitPanic(unit, threatX, threatY, nowMs, fallbackPlayer, alwaysSync)
+    if not unit or unit.despawning then
+        return false
+    end
+    if unit.mode ~= "cruise" and unit.mode ~= "panic" then
+        return false
+    end
+    if not isElement(unit.vehicle) or not isElement(unit.ped) or isPedDead(unit.ped) then
+        return false
+    end
+    local wasPanic = (unit.mode == "panic")
+    local durationMs = (GtasaTrafficData and GtasaTrafficData.PANIC_DURATION_MS) or 18000
+    unit.mode = "panic"
+    unit.threatX = threatX
+    unit.threatY = threatY
+    unit.panicExpiresAt = nowMs + durationMs
+
+    local shouldSend = (not wasPanic)
+        or (alwaysSync == true)
+        or (unit.lastPanicSyncAt == nil)
+        or ((nowMs - unit.lastPanicSyncAt) >= PANIC_SYNC_REFRESH_MIN_MS)
+    if shouldSend then
+        unit.lastPanicSyncAt = nowMs
+        sendSyncState(unit, fallbackPlayer)
+    end
+    return true
 end
 
 local function spawnTrafficUnit(cluster, spawnNode, navApi)
@@ -741,6 +780,8 @@ local function spawnTrafficUnit(cluster, spawnNode, navApi)
         threatX = nil,
         threatY = nil,
         expiresAt = nil,
+        panicExpiresAt = nil,
+        lastPanicSyncAt = nil,
         maxDist = GtasaTrafficData.ANGRY_MAX_DIST,
         lastWpRequestAt = nil,
         lastStuckReportAt = nil,
@@ -778,6 +819,23 @@ local function trafficTick()
                 local ex, ey = getElementPosition(anchorElem)
                 if GtasaTrafficLogic.shouldDespawn(ex, ey, playerPosList, GtasaTrafficData.DESPAWN_RADIUS) then
                     despawnUnit(unit)
+                elseif unit.mode == "panic" then
+                    if not isElement(unit.ped) or isPedDead(unit.ped) then
+                        unit.mode = "dead"
+                        unit.target = nil
+                        unit.expiresAt = nil
+                        unit.panicExpiresAt = nil
+                        unit.lastPanicSyncAt = nil
+                        unit.threatX = nil
+                        unit.threatY = nil
+                    elseif GtasaTrafficLogic.shouldEndVehiclePanic(unit, nowMs) then
+                        unit.mode = "cruise"
+                        unit.panicExpiresAt = nil
+                        unit.lastPanicSyncAt = nil
+                        unit.threatX = nil
+                        unit.threatY = nil
+                        sendSyncState(unit, nil)
+                    end
                 elseif unit.mode == "fight_melee" then
                     if not isElement(unit.ped) or isPedDead(unit.ped) then
                         unit.mode = "dead"
@@ -984,6 +1042,8 @@ local function handleVehicleEnter(player, seat, _jacked)
     end
 
     local reaction = GtasaTrafficLogic.decideCarjackReaction(config.angry_driver_chance, math.random())
+    unit.panicExpiresAt = nil
+    unit.lastPanicSyncAt = nil
     if reaction == "fight_melee" then
         unit.mode = "fight_melee"
         unit.target = player
@@ -1040,7 +1100,7 @@ local function handleRequestWaypoints(ped)
         return
     end
     local unit = trafficPeds[ped]
-    if not unit or unit.mode ~= "cruise" then
+    if not unit or (unit.mode ~= "cruise" and unit.mode ~= "panic") then
         return
     end
     local pedSynced = getElementSyncer(ped) == client
@@ -1073,7 +1133,7 @@ local function handleReportStuck(ped)
         return
     end
     local unit = trafficPeds[ped]
-    if not unit or unit.mode ~= "cruise" then
+    if not unit or (unit.mode ~= "cruise" and unit.mode ~= "panic") then
         return
     end
     local veh = unit.vehicle
@@ -1156,6 +1216,98 @@ local function handleUpdateCameraYaw(fwdX, fwdY)
     }
 end
 
+local function handleReportAlert(targetElem, alertKind, ax, ay)
+    if not validateRemoteClient(client) then
+        return
+    end
+    if alertKind ~= "damage" and alertKind ~= "gunfire" and alertKind ~= "explosion" then
+        return
+    end
+    local cx, cy = getElementPosition(client)
+    if not isFiniteNumber(cx) or not isFiniteNumber(cy) then
+        return
+    end
+
+    local nowMs = getTickCount()
+    local bucket = (alertKind == "damage") and "damage" or "ambient"
+    local cooldownMs = (alertKind == "damage")
+        and ((GtasaTrafficData and GtasaTrafficData.ALERT_DAMAGE_COOLDOWN_MS) or 350)
+        or ((GtasaTrafficData and GtasaTrafficData.ALERT_AMBIENT_COOLDOWN_MS) or 800)
+    local clientRec = alertReportByClient[client]
+    if type(clientRec) == "table" and clientRec[bucket] ~= nil and (nowMs - clientRec[bucket]) < cooldownMs then
+        return
+    end
+    if type(clientRec) ~= "table" then
+        clientRec = {}
+        alertReportByClient[client] = clientRec
+    end
+    clientRec[bucket] = nowMs
+
+    local maxReportDist = (GtasaTrafficData and GtasaTrafficData.ALERT_MAX_REPORT_DIST) or 120.0
+    local threatX, threatY = cx, cy
+    if alertKind == "explosion" or alertKind == "damage" then
+        local rx = tonumber(ax)
+        local ry = tonumber(ay)
+        if isFiniteNumber(rx) and isFiniteNumber(ry) then
+            local dx = rx - cx
+            local dy = ry - cy
+            if math.sqrt((dx * dx) + (dy * dy)) <= maxReportDist then
+                threatX, threatY = rx, ry
+            end
+        end
+    end
+
+    if alertKind == "damage" then
+        if targetElem == nil then
+            return
+        end
+        local unit = trafficVehicles[targetElem] or trafficPeds[targetElem]
+        if not unit or activeUnits[unit.id] ~= unit or unit.despawning then
+            return
+        end
+        if unit.mode ~= "cruise" and unit.mode ~= "panic" then
+            return
+        end
+        if not isElement(unit.vehicle) then
+            return
+        end
+        local vx, vy = getElementPosition(unit.vehicle)
+        if not isFiniteNumber(vx) or not isFiniteNumber(vy) then
+            return
+        end
+        local cdx = vx - cx
+        local cdy = vy - cy
+        if math.sqrt((cdx * cdx) + (cdy * cdy)) > maxReportDist then
+            return
+        end
+
+        triggerUnitPanic(unit, threatX, threatY, nowMs, client, true)
+
+        local splashRadius = (GtasaTrafficData and GtasaTrafficData.PANIC_RADIUS_DAMAGE_SPLASH) or 30.0
+        for _, other in pairs(activeUnits) do
+            if other ~= unit and not other.despawning and isElement(other.vehicle) then
+                local ox, oy = getElementPosition(other.vehicle)
+                if GtasaTrafficLogic.shouldPanicOnAlert(other.mode, ox, oy, vx, vy, splashRadius) then
+                    triggerUnitPanic(other, threatX, threatY, nowMs, client, false)
+                end
+            end
+        end
+        return
+    end
+
+    local radius = (alertKind == "gunfire")
+        and ((GtasaTrafficData and GtasaTrafficData.PANIC_RADIUS_GUNFIRE) or 45.0)
+        or ((GtasaTrafficData and GtasaTrafficData.PANIC_RADIUS_EXPLOSION) or 85.0)
+    for _, unit in pairs(activeUnits) do
+        if not unit.despawning and isElement(unit.vehicle) then
+            local vx, vy = getElementPosition(unit.vehicle)
+            if GtasaTrafficLogic.shouldPanicOnAlert(unit.mode, vx, vy, threatX, threatY, radius) then
+                triggerUnitPanic(unit, threatX, threatY, nowMs, client, false)
+            end
+        end
+    end
+end
+
 local function handleConfigChanged(key, newValue)
     if key == "traffic_density" and type(newValue) == "number" then
         config.traffic_density = GtasaTrafficData.clamp(newValue, 0, 1)
@@ -1172,6 +1324,8 @@ local function handlePedWasted()
     unit.mode = "dead"
     unit.target = nil
     unit.expiresAt = nil
+    unit.panicExpiresAt = nil
+    unit.lastPanicSyncAt = nil
 end
 
 local function handlePlayerWasted()
@@ -1191,6 +1345,7 @@ local function handlePlayerQuit()
     local gonePlayer = source
     if gonePlayer ~= nil then
         stuckReportByClient[gonePlayer] = nil
+        alertReportByClient[gonePlayer] = nil
         playerCameraForward[gonePlayer] = nil
     end
     local tx, ty = nil, nil
@@ -1268,6 +1423,7 @@ local function stopTrafficSystem()
     trafficVehicles = {}
     trafficPeds = {}
     stuckReportByClient = {}
+    alertReportByClient = {}
     playerCameraForward = {}
 end
 
@@ -1277,6 +1433,7 @@ addEventHandler("onElementStartSync", root, handleElementStartSync)
 addEventHandler("gtasa:traffic:requestWaypoints", resourceRoot, handleRequestWaypoints)
 addEventHandler("gtasa:traffic:reportStuck", resourceRoot, handleReportStuck)
 addEventHandler("gtasa:traffic:updateCameraYaw", resourceRoot, handleUpdateCameraYaw)
+addEventHandler("gtasa:traffic:reportAlert", resourceRoot, handleReportAlert)
 addEventHandler("gtasa:onConfigChanged", root, handleConfigChanged)
 addEventHandler("onPedWasted", root, handlePedWasted)
 addEventHandler("onPlayerWasted", root, handlePlayerWasted)

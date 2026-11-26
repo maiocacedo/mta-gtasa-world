@@ -1,5 +1,5 @@
 -- luacheck: globals root resourceRoot source localPlayer GtasaTrafficData
--- luacheck: globals addEvent addEventHandler triggerServerEvent setTimer killTimer isTimer
+-- luacheck: globals addEvent addEventHandler removeEventHandler triggerServerEvent setTimer killTimer isTimer
 -- luacheck: globals isElement isElementSyncer isElementOnScreen isPedDead getPedOccupiedVehicle
 -- luacheck: globals getVehicleController getVehicleOccupant getElementType
 -- luacheck: globals getElementPosition setElementPosition getElementRotation setElementRotation
@@ -62,6 +62,9 @@ local CAM_YAW_DOT_THRESHOLD = math.cos(math.rad(12))
 local lastCamFwdX = nil
 local lastCamFwdY = nil
 local lastCamSentMs = nil
+local lastVehicleAlertMs = {} -- [veh] = lastMs
+local lastPedAlertMs = {}     -- [ped] = lastMs
+local lastAmbientAlertMs = nil
 
 local function isFinite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -689,7 +692,8 @@ local function checkAndRecoverVehicleGroundSink(veh, state, vx, vy, vz, nowMs)
     return vz
 end
 
-local function updateCruise(ped, state, nowMs, refreshRays)
+local function updateCruise(ped, state, nowMs, refreshRays, isPanic)
+    local panicMode = (isPanic == true) or (state.mode == "panic")
     local veh = getPedOccupiedVehicle(ped)
     if not isElement(veh) then
         releaseRecoverySlot(ped, state)
@@ -705,6 +709,74 @@ local function updateCruise(ped, state, nowMs, refreshRays)
 
     local wps = state.waypoints
     if type(wps) ~= "table" or #wps == 0 then
+        if panicMode then
+            if (nowMs - (state.lastRequestTick or -WAYPOINT_REQUEST_COOLDOWN_MS)) >= WAYPOINT_REQUEST_COOLDOWN_MS then
+                state.lastRequestTick = nowMs
+                triggerServerEvent("gtasa:traffic:requestWaypoints", resourceRoot, ped)
+            end
+            local threatX = tonumber(state.threatX) or vx
+            local threatY = tonumber(state.threatY) or (vy + 1.0)
+            local dx = vx - threatX
+            local dy = vy - threatY
+            if math.abs(dx) < 0.05 and math.abs(dy) < 0.05 then
+                dx = 0
+                dy = -1
+            end
+            local escapeX = vx + (dx * 50.0)
+            local escapeY = vy + (dy * 50.0)
+            local panicKmh = (GtasaTrafficData and GtasaTrafficData.PANIC_TARGET_KMH) or 115.0
+            local baseSteer = GtasaTrafficData.computeSteerAndSpeed(vx, vy, rz, escapeX, escapeY, panicKmh)
+
+            state.stoppedForLight = false
+            state.queuedForLight = false
+            updateHardStuckAnchor(ped, veh, state, vx, vy, vz, false, nowMs)
+
+            if state.recovery ~= nil then
+                if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, nil, baseSteer, nowMs) then
+                    return
+                end
+            end
+
+            local centerHit, leftHit, rightHit = detectObstacles3Ray(veh, vx, vy, vz, rz, nil, speedKmh, nowMs)
+            if speedKmh < 3.0 then
+                if state.recoveryBlockSinceMs == nil or state.recoveryBlockKind ~= "panic" then
+                    state.recoveryBlockSinceMs = nowMs
+                    state.recoveryBlockKind = "panic"
+                    state.recoveryBlockX = vx
+                    state.recoveryBlockY = vy
+                elseif dist2D(vx, vy, state.recoveryBlockX or vx, state.recoveryBlockY or vy) >= 4.0 then
+                    state.recoveryBlockSinceMs = nowMs
+                    state.recoveryBlockX = vx
+                    state.recoveryBlockY = vy
+                end
+                if (nowMs - state.recoveryBlockSinceMs) > RECOVERY_FLEE_TRIGGER_MS then
+                    if tryAcquireRecoverySlot(ped, state, vx, vy, nowMs) then
+                        if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, nil, baseSteer, nowMs) then
+                            return
+                        end
+                    end
+                end
+            elseif speedKmh >= 5.0 then
+                state.recoveryBlockSinceMs = nil
+                state.recoveryBlockKind = nil
+            end
+
+            local steer = baseSteer
+            if centerHit then
+                if not leftHit and rightHit then
+                    steer = 0.75
+                elseif leftHit and not rightHit then
+                    steer = -0.75
+                end
+            end
+            applySteerControls(ped, steer)
+            if type(setPedControlState) == "function" then
+                setPedControlState(ped, "handbrake", false)
+            end
+            setAnalogOrBool(ped, "accelerate", 1.0)
+            setAnalogOrBool(ped, "brake_reverse", 0)
+            return
+        end
         releaseRecoverySlot(ped, state)
         setAnalogOrBool(ped, "accelerate", 0)
         setAnalogOrBool(ped, "brake_reverse", (speedKmh > 2) and 0.5 or 0)
@@ -741,39 +813,47 @@ local function updateCruise(ped, state, nowMs, refreshRays)
         return
     end
 
-    local baseKmh = GtasaTrafficData.speedLevelToKmh(targetWp.speed)
+    local baseKmh = panicMode
+        and ((GtasaTrafficData and GtasaTrafficData.PANIC_TARGET_KMH) or 115.0)
+        or GtasaTrafficData.speedLevelToKmh(targetWp.speed)
     local baseSteer, baseTargetKmh, distToWp = GtasaTrafficData.computeSteerAndSpeed(
         vx, vy, rz,
         targetWp.x, targetWp.y,
         baseKmh
     )
 
-    -- Check native traffic light state when approaching a signalized waypoint
-    local wpId = targetWp.id or targetWp.nodeId
-    if state.lightWaitWpId ~= wpId then
-        state.lightWaitWpId = wpId
-        state.lightWaitSinceMs = nil
-    end
-    local lightState = (type(getTrafficLightState) == "function") and getTrafficLightState() or 0
+    -- Check native traffic light state when approaching a signalized waypoint (skipped in panic mode)
+    local lightState = 0
     local tlPhase = tonumber(targetWp.tl) or 0
-    local lightWaitMs = (state.lightWaitSinceMs ~= nil) and math.max(0, nowMs - state.lightWaitSinceMs) or 0
-    local stoppedForLight = GtasaTrafficData.shouldStopForTrafficLight(lightState, tlPhase, distToWp, lightWaitMs)
-    state.stoppedForLight = stoppedForLight
-    if stoppedForLight then
-        state.queuedForLight = false
-        if state.lightWaitSinceMs == nil then
-            state.lightWaitSinceMs = nowMs
-        end
-        state.stuckSinceMs = nil
-        state.recoveryBlockSinceMs = nil
-        state.recoveryBlockKind = nil
-        releaseRecoverySlot(ped, state)
-        updateHardStuckAnchor(ped, veh, state, vx, vy, vz, true, nowMs)
-        applySteerControls(ped, baseSteer)
-        applyBrakeHoldControls(ped, speedKmh)
-        return
-    else
+    if panicMode then
+        state.stoppedForLight = false
         state.lightWaitSinceMs = nil
+    else
+        local wpId = targetWp.id or targetWp.nodeId
+        if state.lightWaitWpId ~= wpId then
+            state.lightWaitWpId = wpId
+            state.lightWaitSinceMs = nil
+        end
+        lightState = (type(getTrafficLightState) == "function") and getTrafficLightState() or 0
+        local lightWaitMs = (state.lightWaitSinceMs ~= nil) and math.max(0, nowMs - state.lightWaitSinceMs) or 0
+        local stoppedForLight = GtasaTrafficData.shouldStopForTrafficLight(lightState, tlPhase, distToWp, lightWaitMs)
+        state.stoppedForLight = stoppedForLight
+        if stoppedForLight then
+            state.queuedForLight = false
+            if state.lightWaitSinceMs == nil then
+                state.lightWaitSinceMs = nowMs
+            end
+            state.stuckSinceMs = nil
+            state.recoveryBlockSinceMs = nil
+            state.recoveryBlockKind = nil
+            releaseRecoverySlot(ped, state)
+            updateHardStuckAnchor(ped, veh, state, vx, vy, vz, true, nowMs)
+            applySteerControls(ped, baseSteer)
+            applyBrakeHoldControls(ped, speedKmh)
+            return
+        else
+            state.lightWaitSinceMs = nil
+        end
     end
 
     updateHardStuckAnchor(ped, veh, state, vx, vy, vz, false, nowMs)
@@ -786,7 +866,7 @@ local function updateCruise(ped, state, nowMs, refreshRays)
     end
 
     local centerHit, leftHit, rightHit, centerKind, centerElem
-    if refreshRays ~= false or not state.hasRayCache then
+    if panicMode or refreshRays ~= false or not state.hasRayCache then
         centerHit, leftHit, rightHit, centerKind, centerElem = detectObstacles3Ray(
             veh, vx, vy, vz, rz, targetWp, speedKmh, nowMs
         )
@@ -804,7 +884,9 @@ local function updateCruise(ped, state, nowMs, refreshRays)
         centerElem = state.cachedCenterElem
     end
 
-    local queuedForLight = centerHit and isVehicleBlockedAtLight(centerElem, lightState, wps, idx, vx, vy)
+    local queuedForLight = (not panicMode)
+        and centerHit
+        and isVehicleBlockedAtLight(centerElem, lightState, wps, idx, vx, vy)
     state.queuedForLight = queuedForLight
     if queuedForLight then
         state.stuckSinceMs = nil
@@ -831,7 +913,12 @@ local function updateCruise(ped, state, nowMs, refreshRays)
             state.recoveryBlockY = vy
         end
 
-        local triggerMs = (blockKind == "vehicle") and RECOVERY_VEHICLE_TRIGGER_MS or RECOVERY_STATIC_TRIGGER_MS
+        local triggerMs
+        if panicMode then
+            triggerMs = RECOVERY_FLEE_TRIGGER_MS
+        else
+            triggerMs = (blockKind == "vehicle") and RECOVERY_VEHICLE_TRIGGER_MS or RECOVERY_STATIC_TRIGGER_MS
+        end
         if (nowMs - state.recoveryBlockSinceMs) > triggerMs then
             if tryAcquireRecoverySlot(ped, state, vx, vy, nowMs) then
                 if stepTrafficRecovery(ped, veh, state, vx, vy, vz, rz, speedKmh, targetWp, baseSteer, nowMs) then
@@ -1134,7 +1221,9 @@ local function syncTick()
                 local refreshRays = (not useRoundRobin)
                     or (state.recovery ~= nil)
                     or (((cruiseIdx - 1) % 3) == raycastTickPhase)
-                updateCruise(ped, state, nowMs, refreshRays)
+                updateCruise(ped, state, nowMs, refreshRays, false)
+            elseif state.mode == "panic" then
+                updateCruise(ped, state, nowMs, true, true)
             elseif state.mode == "fight_melee" then
                 releaseRecoverySlot(ped, state)
                 updateFightMelee(ped, state, nowMs)
@@ -1175,20 +1264,36 @@ local function handleNpcSyncState(payload)
 
     local prev = syncedPeds[ped]
     local nextMode = payload.mode or "cruise"
+    local prevIsDrive = (prev ~= nil) and (prev.mode == "cruise" or prev.mode == "panic")
+    local nextIsDrive = (nextMode == "cruise" or nextMode == "panic")
+    local keepDrive = prevIsDrive and nextIsDrive
     local keepCruise = (prev ~= nil) and (prev.mode == "cruise") and (nextMode == "cruise")
     local keepFlee = (prev ~= nil) and (prev.mode == "flee") and (nextMode == "flee")
-    local keepRecovery = keepCruise or keepFlee
+    local keepRecovery = keepDrive or keepFlee
     local keepMelee = (prev ~= nil) and (prev.mode == "fight_melee") and (nextMode == "fight_melee")
     if prev ~= nil and not keepRecovery then
         releaseRecoverySlot(ped, prev)
+    end
+    local newWps = type(payload.waypoints) == "table" and payload.waypoints or {}
+    local nextWpIdx = 1
+    if keepDrive and #newWps >= 2 and type(prev.waypoints) == "table" and #prev.waypoints == #newWps then
+        local firstOld = prev.waypoints[1]
+        local lastOld = prev.waypoints[#prev.waypoints]
+        local firstNew = newWps[1]
+        local lastNew = newWps[#newWps]
+        if firstOld and lastOld and firstNew and lastNew
+            and (firstOld.id or firstOld.nodeId) == (firstNew.id or firstNew.nodeId)
+            and (lastOld.id or lastOld.nodeId) == (lastNew.id or lastNew.nodeId) then
+            nextWpIdx = math.min(prev.waypointIndex or 1, #newWps)
+        end
     end
     local initialHp = (type(getElementHealth) == "function") and getElementHealth(ped) or nil
     syncedPeds[ped] = {
         ped = ped,
         vehicle = payload.vehicle,
         mode = nextMode,
-        waypoints = type(payload.waypoints) == "table" and payload.waypoints or {},
-        waypointIndex = 1,
+        waypoints = newWps,
+        waypointIndex = nextWpIdx,
         target = payload.target,
         threatX = payload.threatX,
         threatY = payload.threatY,
@@ -1198,25 +1303,25 @@ local function handleNpcSyncState(payload)
         lastHealth = (keepMelee and prev.lastHealth ~= nil) and prev.lastHealth or initialHp,
         requestedRefreshForId = nil,
         lastRequestTick = prev and prev.lastRequestTick or nil,
-        anchorX = keepCruise and prev.anchorX or nil,
-        anchorY = keepCruise and prev.anchorY or nil,
-        anchorSinceMs = keepCruise and prev.anchorSinceMs or nil,
-        lastStuckReportTick = keepCruise and prev.lastStuckReportTick or nil,
-        reverseUntilMs = keepCruise and prev.reverseUntilMs or nil,
-        reverseSteer = keepCruise and prev.reverseSteer or nil,
-        reverseAttempts = keepCruise and prev.reverseAttempts or 0,
-        lastReverseSteer = keepCruise and prev.lastReverseSteer or nil,
-        stuckSinceMs = keepCruise and prev.stuckSinceMs or nil,
+        anchorX = keepDrive and prev.anchorX or nil,
+        anchorY = keepDrive and prev.anchorY or nil,
+        anchorSinceMs = keepDrive and prev.anchorSinceMs or nil,
+        lastStuckReportTick = keepDrive and prev.lastStuckReportTick or nil,
+        reverseUntilMs = keepDrive and prev.reverseUntilMs or nil,
+        reverseSteer = keepDrive and prev.reverseSteer or nil,
+        reverseAttempts = keepDrive and prev.reverseAttempts or 0,
+        lastReverseSteer = keepDrive and prev.lastReverseSteer or nil,
+        stuckSinceMs = keepDrive and prev.stuckSinceMs or nil,
         lightWaitWpId = keepCruise and prev.lightWaitWpId or nil,
         lightWaitSinceMs = keepCruise and prev.lightWaitSinceMs or nil,
         stoppedForLight = keepCruise and (prev.stoppedForLight == true) or false,
         queuedForLight = keepCruise and (prev.queuedForLight == true) or false,
-        cachedCenterHit = keepCruise and prev.cachedCenterHit or false,
-        cachedLeftHit = keepCruise and prev.cachedLeftHit or false,
-        cachedRightHit = keepCruise and prev.cachedRightHit or false,
-        cachedCenterKind = keepCruise and prev.cachedCenterKind or nil,
-        cachedCenterElem = keepCruise and prev.cachedCenterElem or nil,
-        hasRayCache = keepCruise and prev.hasRayCache or false,
+        cachedCenterHit = keepDrive and prev.cachedCenterHit or false,
+        cachedLeftHit = keepDrive and prev.cachedLeftHit or false,
+        cachedRightHit = keepDrive and prev.cachedRightHit or false,
+        cachedCenterKind = keepDrive and prev.cachedCenterKind or nil,
+        cachedCenterElem = keepDrive and prev.cachedCenterElem or nil,
+        hasRayCache = keepDrive and prev.hasRayCache or false,
         wasLocalSync = prev and (prev.wasLocalSync == true) or false,
         recovery = keepRecovery and prev.recovery or nil,
         recoveryBlockSinceMs = keepRecovery and prev.recoveryBlockSinceMs or nil,
@@ -1228,10 +1333,74 @@ local function handleNpcSyncState(payload)
     }
 end
 
-local function handleClientPedDamage(_attacker, _weapon, _bodypart, loss)
+local function isPlayerAttributableDamage(attacker, weapon)
+    if isElement(attacker) and type(getElementType) == "function" then
+        local et = getElementType(attacker)
+        if et == "player" then
+            return true
+        end
+        if et == "vehicle" then
+            local driver = getVehicleDriverPed(attacker)
+            if isElement(driver) and getElementType(driver) == "player" then
+                return true
+            end
+        end
+    end
+    if type(weapon) == "number" and weapon >= 16 and weapon <= 39 then
+        return true
+    end
+    return false
+end
+
+local function handleClientVehicleDamage(attacker, weapon, loss)
+    if not isElement(localPlayer) then
+        return
+    end
+    local veh = source
+    if not isElement(veh) then
+        return
+    end
+    local numLoss = tonumber(loss) or 0
+    if numLoss < 2.0 then
+        return
+    end
+    if not isPlayerAttributableDamage(attacker, weapon) then
+        return
+    end
+    local driver = getVehicleDriverPed(veh)
+    local state = driver and syncedPeds[driver] or nil
+    if not state then
+        for p, st in pairs(syncedPeds) do
+            if st.vehicle == veh and isElement(p) and not isPedDead(p) then
+                state = st
+                break
+            end
+        end
+    end
+    if not state or (state.mode ~= "cruise" and state.mode ~= "panic") then
+        return
+    end
+    local nowMs = getTickCount()
+    local cdMs = (GtasaTrafficData and GtasaTrafficData.ALERT_DAMAGE_COOLDOWN_MS) or 350
+    local lastSent = lastVehicleAlertMs[veh]
+    if lastSent ~= nil and (nowMs - lastSent) < cdMs then
+        return
+    end
+    lastVehicleAlertMs[veh] = nowMs
+    local ax, ay
+    if isElement(attacker) then
+        ax, ay = getElementPosition(attacker)
+    end
+    if not isFinite(ax) or not isFinite(ay) then
+        ax, ay = getElementPosition(veh)
+    end
+    triggerServerEvent("gtasa:traffic:reportAlert", resourceRoot, veh, "damage", ax, ay)
+end
+
+local function handleClientPedDamage(attacker, weapon, _bodypart, loss)
     local ped = source
     local state = syncedPeds[ped]
-    if not state or state.mode ~= "fight_melee" then
+    if not state then
         return
     end
     if not isElement(ped) or isPedDead(ped) then
@@ -1242,14 +1411,84 @@ local function handleClientPedDamage(_attacker, _weapon, _bodypart, loss)
         return
     end
     local nowMs = getTickCount()
-    local staggerMs = (GtasaTrafficData and GtasaTrafficData.MELEE_STAGGER_MS) or 750
-    state.staggerUntilMs = nowMs + staggerMs
-    if type(getElementHealth) == "function" then
-        local curHp = getElementHealth(ped)
-        if type(curHp) == "number" then
-            state.lastHealth = math.max(0, curHp - numLoss)
+    if state.mode == "fight_melee" then
+        local staggerMs = (GtasaTrafficData and GtasaTrafficData.MELEE_STAGGER_MS) or 750
+        state.staggerUntilMs = nowMs + staggerMs
+        if type(getElementHealth) == "function" then
+            local curHp = getElementHealth(ped)
+            if type(curHp) == "number" then
+                state.lastHealth = math.max(0, curHp - numLoss)
+            end
         end
+        return
     end
+    if (state.mode == "cruise" or state.mode == "panic") and numLoss >= 1.0 then
+        if not isElement(localPlayer) then
+            return
+        end
+        if not isPlayerAttributableDamage(attacker, weapon) then
+            return
+        end
+        local cdMs = (GtasaTrafficData and GtasaTrafficData.ALERT_DAMAGE_COOLDOWN_MS) or 350
+        local lastSent = lastPedAlertMs[ped]
+        if lastSent ~= nil and (nowMs - lastSent) < cdMs then
+            return
+        end
+        lastPedAlertMs[ped] = nowMs
+        local ax, ay
+        if isElement(attacker) then
+            ax, ay = getElementPosition(attacker)
+        end
+        if not isFinite(ax) or not isFinite(ay) then
+            ax, ay = getElementPosition(ped)
+        end
+        triggerServerEvent("gtasa:traffic:reportAlert", resourceRoot, ped, "damage", ax, ay)
+    end
+end
+
+local function handleClientPlayerWeaponFire(weapon)
+    if not isElement(localPlayer) or source ~= localPlayer then
+        return
+    end
+    local w = tonumber(weapon)
+    if not w or w < 22 or w > 38 then
+        return
+    end
+    local nowMs = getTickCount()
+    local cdMs = (GtasaTrafficData and GtasaTrafficData.ALERT_AMBIENT_COOLDOWN_MS) or 800
+    if lastAmbientAlertMs ~= nil and (nowMs - lastAmbientAlertMs) < cdMs then
+        return
+    end
+    local px, py = getElementPosition(localPlayer)
+    if not isFinite(px) or not isFinite(py) then
+        return
+    end
+    lastAmbientAlertMs = nowMs
+    triggerServerEvent("gtasa:traffic:reportAlert", resourceRoot, nil, "gunfire", px, py)
+end
+
+local function handleClientExplosion(x, y, _z)
+    if not isElement(localPlayer) then
+        return
+    end
+    if not isFinite(x) or not isFinite(y) then
+        return
+    end
+    local lpx, lpy = getElementPosition(localPlayer)
+    if not isFinite(lpx) or not isFinite(lpy) then
+        return
+    end
+    local maxDist = (GtasaTrafficData and GtasaTrafficData.ALERT_MAX_REPORT_DIST) or 120.0
+    if dist2D(lpx, lpy, x, y) > maxDist then
+        return
+    end
+    local nowMs = getTickCount()
+    local cdMs = (GtasaTrafficData and GtasaTrafficData.ALERT_AMBIENT_COOLDOWN_MS) or 800
+    if lastAmbientAlertMs ~= nil and (nowMs - lastAmbientAlertMs) < cdMs then
+        return
+    end
+    lastAmbientAlertMs = nowMs
+    triggerServerEvent("gtasa:traffic:reportAlert", resourceRoot, nil, "explosion", x, y)
 end
 
 local function handleClientElementDestroy()
@@ -1266,6 +1505,12 @@ local function handleClientElementDestroy()
     if stationaryVehicles[source] ~= nil then
         stationaryVehicles[source] = nil
     end
+    if lastVehicleAlertMs[source] ~= nil then
+        lastVehicleAlertMs[source] = nil
+    end
+    if lastPedAlertMs[source] ~= nil then
+        lastPedAlertMs[source] = nil
+    end
 end
 
 local function startClientSync()
@@ -1274,7 +1519,8 @@ local function startClientSync()
     end
 end
 
-local function stopClientSync()
+local stopClientSync
+stopClientSync = function()
     if isTimer(syncTimer) then
         killTimer(syncTimer)
         syncTimer = nil
@@ -1288,13 +1534,30 @@ local function stopClientSync()
     syncedPeds = {}
     stationaryVehicles = {}
     activeRecoveryPeds = {}
+    lastVehicleAlertMs = {}
+    lastPedAlertMs = {}
+    lastAmbientAlertMs = nil
     lastCamFwdX = nil
     lastCamFwdY = nil
     lastCamSentMs = nil
+
+    if type(removeEventHandler) == "function" then
+        removeEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)
+        removeEventHandler("onClientVehicleDamage", resourceRoot, handleClientVehicleDamage)
+        removeEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
+        removeEventHandler("onClientPlayerWeaponFire", root, handleClientPlayerWeaponFire)
+        removeEventHandler("onClientExplosion", root, handleClientExplosion)
+        removeEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
+        removeEventHandler("onClientResourceStart", resourceRoot, startClientSync)
+        removeEventHandler("onClientResourceStop", resourceRoot, stopClientSync)
+    end
 end
 
 addEventHandler("gtasa:npcSyncState", resourceRoot, handleNpcSyncState)
+addEventHandler("onClientVehicleDamage", resourceRoot, handleClientVehicleDamage)
 addEventHandler("onClientPedDamage", resourceRoot, handleClientPedDamage)
+addEventHandler("onClientPlayerWeaponFire", root, handleClientPlayerWeaponFire)
+addEventHandler("onClientExplosion", root, handleClientExplosion)
 addEventHandler("onClientElementDestroy", root, handleClientElementDestroy)
 addEventHandler("onClientResourceStart", resourceRoot, startClientSync)
 addEventHandler("onClientResourceStop", resourceRoot, stopClientSync)

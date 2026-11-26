@@ -119,6 +119,10 @@ local function clearAllCopControls(ped)
     if not isElement(ped) then
         return
     end
+    local st = syncedCops[ped]
+    if st then
+        st.lastSteer = nil
+    end
     clearVehicleControls(ped)
     clearFootControls(ped)
     if type(setPedDoingGangDriveby) == "function" then
@@ -361,10 +365,11 @@ local function scanContextSteeringDangers(veh, vx, vy, vz, anglesDeg, rayLen, ta
 
     local n = #anglesDeg
     local anyObstacle = false
-    local frontClearDist = rayLen
+    local frontClearDist = GtasaPoliceData.computeContextRayLengthForAngle(0.0, rayLen)
 
     for i = 1, n do
         local angDeg = anglesDeg[i]
+        local thisRayLen = GtasaPoliceData.computeContextRayLengthForAngle(angDeg, rayLen)
         local rad = math.rad(angDeg)
         local c = math.cos(rad)
         local s = math.sin(rad)
@@ -376,18 +381,18 @@ local function scanContextSteeringDangers(veh, vx, vy, vz, anglesDeg, rayLen, ta
         local sx = ox + (dirX * startDist)
         local sy = oy + (dirY * startDist)
         local sz = oz + (dirZ * startDist)
-        local ex = ox + (dirX * rayLen)
-        local ey = oy + (dirY * rayLen)
-        local ez = oz + (dirZ * rayLen)
+        local ex = ox + (dirX * thisRayLen)
+        local ey = oy + (dirY * thisRayLen)
+        local ez = oz + (dirZ * thisRayLen)
 
         local hitDist = castObstacleRayHitDist(veh, sx, sy, sz, ex, ey, ez, targetSet, checkPeds, ox, oy, oz)
-        local danger = GtasaPoliceData.computeRayDanger(hitDist, startDist, rayLen)
+        local danger = GtasaPoliceData.computeRayDanger(hitDist, startDist, thisRayLen)
         scratchRawDangers[i] = danger
         if danger > 0.0 then
             anyObstacle = true
         end
         if angDeg == 0 then
-            frontClearDist = hitDist or rayLen
+            frontClearDist = hitDist or thisRayLen
         end
     end
     for i = n + 1, #scratchRawDangers do
@@ -946,7 +951,8 @@ local function updateVehiclePursuit(
         baseTargetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, baseTargetKmh)
     end
 
-    -- Dynamic LOD for Context Steering (7 rays near/obstructed/unstuck, 3 rays >100m or >=3 clear straight ticks)
+    -- Dynamic LOD for Context Steering (full 7-ray fan whenever <=100m, obstacle detected, or in unstuck;
+    -- 3-ray LOD only for distant cruisers >100m without obstacles/unstuck)
     local distToLocal = 0.0
     if isElement(localPlayer) then
         local lpx, lpy = getElementPosition(localPlayer)
@@ -961,11 +967,7 @@ local function updateVehiclePursuit(
     end
 
     local inUnstuck = (st.unstuckFsm ~= nil and st.unstuckFsm.state ~= "DRIVE")
-    local useFullRays = (not st.isDistantLod)
-        and ((st.clearTicks or 0) < GtasaPoliceData.CONTEXT_LOD_CLEAR_TICKS)
-    if st.lastHadObstacle or inUnstuck then
-        useFullRays = true
-    end
+    local useFullRays = (not st.isDistantLod) or st.lastHadObstacle or inUnstuck
     local anglesDeg = useFullRays
         and GtasaPoliceData.CONTEXT_RAY_ANGLES_FULL
         or GtasaPoliceData.CONTEXT_RAY_ANGLES_LOD
@@ -1021,28 +1023,43 @@ local function updateVehiclePursuit(
         driveMode = "reverse"
         targetKmh = 0.0
     elseif fsmOut.mode == "pivot" then
-        steer = fsmOut.steer
-        driveMode = "drive"
-        targetKmh = fsmOut.targetKmh
-        if protectOnFootTarget then
-            targetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, targetKmh)
+        if cs.allBlocked then
+            steer = cs.steer
+            driveMode = "brake"
+            targetKmh = 0.0
+        elseif frontClearDist < 5.0 then
+            steer = cs.steer
+            driveMode = "drive"
+            targetKmh = fsmOut.targetKmh * GtasaPoliceData.clamp(cs.frontClearRatio, 0.35, 1.0)
+            if protectOnFootTarget then
+                targetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, targetKmh)
+            end
+        else
+            steer = fsmOut.steer
+            driveMode = "drive"
+            targetKmh = fsmOut.targetKmh
+            if protectOnFootTarget then
+                targetKmh = GtasaPoliceData.computeOnFootApproachSpeed(distToTarget, targetKmh)
+            end
         end
     elseif cs.allBlocked then
         steer = cs.steer
         driveMode = "brake"
         targetKmh = 0.0
     else
-        steer = cs.steer
+        local frontalDanger = cs.maxFrontalDanger or (1.0 - (cs.frontClearRatio or 1.0))
+        steer = GtasaPoliceData.smoothSteer(st.lastSteer, cs.steer, frontalDanger)
         driveMode = "drive"
         targetKmh = cs.targetKmh
         if isRammingClose then
             targetKmh = math.max(cs.targetKmh, baseTargetKmh * 0.85)
         end
     end
+    st.lastSteer = steer
 
     if steer > 0 then
-        setAnalogOrBool(ped, "vehicle_left", steer)
         setAnalogOrBool(ped, "vehicle_right", 0)
+        setAnalogOrBool(ped, "vehicle_left", steer)
     elseif steer < 0 then
         setAnalogOrBool(ped, "vehicle_left", 0)
         setAnalogOrBool(ped, "vehicle_right", -steer)
@@ -1705,6 +1722,7 @@ local function handlePoliceSyncState(payload)
         clearTicks = prev and prev.clearTicks or 0,
         lastHadObstacle = prev and prev.lastHadObstacle or false,
         isDistantLod = prev and prev.isDistantLod or false,
+        lastSteer = prev and prev.lastSteer or nil,
         lastGroundCheckMs = prev and prev.lastGroundCheckMs or nil,
         lastGroundLiftMs = prev and prev.lastGroundLiftMs or nil,
     }

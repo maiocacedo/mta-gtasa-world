@@ -5148,9 +5148,11 @@ describe("gtasa_police :: client Syncer controller", function()
                 "blocked bumper corridor ray must prevent DIRECT_PURSUIT and keep PATH_FOLLOW"
             )
 
-            -- Same elevation with clear corridor -> switches to DIRECT_PURSUIT straight North (steer == 0)
+            -- Same elevation with clear corridor -> switches to DIRECT_PURSUIT straight North (smooths back to 0)
             mock.setProcessLineOfSightHandler(function() return false end)
-            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            for _ = 1, 3 do
+                mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            end
             assert_near(analogControls[copDriver]["vehicle_left"] or 0, 0, 1e-4)
             assert_near(analogControls[copDriver]["vehicle_right"] or 0, 0, 1e-4)
             mock.setProcessLineOfSightHandler(nil)
@@ -5321,17 +5323,25 @@ describe("gtasa_police :: client Syncer controller", function()
                 "gtasa:policeSyncState refresh must preserve unstuckFsm in REVERSE_COMMIT"
             )
 
-            -- Rear wall appears at 1.5m (< 2.5m) while front is STILL blocked (< 7.5m) -> aborts reverse via rear ray!
+            -- Rear wall appears at 1.5m (< 2.5m) while front is STILL fully blocked -> aborts reverse into PIVOT_EXIT,
+            -- and because cs.allBlocked == true, ray-guided PIVOT_EXIT brakes instead of ramming blind into the wall!
             rearHitDist = 1.5
             blockFront = true
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
-            assert_near(analogControls[cop]["accelerate"] or 0, 1.0, 1e-4, "rear <2.5m must abort into PIVOT_EXIT")
+            assert_near(
+                analogControls[cop]["accelerate"] or 0,
+                0,
+                1e-4,
+                "PIVOT_EXIT with cs.allBlocked must brake instead of ramming blind into the wall"
+            )
+            assert_near(analogControls[cop]["brake_reverse"] or 0, 0, 1e-4, "stopped brake hold must not reverse")
 
-            -- In PIVOT_EXIT (front cleared during pivot), rear ray must NOT be cast!
+            -- Once front clears during PIVOT_EXIT: accelerates smoothly and rear ray is NOT cast!
             blockFront = false
             rearHitDist = nil
             rearRayCount = 0
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[cop]["accelerate"] or 0, 1.0, 1e-4, "clear PIVOT_EXIT must accelerate out")
             assert_eq(rearRayCount, 0, "rear ray must NOT be cast during PIVOT_EXIT")
 
             -- Frontal wall blocks again during PIVOT_EXIT -> 2nd REVERSE_COMMIT triggers reportStuckReplan!
@@ -5352,7 +5362,7 @@ describe("gtasa_police :: client Syncer controller", function()
         end
     )
 
-    it("[W1-3] applies Context Steering Dynamic LOD (3 rays >100m or >=3 clear ticks; 7 rays <90m with obstacle)",
+    it("[W1-3 / Spec A2] keeps 7-ray fan <=100m even after 3+ clear ticks; uses 3-ray LOD only >100m without obstacles",
         function()
             local syncerMap = {}
             local tickRayCount = 0
@@ -5399,37 +5409,33 @@ describe("gtasa_police :: client Syncer controller", function()
                 waypoints = {},
             })
 
-            -- 1) Near (<90m) with obstacle -> 7 rays
+            -- 1) Near (<=100m) with obstacle -> 7 rays
             tickRayCount = 0
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
-            assert_eq(tickRayCount, 7, "near (<90m) with obstacle must use 7-ray Context Steering")
+            assert_eq(tickRayCount, 7, "near (<=100m) with obstacle must use 7-ray Context Steering")
 
-            -- 2) Clear straight for 3 ticks -> drops to 3-ray LOD on 4th tick!
+            -- 2) Clear straight for 5 ticks while still <=100m -> MUST KEEP full 7-ray fan (NO near-player blind LOD!)
             obstaclePresent = false
-            for _ = 1, 3 do
+            for _ = 1, 5 do
                 tickRayCount = 0
                 mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+                assert_eq(tickRayCount, 7, "near (<=100m) cruiser must keep full 7-ray fan even after 3+ clear ticks")
             end
+
+            -- 3) Distant (>100m from localPlayer) with clear road -> 3-ray LOD!
+            setElementPosition(localPlayer, 100, 230, 13.5) -- 128m away (> 100m)
+            setElementPosition(cruiser, 100, 102, 13.5) -- moving forward (>=1.5m) so Unstuck FSM stays in DRIVE
+            setElementPosition(cop, 100, 102, 13.5)
             tickRayCount = 0
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
-            assert_eq(tickRayCount, 3, "after 3 clear straight ticks, Context Steering must drop to 3-ray LOD")
+            assert_eq(tickRayCount, 3, "unit >100m from localPlayer without obstacles must use 3-ray LOD")
 
-            -- 3) Obstacle reappears -> expands back to 7 rays on the next tick!
+            -- 4) Obstacle reappears while distant -> expands back to 7 rays on the next tick!
             obstaclePresent = true
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- detects obstacle on 3-ray scan
             tickRayCount = 0
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- expands to 7 rays
-            assert_eq(tickRayCount, 7, "obstacle detection must expand back to 7 rays")
-
-            -- 4) Distant (>100m from localPlayer) with clear road -> 3-ray LOD!
-            obstaclePresent = false
-            setElementPosition(localPlayer, 100, 230, 13.5) -- 128m away (> 100m)
-            setElementPosition(cruiser, 100, 102, 13.5) -- moving forward (>=1.5m) so Unstuck FSM stays in DRIVE
-            setElementPosition(cop, 100, 102, 13.5)
-            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- clears lastHadObstacle
-            tickRayCount = 0
-            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
-            assert_eq(tickRayCount, 3, "unit >100m from localPlayer without obstacles must use 3-ray LOD")
+            assert_eq(tickRayCount, 7, "obstacle detection must expand back to 7 rays even when distant")
             mock.setProcessLineOfSightHandler(nil)
         end
     )
@@ -5505,6 +5511,7 @@ describe("gtasa_police :: client Syncer controller", function()
                 end
                 return false
             end)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             assert_true(
                 (analogControls[cop]["vehicle_left"] or 0) > 0.5,
@@ -6224,7 +6231,9 @@ describe("gtasa_police :: client Syncer controller", function()
         -- Move suspect to 25m North (< 35m) with clear Driveable LOS -> INTERCEPTOR converges directly North!
         setElementPosition(suspectCar, 100, 125, 13.5)
         setElementPosition(suspect, 100, 125, 13.5)
-        mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+        for _ = 1, 3 do
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+        end
         assert_near(
             analogControls[cop]["vehicle_left"] or 0,
             0,
@@ -6406,9 +6415,16 @@ describe("gtasa_police :: client Syncer controller", function()
             )
             assert_near(analogControls[cop]["vehicle_left"] or 0, 0, 1e-4)
 
-            -- Advance to (100, 104) -> 7m from wp1 (< 9m): now skips wp1 and turns East (vehicle_right > 0.5)!
+            -- Advance to (100, 104) -> 7m from wp1 (< 9m): skips wp1 and smoothly turns East (vehicle_right)!
             setElementPosition(cruiser, 100, 104, 13.5)
             setElementPosition(cop, 100, 104, 13.5)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[cop]["vehicle_right"] or 0,
+                GtasaPoliceData.CONTEXT_STEER_SLEW_NORMAL,
+                1e-4,
+                "first tick into East turn must apply smoothSteer normal slew"
+            )
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             assert_true(
                 (analogControls[cop]["vehicle_right"] or 0) > 0.5,
@@ -6988,13 +7004,14 @@ describe("gtasa_police :: client Syncer controller", function()
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- STUCK_CHECK
             mock.advanceTime(600) -- past 500ms confirm -> REVERSE_COMMIT
 
-            -- Back up 3.8m so FSM transitions to PIVOT_EXIT, clear frontal obstacle, set speed = 42 km/h
-            -- (below UNSTUCK_PIVOT_KMH=55, but ABOVE computeOnFootApproachSpeed(23, 55) ~ 30.1 km/h!)
+            -- Back up 4.0m so FSM transitions to PIVOT_EXIT (frontClear >= 8.0m & revDist >= 2.6m),
+            -- clear frontal obstacle, set speed = 30.5 km/h
+            -- (below UNSTUCK_PIVOT_KMH=32, but ABOVE computeOnFootApproachSpeed(23, 32) ~ 28.31 km/h!)
             blockFront = false
             setElementPosition(cruiserPivot, 300, 296.0, 13.5) -- 27m from suspect (y=323); move suspect to y=319 (23m)
             setElementPosition(copPivot, 300, 296.0, 13.5)
             setElementPosition(footSuspect, 300, 319.0, 13.5) -- 23m away (> 22m dismount!)
-            setElementVelocity(cruiserPivot, 0, 42.0 / 180.0, 0) -- 42 km/h: < 55 pivot speed, > 30.1 on-foot cap!
+            setElementVelocity(cruiserPivot, 0, 30.5 / 180.0, 0) -- 30.5 km/h: < 32 pivot speed, > 28.31 on-foot cap!
             mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
             assert_near(
                 analogControls[copPivot]["accelerate"] or 0,
@@ -7004,8 +7021,271 @@ describe("gtasa_police :: client Syncer controller", function()
             )
             assert_true(
                 (analogControls[copPivot]["brake_reverse"] or 0) >= 0.35,
-                "B2 polish: PIVOT_EXIT exceeding on-foot approach cap must brake instead of accelerating to 55 km/h"
+                "B2 polish: PIVOT_EXIT exceeding on-foot approach cap must brake instead of accelerating to 32 km/h"
             )
+
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[Spec A2] ray-guides PIVOT_EXIT away from close frontal walls (<5.0m) and brakes on allBlocked",
+        function()
+            local controls = {}
+            local analogControls = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalA2Pivot", "SERA2PV", { pos = { 400, 400, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function(ped, ctrl, val)
+                controls[ped] = controls[ped] or {}
+                controls[ped][ctrl] = val
+                return true
+            end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+                return true
+            end
+            _G.isLineOfSightClear = function() return true end
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            local suspect = mock.createPlayer("A2PivotSuspect", "SERA2PS", { pos = { 400, 460, 13.5 } })
+            local suspectCar = createVehicle(411, 400, 460, 13.5, 0, 0, 0)
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+
+            local cruiser = createVehicle(596, 400, 400, 13.5, 0, 0, 0) -- Facing North
+            local cop = createPed(280, 400, 400, 13.5)
+            warpPedIntoVehicle(cop, cruiser, 0)
+            syncerMap[cruiser] = true
+
+            local scenario = "all_blocked"
+            local rearHitDist = nil
+            mock.setProcessLineOfSightHandler(function(sx, sy, sz, ex, ey, ez)
+                -- Ignore vertical ground-sink probe
+                if math.abs(ex - sx) < 1e-4 and math.abs(ey - sy) < 1e-4 and sz > ez then
+                    return false
+                end
+                -- Rear ray (facing North: ey < sy)
+                if ey < sy then
+                    if rearHitDist ~= nil then
+                        return true, sx, sy - rearHitDist, sz, nil, 0, 1, 0
+                    end
+                    return false
+                end
+                if scenario == "all_blocked" then
+                    return true, sx, sy + 0.6, sz, nil, 0, -1, 0
+                elseif scenario == "close_front_left_open" then
+                    -- Block center (0 deg) and right (-18..-78 => ex > sx) at 3.5m (< 5.0m), leave left clear!
+                    if (ex - sx) >= -0.3 then
+                        return true, sx, sy + 1.4, sz, nil, 0, -1, 0
+                    end
+                    return false
+                end
+                return false
+            end)
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop,
+                vehicle = cruiser,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+
+            -- Enter STUCK_CHECK -> REVERSE_COMMIT
+            setElementVelocity(cruiser, 0, 0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            mock.advanceTime(600)
+            assert_near(analogControls[cop]["brake_reverse"] or 0, 1.0, 1e-4, "must enter REVERSE_COMMIT")
+
+            -- 1) Abort reverse via rear wall while ALL forward rays are still blocked -> PIVOT_EXIT must BRAKE!
+            rearHitDist = 1.5
+            scenario = "all_blocked"
+            setElementVelocity(cruiser, 0, 20.0 / 180.0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(analogControls[cop]["accelerate"] or 0, 0, 1e-4, "allBlocked PIVOT_EXIT must NOT accelerate")
+            assert_near(analogControls[cop]["brake_reverse"] or 0, 0.8, 1e-4, "moving allBlocked PIVOT_EXIT must brake")
+
+            -- 2) Start a fresh cruiser to test PIVOT_EXIT with a close frontal wall (<5.0m) and open LEFT side:
+            local cruiser2 = createVehicle(596, 420, 400, 13.5, 0, 0, 0)
+            local cop2 = createPed(280, 420, 400, 13.5)
+            warpPedIntoVehicle(cop2, cruiser2, 0)
+            syncerMap[cruiser] = false
+            syncerMap[cruiser2] = true
+            rearHitDist = nil
+            scenario = "all_blocked"
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop2,
+                vehicle = cruiser2,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                waypoints = {},
+            })
+            setElementVelocity(cruiser2, 0, 0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS) -- STUCK_CHECK
+            mock.advanceTime(600) -- REVERSE_COMMIT
+
+            -- Transition into PIVOT_EXIT (backed up 5.2m) while wall is 3.5m (< 5.0m) on center+right, LEFT is open!
+            scenario = "close_front_left_open"
+            setElementPosition(cruiser2, 420, 394.8, 13.5)
+            setElementPosition(cop2, 420, 394.8, 13.5)
+            -- Speed = 25 km/h (< 32 km/h full pivot, but > scaled pivot ~11.2 km/h because frontClearRatio ~ 0.24)
+            setElementVelocity(cruiser2, 0, 25.0 / 180.0, 0)
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop2]["vehicle_left"] or 0) > 0.5,
+                "PIVOT_EXIT with <5.0m frontal wall must steer via cs.steer toward open left side"
+            )
+            assert_near(
+                analogControls[cop2]["accelerate"] or 0,
+                0,
+                1e-4,
+                "PIVOT_EXIT with <5.0m frontal wall must scale targetKmh down by frontClearRatio"
+            )
+            mock.setProcessLineOfSightHandler(nil)
+        end
+    )
+
+    it("[Spec A2-Fix B1/B3] skips passed wp1 on sync refresh, flips steer on side obstacle, and clears opposite first",
+        function()
+            local analogControls = {}
+            local steerCallLog = {}
+            local syncerMap = {}
+
+            _G.localPlayer = mock.createPlayer("LocalA2Fix", "SERA2FX", { pos = { 100, 112, 13.5 } })
+            _G.isElementSyncer = function(el) return syncerMap[el] == true end
+            _G.setPedControlState = function() return true end
+            _G.setPedAnalogControlState = function(ped, ctrl, val)
+                analogControls[ped] = analogControls[ped] or {}
+                analogControls[ped][ctrl] = val
+                if ctrl == "vehicle_left" or ctrl == "vehicle_right" then
+                    steerCallLog[ped] = steerCallLog[ped] or {}
+                    steerCallLog[ped][#steerCallLog[ped] + 1] = { ctrl = ctrl, val = val }
+                end
+                return true
+            end
+            _G.isLineOfSightClear = function() return false end
+            mock.setProcessLineOfSightHandler(function() return false end)
+
+            addEvent("gtasa:police:reportLOS", true)
+            addEvent("gtasa:police:reportStuckReplan", true)
+
+            GtasaPoliceData = nil
+            GtasaPoliceClient = nil
+            dofile(DATA_PATH)
+            dofile(CLIENT_PATH)
+
+            -- 1) B1: Cruiser at (100, 112) facing North on wp1=(100,100) -> wp2=(100,150)
+            -- Even though wp1 is closer (12m < 38m), segment progress > 0 must advance to wp2 (no backward U-turn!)
+            local suspect = mock.createPlayer("A2FixSuspect", "SERA2FS", { pos = { 100, 260, 13.5 } })
+            local cruiser1 = createVehicle(596, 100, 112, 13.5, 0, 0, 0) -- Facing North
+            local cop1 = createPed(280, 100, 112, 13.5)
+            warpPedIntoVehicle(cop1, cruiser1, 0)
+            syncerMap[cruiser1] = true
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop1,
+                vehicle = cruiser1,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "SEARCH",
+                lkpX = 100,
+                lkpY = 150,
+                lkpZ = 13.5,
+                waypoints = {
+                    { id = 1, x = 100, y = 100, z = 13.5 },
+                    { id = 2, x = 100, y = 150, z = 13.5 },
+                },
+            })
+
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_near(
+                analogControls[cop1]["vehicle_left"] or 0,
+                0,
+                1e-4,
+                "B1: cruiser already past wp1 along wp1->wp2 must drive straight toward wp2 (no left U-turn)"
+            )
+            assert_near(
+                analogControls[cop1]["vehicle_right"] or 0,
+                0,
+                1e-4,
+                "B1: cruiser already past wp1 along wp1->wp2 must drive straight toward wp2 (no right U-turn)"
+            )
+            assert_near(analogControls[cop1]["accelerate"] or 0, 1.0, 1e-4)
+
+            -- 2) B3 + clear-opposite-first ordering:
+            -- Tick 1: Cruiser steers LEFT (> 0.5) toward suspect car at NW; must zero vehicle_right BEFORE vehicle_left
+            local suspectCar = createVehicle(411, 60, 240, 13.5, 0, 0, 0)
+            warpPedIntoVehicle(suspect, suspectCar, 0)
+            setElementPosition(suspect, 60, 240, 13.5)
+            local cruiser2 = createVehicle(596, 100, 200, 13.5, 0, 0, 0) -- Facing North
+            local cop2 = createPed(280, 100, 200, 13.5)
+            warpPedIntoVehicle(cop2, cruiser2, 0)
+            syncerMap[cruiser1] = false
+            syncerMap[cruiser2] = true
+            _G.isLineOfSightClear = function() return true end
+
+            triggerEvent("gtasa:policeSyncState", resourceRoot, {
+                ped = cop2,
+                vehicle = cruiser2,
+                target = suspect,
+                targets = { suspect },
+                stars = 2,
+                mode = "chase",
+                pursuitPhase = "ACTIVE_PURSUIT",
+                waypoints = {},
+            })
+
+            steerCallLog[cop2] = {}
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true((analogControls[cop2]["vehicle_left"] or 0) > 0.5, "tick 1 must establish left steer > 0.5")
+            assert_near(analogControls[cop2]["vehicle_right"] or 0, 0, 1e-4)
+            assert_eq(#steerCallLog[cop2], 2, "must emit exactly 2 steering calls per tick")
+            assert_eq(steerCallLog[cop2][1].ctrl, "vehicle_right", "left steer must zero vehicle_right FIRST")
+            assert_near(steerCallLog[cop2][1].val, 0, 1e-4)
+            assert_eq(steerCallLog[cop2][2].ctrl, "vehicle_left", "left steer must set vehicle_left SECOND")
+            assert_true(steerCallLog[cop2][2].val > 0.5)
+
+            -- Tick 2: Target straight ahead, side obstacle blocks ONLY left rays (+18/+42/+78) leaving 0 deg CLEAR!
+            -- Syncer must pass maxFrontalDanger so smoothSteer flips immediately RIGHT on the very first tick!
+            setElementPosition(suspectCar, 100, 240, 13.5)
+            setElementPosition(suspect, 100, 240, 13.5)
+            mock.setProcessLineOfSightHandler(function(sx, sy, sz, ex, _ey, ez)
+                if math.abs(ex - sx) < 1e-4 and sz > ez then
+                    return false -- ignore vertical ground-sink probe
+                end
+                if ex < 99.5 then
+                    return true, sx, sy + 0.5, sz, nil, 1, 0, 0
+                end
+                return false
+            end)
+
+            steerCallLog[cop2] = {}
+            mock.advanceTime(GtasaPoliceData.SYNC_TICK_MS)
+            assert_true(
+                (analogControls[cop2]["vehicle_right"] or 0) > 0.4,
+                "B3: side obstacle on +18/+42 with clear 0 deg must flip steer RIGHT on the very first tick"
+            )
+            assert_near(analogControls[cop2]["vehicle_left"] or 0, 0, 1e-4)
+            assert_eq(#steerCallLog[cop2], 2)
+            assert_eq(steerCallLog[cop2][1].ctrl, "vehicle_left", "right steer must zero vehicle_left FIRST")
+            assert_near(steerCallLog[cop2][1].val, 0, 1e-4)
+            assert_eq(steerCallLog[cop2][2].ctrl, "vehicle_right", "right steer must set vehicle_right SECOND")
+            assert_true(steerCallLog[cop2][2].val > 0.4)
 
             mock.setProcessLineOfSightHandler(nil)
         end
