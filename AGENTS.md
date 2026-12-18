@@ -78,6 +78,8 @@ Consulte diretamente estes caminhos locais para validar formatos binários, IDs 
 
 ## 5. Orquestração e Fluxo de Entrega
 
+- **Alinhamento de design (`grill-with-docs`):** antes de fechar spec/plano para novas features ou refactors com decisões em aberto, conduza entrevista usando `grilling` e `domain-modeling` para resolver trade-offs e registrar ADRs/glossário.
+- **Alocação de modelos/agentes:** delegue tarefas de implementação mais simples ao **Hydrogen** e tarefas complexas ao **Neon**; use **Claude** exclusivamente como crítico, revisor e advisor (somente leitura, sem implementar código).
 - **TDD e mocks:** adicione novas funções MTA ao `tests/harness/mta_mock.lua`, escreva o teste falhando (Red) antes de implementar (Green) e mantenha `tests/run_tests.lua` 100% verde.
 - **Gauntlet Loop via Orca (`gauntlet-orca`):** em planos multi-tarefa, o Coordenador despacha Builder Workers com ownership explícito e testes focados, roda o Portão Nível 1 uma vez, aciona Crítico isolado somente leitura (limitado a no máximo 2 rodadas por tarefa) e fecha grandes entregas com revisão em várias lentes.
 - **Commits seletivos:** faça `git add <caminhos-da-tarefa>` preservando arquivos não rastreados pré-existentes e `assets/nav_graph.dat` (gitignored).

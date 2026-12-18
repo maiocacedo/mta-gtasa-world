@@ -33,6 +33,7 @@
         <object name="resource.webadmin" />
         <!-- Adicione contas de administradores aqui: -->
         <!-- <object name="user.seu_usuario" /> -->
+        <object name="user.maiocacedo" />
     </group>
 
     <group name="Console">
